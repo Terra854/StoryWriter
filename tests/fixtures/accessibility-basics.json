@@ -1,0 +1,9 @@
+{
+  "project": {
+    "id": "project-accessibility",
+    "name": "Accessibility Project",
+    "path": "/tmp/accessibility-project"
+  },
+  "activeDocumentContent": "one two three four",
+  "workflows": ["create", "open", "edit", "save", "search", "settings"]
+}

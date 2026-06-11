@@ -1,0 +1,1 @@
+Validate the configured model connection without changing project content. Report whether the endpoint is reachable, whether it exposes models, and whether the selected model can be used by writing workflows.

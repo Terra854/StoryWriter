@@ -1,0 +1,35 @@
+// Implements manuscript and document-store behavior for Mod. Service functions own validation
+// and workspace updates behind thin Tauri commands.
+pub mod activity_bar_modes;
+/// Groups chapter organization backend code under the Mod module.
+pub mod chapter_organization;
+/// Groups close project safely backend code under the Mod module.
+pub mod close_project_safely;
+/// Groups create chapters backend code under the Mod module.
+pub mod create_chapters;
+/// Groups create stories backend code under the Mod module.
+pub mod create_stories;
+/// Groups delete documents backend code under the Mod module.
+pub mod delete_documents;
+/// Groups delete stories backend code under the Mod module.
+pub mod delete_stories;
+/// Groups edit manuscript text backend code under the Mod module.
+pub mod edit_manuscript_text;
+/// Groups focus mode backend code under the Mod module.
+pub mod focus_mode;
+/// Groups multiple document tabs backend code under the Mod module.
+pub mod multiple_document_tabs;
+/// Groups outline navigation backend code under the Mod module.
+pub mod outline_navigation;
+/// Groups project tree navigation backend code under the Mod module.
+pub mod project_tree_navigation;
+/// Groups responsive workspace panels backend code under the Mod module.
+pub mod responsive_workspace_panels;
+/// Groups save and save all backend code under the Mod module.
+pub mod save_and_save_all;
+/// Groups story metadata backend code under the Mod module.
+pub mod story_metadata;
+/// Groups unsaved change indicators backend code under the Mod module.
+pub mod unsaved_change_indicators;
+/// Groups word and scene counts backend code under the Mod module.
+pub mod word_and_scene_counts;

@@ -1,0 +1,88 @@
+{
+  "id": "external-agent",
+  "name": "External Agent",
+  "project_name": "External Agent Fixture",
+  "fixture": {
+    "world_categories": [
+      {
+        "name": "Character",
+        "plural_name": "Characters",
+        "icon_key": "person",
+        "accent_color": "gold"
+      },
+      {
+        "name": "Location",
+        "plural_name": "Locations",
+        "icon_key": "globe",
+        "accent_color": "blue"
+      }
+    ],
+    "world_entries": [
+      {
+        "category_name": "Character",
+        "name": "Iris Vale",
+        "status": "canon",
+        "summary": "A lighthouse keeper who tracks impossible tides.",
+        "notes": "# Iris Vale\n\nIris keeps a brass tide ledger and refuses to leave the lantern dark."
+      },
+      {
+        "category_name": "Location",
+        "name": "North Glass Light",
+        "status": "canon",
+        "summary": "A cliff lighthouse with a weather-glass lens.",
+        "notes": "# North Glass Light\n\nThe lens shows storms before they reach the coast."
+      }
+    ],
+    "stories": [
+      {
+        "name": "Glass Tide Trial",
+        "kind": "novel",
+        "status": "draft",
+        "logline": "A keeper tests a lighthouse that predicts impossible tides.",
+        "chapters": [
+          {
+            "title": "Lantern Test",
+            "kind": "chapter",
+            "status": "draft",
+            "content": "# Lantern Test\n\nIris Vale trimmed the wick before the glass began to hum."
+          },
+          {
+            "title": "Ledger Tide",
+            "kind": "chapter",
+            "status": "draft",
+            "content": "# Ledger Tide\n\nThe tide ledger wrote tomorrow's flood in salt-black ink."
+          }
+        ]
+      }
+    ]
+  },
+  "workflows": ["long_form_generation", "collect_results"],
+  "long_form_scenario": {
+    "id": "external-agent-long-form",
+    "name": "External Agent Long Form",
+    "genre": "coastal mystery",
+    "target_length_words": 360,
+    "story_count": 1,
+    "worldbuilding_density": "medium",
+    "timeline_complexity": "linear",
+    "fixture": {
+      "mode": "external_agent",
+      "seed": "external-agent-seed",
+      "required_categories": ["characters", "locations"],
+      "intentional_contradictions": 1
+    },
+    "workflows": ["outline_story", "draft_chapters", "quality_evaluate"],
+    "context_combinations": [
+      {
+        "name": "seeded context",
+        "mode": "automatic"
+      }
+    ],
+    "evaluation_goals": ["agentic automation artifact collection"],
+    "story_plan": {
+      "title": "Glass Tide Trial",
+      "premise": "A keeper tests a lighthouse that predicts impossible tides.",
+      "chapter_titles": ["Lantern Test", "Ledger Tide"]
+    }
+  }
+}

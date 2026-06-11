@@ -1,0 +1,270 @@
+{
+  "project": {
+    "id": "project-large-task",
+    "name": "Large Task Project",
+    "path": "/tmp/large-task-project"
+  },
+  "activeDocument": {
+    "story_id": "story-main",
+    "document_id": "chapter-1",
+    "title": "Chapter 1",
+    "content": "# Scene 1\n\nLyra leaves the Citadel.\n\n# Scene 2\n\nLyra leaves again.",
+    "word_count": 12,
+    "scene_count": 2,
+    "last_saved_at": null
+  },
+  "workspace": {
+    "project_id": "project-large-task",
+    "project_name": "Large Task Project",
+    "root_path": "/tmp/large-task-project",
+    "active_story_id": "story-main",
+    "active_document_id": "chapter-1",
+    "active_tab_id": null,
+    "open_tabs": [],
+    "tabs_initialized": false,
+    "stories": [
+      {
+        "id": "story-main",
+        "project_id": "project-large-task",
+        "name": "Large Task Project",
+        "kind": "novel",
+        "status": "draft",
+        "logline": "",
+        "timeline_anchor": null,
+        "display_order": 0
+      }
+    ],
+    "documents": [
+      {
+        "id": "chapter-1",
+        "story_id": "story-main",
+        "title": "Chapter 1",
+        "kind": "chapter",
+        "status": "draft",
+        "content_path": "stories/story-main/manuscript/chapter-1.md",
+        "metadata_path": "stories/story-main/manuscript/chapter-1.json",
+        "display_order": 0,
+        "word_count": 12,
+        "scene_count": 2,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "last_saved_at": null
+      }
+    ],
+    "world_categories": [],
+    "world_entries": [
+      {
+        "id": "entry_lyra",
+        "project_id": "project-large-task",
+        "category_id": "cat_character",
+        "name": "Lyra",
+        "aliases": [],
+        "status": "canon",
+        "summary": "Lyra never leaves the Citadel.",
+        "notes_path": "world/entries/entry_lyra.md",
+        "pinned": true
+      }
+    ]
+  },
+  "profiles": {
+    "direct": {
+      "id": "profile-direct",
+      "name": "Direct Model",
+      "model_service_address": "http://localhost:8001",
+      "model_name": "direct-model",
+      "request_mode": "openai_compatible",
+      "context_limit": 32768,
+      "api_key": null,
+      "temperature_defaults": { "drafting": 0.8, "editing": 0.45, "analysis": 0.2 },
+      "decomposition_enabled": false,
+      "broad_rewrite_strategy": "full_document_markdown",
+      "supports_json_response_format": true,
+      "structured_output_reliability": "medium",
+      "long_form_suitability": "good",
+      "capability_notes": [],
+      "capability_warnings": [],
+      "compatibility_status": "passed",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "last_tested_at": "2026-01-01T00:00:00Z"
+    },
+    "decomposed": {
+      "id": "profile-decomposed",
+      "name": "Decomposed Model",
+      "model_service_address": "http://localhost:8001",
+      "model_name": "decomposed-model",
+      "request_mode": "openai_compatible",
+      "context_limit": 32768,
+      "api_key": null,
+      "temperature_defaults": { "drafting": 0.8, "editing": 0.45, "analysis": 0.2 },
+      "decomposition_enabled": true,
+      "broad_rewrite_strategy": "full_document_markdown",
+      "supports_json_response_format": true,
+      "structured_output_reliability": "medium",
+      "long_form_suitability": "good",
+      "capability_notes": [],
+      "capability_warnings": [],
+      "compatibility_status": "passed",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z",
+      "last_tested_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  "decomposedAuditResponse": {
+    "parsed_response": {
+      "workflow": "continuity_audit",
+      "status": "success",
+      "user_visible_text": "Found one issue after decomposed audit passes.",
+      "proposed_actions": [],
+      "metadata": {},
+      "warnings": [],
+      "errors": []
+    },
+    "prepared_request": {
+      "workflow": "continuity_audit",
+      "instruction_template_id": "continuity-audit-v1",
+      "active_document": {
+        "story_id": "story-main",
+        "document_id": "chapter-1",
+        "title": "Chapter 1",
+        "excerpt": "# Scene 1\n\nLyra leaves the Citadel.\n\n# Scene 2\n\nLyra leaves again.",
+        "word_count": 12,
+        "scene_count": 2
+      },
+      "worldbuilding_catalog": [],
+      "context_plan": {
+        "id": "context_plan_chapter-1_continuity_audit",
+        "workflow": "continuity_audit",
+        "included": [],
+        "excluded": [],
+        "truncated": [],
+        "estimated_input_tokens": 120,
+        "limit": 32768
+      },
+      "context_candidates": [],
+      "messages": []
+    },
+    "retrieval_steps": [
+      {
+        "pass_number": 1,
+        "requested_documents": [
+          {
+            "story_id": "world-entry",
+            "document_id": "entry_lyra",
+            "title": "Lyra",
+            "document_type": "world_entry",
+            "reason": "Verify Lyra's movement constraints.",
+            "resolution": "added"
+          }
+        ],
+        "continued": true
+      }
+    ],
+    "route_mode": "decomposed",
+    "route_reason": "Model profile enables large-task decomposition for continuity_audit.",
+    "phase_trace": [
+      {
+        "phase": "route",
+        "status": "success",
+        "summary": "Model profile enables large-task decomposition for continuity_audit.",
+        "pass_number": 0,
+        "bounded_target": "2 manuscript sections",
+        "task_elapsed_seconds": 0,
+        "overall_elapsed_seconds": 0
+      },
+      {
+        "phase": "catalog",
+        "status": "success",
+        "summary": "Prepared 1 worldbuilding catalog item(s) and 0 loaded context item(s).",
+        "pass_number": 1,
+        "bounded_target": "2 manuscript sections",
+        "task_elapsed_seconds": 1,
+        "overall_elapsed_seconds": 1
+      }
+    ],
+    "issues": [
+      {
+        "id": "issue-lyra-leaves",
+        "document_id": "chapter-1",
+        "range": { "start": 11, "end": 34 },
+        "severity": "Warning",
+        "message": "Lyra leaves the Citadel despite canon context saying she never leaves.",
+        "related_entry_ids": ["entry_lyra"],
+        "related_fact_ids": [],
+        "suggested_action": "Clarify the exception or keep Lyra inside.",
+        "suggested_edit": {
+          "original_text": "Lyra leaves the Citadel.",
+          "replacement_text": "Lyra remains inside the Citadel.",
+          "review_mode": "replace"
+        },
+        "status": "open"
+      }
+    ],
+    "workspace": {
+      "project_id": "project-large-task",
+      "project_name": "Large Task Project",
+      "root_path": "/tmp/large-task-project",
+      "active_story_id": "story-main",
+      "active_document_id": "chapter-1",
+      "active_tab_id": null,
+      "open_tabs": [],
+      "tabs_initialized": false,
+      "stories": [],
+      "documents": [],
+      "world_entries": []
+    }
+  },
+  "directAuditResponse": {
+    "parsed_response": {
+      "workflow": "continuity_audit",
+      "status": "success",
+      "user_visible_text": "Found one issue through the direct audit route.",
+      "proposed_actions": [],
+      "metadata": {},
+      "warnings": [],
+      "errors": []
+    },
+    "prepared_request": {
+      "workflow": "continuity_audit",
+      "instruction_template_id": "continuity-audit-v1",
+      "active_document": {
+        "story_id": "story-main",
+        "document_id": "chapter-1",
+        "title": "Chapter 1",
+        "excerpt": "# Scene 1\n\nLyra leaves the Citadel.\n\n# Scene 2\n\nLyra leaves again.",
+        "word_count": 12,
+        "scene_count": 2
+      },
+      "worldbuilding_catalog": [],
+      "context_plan": {
+        "id": "context_plan_chapter-1_continuity_audit",
+        "workflow": "continuity_audit",
+        "included": [],
+        "excluded": [],
+        "truncated": [],
+        "estimated_input_tokens": 120,
+        "limit": 32768
+      },
+      "context_candidates": [],
+      "messages": []
+    },
+    "retrieval_steps": [],
+    "route_mode": "direct",
+    "route_reason": "Model profile has large-task decomposition disabled.",
+    "phase_trace": [],
+    "issues": [],
+    "workspace": {
+      "project_id": "project-large-task",
+      "project_name": "Large Task Project",
+      "root_path": "/tmp/large-task-project",
+      "active_story_id": "story-main",
+      "active_document_id": "chapter-1",
+      "active_tab_id": null,
+      "open_tabs": [],
+      "tabs_initialized": false,
+      "stories": [],
+      "documents": [],
+      "world_entries": []
+    }
+  }
+}

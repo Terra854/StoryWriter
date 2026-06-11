@@ -1,0 +1,9 @@
+{
+  "templates": [
+    {
+      "id": "continue-writing-v1",
+      "workflow": "continue",
+      "expected_response_contract_id": "writing-suggestion-v1"
+    }
+  ]
+}

@@ -1,0 +1,123 @@
+// Defines serialized Rust models for World store edit world entries. These serde types are
+// part of the JSON boundary between TypeScript, project files, and backend services.
+use serde::{Deserialize, Serialize};
+
+use super::project_workspace::ProjectWorkspace;
+use super::world_entry::WorldEntry;
+use super::world_fact::WorldFact;
+
+/// Carries Read World Entry Request data across the World store edit world entries backend
+/// boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReadWorldEntryRequest {
+    pub project_path: String,
+    pub entry_id: String,
+}
+
+/// Carries World Fact Input data across the World store edit world entries backend boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldFactInput {
+    pub id: Option<String>,
+    pub predicate: String,
+    pub value: String,
+    pub source: Option<String>,
+    pub status: Option<String>,
+    pub valid_from: Option<i32>,
+    pub valid_to: Option<i32>,
+    pub confidence: Option<f32>,
+}
+
+/// Carries Extracted World Fact Input data across the World store edit world entries backend
+/// boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExtractedWorldFactInput {
+    pub proposal_id: String,
+    pub entry_id: String,
+    pub predicate: String,
+    pub value: String,
+    pub source: String,
+    pub confidence: f32,
+}
+
+/// Carries World Entry Draft Input data across the World store edit world entries backend
+/// boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldEntryDraftInput {
+    pub category_id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub status: String,
+    pub summary: String,
+    pub notes: String,
+    pub facts: Vec<WorldFactInput>,
+}
+
+/// Carries Update World Entry Request data across the World store edit world entries backend
+/// boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UpdateWorldEntryRequest {
+    pub project_path: String,
+    pub entry_id: String,
+    pub category_id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub status: String,
+    pub summary: String,
+    pub notes: String,
+    pub facts: Vec<WorldFactInput>,
+}
+
+/// Carries World Entry Details Response data across the World store edit world entries backend
+/// boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldEntryDetailsResponse {
+    pub entry: WorldEntry,
+    pub notes: String,
+    pub facts: Vec<WorldFact>,
+    pub workspace: ProjectWorkspace,
+}
+
+/// Carries World Entry Edit Proposal data across the World store edit world entries backend
+/// boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldEntryEditProposal {
+    pub id: String,
+    pub entry_id: String,
+    pub instruction: String,
+    pub summary: Option<String>,
+    pub notes: Option<String>,
+    pub facts: Vec<WorldFactInput>,
+    pub status: String,
+}
+
+/// Carries World Entry Edit Proposal Request data across the World store edit world entries
+/// backend boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldEntryEditProposalRequest {
+    pub project_path: String,
+    pub entry_id: String,
+    pub instruction: String,
+    pub draft: Option<WorldEntryDraftInput>,
+}
+
+/// Carries World Entry Edit Proposal Response data across the World store edit world entries
+/// backend boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorldEntryEditProposalResponse {
+    pub proposal: WorldEntryEditProposal,
+}
+
+/// Carries Apply World Entry Edit Proposal Request data across the World store edit world
+/// entries backend boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApplyWorldEntryEditProposalRequest {
+    pub project_path: String,
+    pub proposal: WorldEntryEditProposal,
+}
+
+/// Carries Reject World Entry Edit Proposal Request data across the World store edit world
+/// entries backend boundary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RejectWorldEntryEditProposalRequest {
+    pub proposal: WorldEntryEditProposal,
+}

@@ -1,0 +1,15 @@
+[
+  {
+    "project_id": "continue-fixture",
+    "name": "Continue Fixture",
+    "root_path": "/tmp/storywriter-continue-fixture",
+    "last_opened_at": "2026-05-14T00:00:00Z",
+    "last_active_story_id": "story-main",
+    "last_active_document_id": "chapter-1",
+    "last_workspace_mode": "files",
+    "missing": false,
+    "word_count": 5,
+    "story_count": 1,
+    "active_branch": null
+  }
+]

@@ -1,0 +1,20 @@
+{
+  "run_id": "fixture-observability-run",
+  "trace_events": [
+    {
+      "step": "request_prepared",
+      "status": "completed",
+      "summary": "Prepared a model request for observability fixture coverage."
+    },
+    {
+      "step": "context_selection",
+      "status": "completed",
+      "summary": "Selected active document and pinned world entry context."
+    },
+    {
+      "step": "response_parsing",
+      "status": "recovered",
+      "summary": "Recovered a model response into the structured response schema."
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["workflow", "status", "user_visible_text", "proposed_actions", "metadata", "warnings", "errors"],
+  "properties": {
+    "workflow": { "type": "string" },
+    "status": { "type": "string" },
+    "user_visible_text": { "type": "string" },
+    "proposed_actions": { "type": "array" },
+    "metadata": { "type": "object" },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "errors": { "type": "array", "items": { "type": "string" } }
+  }
+}

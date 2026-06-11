@@ -1,0 +1,16 @@
+{
+  "workflow": "rewrite",
+  "status": "success",
+  "user_visible_text": "Replacement prose.",
+  "proposed_actions": [
+    {
+      "type": "stage_manuscript_text",
+      "review_mode": "replace"
+    }
+  ],
+  "metadata": {
+    "summary": "Preserved scene intent"
+  },
+  "warnings": [],
+  "errors": []
+}

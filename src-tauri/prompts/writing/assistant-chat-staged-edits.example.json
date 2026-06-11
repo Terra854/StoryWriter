@@ -1,0 +1,26 @@
+{
+  "workflow": "assistant_chat",
+  "status": "success",
+  "user_visible_text": "I staged two tighter passages for review.",
+  "proposed_actions": [
+    {
+      "action_type": "stage_manuscript_text",
+      "original_text": "The bell rang quickly, and Lyra ran through the gate.",
+      "replacement_text": "The bell tolled once, slow and low, and Lyra crossed the gate without hurry.",
+      "review_mode": "replace"
+    },
+    {
+      "action_type": "stage_manuscript_text",
+      "original_text": "Vex waited in the hall, smaller than memory.",
+      "replacement_text": "Vex waited in the dim hall, his shadow thinner than memory.",
+      "review_mode": "replace"
+    }
+  ],
+  "metadata": {
+    "summary": "Staged multiple chat-requested replacement edits",
+    "confidence": 0.82,
+    "requires_review": true
+  },
+  "warnings": [],
+  "errors": []
+}

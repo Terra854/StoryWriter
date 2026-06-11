@@ -1,0 +1,51 @@
+{
+  "plan_response": {
+    "workflow": "continuity_audit",
+    "status": "needs_context",
+    "user_visible_text": "Requesting source documents before bounded audit passes.",
+    "proposed_actions": [
+      {
+        "action_type": "request_context_documents",
+        "document_ids": ["world-entry:entry_lyra"],
+        "reason": "The manuscript section depends on Lyra's movement constraints."
+      }
+    ],
+    "metadata": {
+      "route_mode": "decomposed",
+      "planned_sections": [
+        {
+          "section_id": "section-1",
+          "title": "Scene 1",
+          "reason": "The scene may conflict with a loaded character constraint."
+        }
+      ]
+    },
+    "warnings": [],
+    "errors": []
+  },
+  "section_response": {
+    "workflow": "continuity_audit",
+    "status": "success",
+    "user_visible_text": "One continuity issue was found in the bounded section.",
+    "proposed_actions": [
+      {
+        "action_type": "create_continuity_issue",
+        "id": "issue_lyra_departure",
+        "severity": "Warning",
+        "message": "Lyra leaves the Citadel despite loaded context saying she never leaves.",
+        "related_entry_ids": ["entry_lyra"],
+        "suggested_action": "Clarify why this departure is an exception or keep Lyra inside.",
+        "suggested_edit": {
+          "original_text": "Lyra leaves the Citadel.",
+          "replacement_text": "Lyra remains inside the Citadel."
+        }
+      }
+    ],
+    "metadata": {
+      "route_mode": "decomposed",
+      "bounded_target": "Scene 1"
+    },
+    "warnings": [],
+    "errors": []
+  }
+}

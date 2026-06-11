@@ -1,0 +1,13 @@
+{
+  "workflow": "assistant_chat",
+  "status": "success",
+  "user_visible_text": "Lyra should stay quiet here; the scene already frames her through listening and restraint.",
+  "proposed_actions": [],
+  "metadata": {
+    "summary": "Answered a manuscript question with pinned and automatic context available",
+    "confidence": 0.76,
+    "requires_review": false
+  },
+  "warnings": [],
+  "errors": []
+}

@@ -1,0 +1,23 @@
+{
+  "id": "generated-fixture",
+  "name": "Generated Fixture",
+  "genre": "mystery",
+  "target_length_words": 600,
+  "story_count": 1,
+  "worldbuilding_density": "medium",
+  "timeline_complexity": "linear",
+  "fixture": {
+    "mode": "generate",
+    "seed": "generated-fixture-seed",
+    "required_categories": ["characters", "locations", "factions"],
+    "intentional_contradictions": 1
+  },
+  "workflows": ["create_fixture", "draft_chapters", "quality_evaluate"],
+  "context_combinations": [{ "name": "auto", "mode": "auto" }],
+  "evaluation_goals": ["repeatable generated fixture"],
+  "story_plan": {
+    "title": "Generated Fixture Story",
+    "premise": "A deterministic project fixture exercises stress-runner setup.",
+    "chapter_titles": ["Fixture Opening", "Fixture Turn"]
+  }
+}

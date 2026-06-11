@@ -1,0 +1,27 @@
+{
+  "id": "context-combination-scenario",
+  "name": "Context Combination Scenario",
+  "genre": "adventure",
+  "target_length_words": 500,
+  "story_count": 1,
+  "worldbuilding_density": "medium",
+  "timeline_complexity": "linear",
+  "fixture": {
+    "mode": "generate",
+    "seed": "context-combination-seed",
+    "required_categories": ["characters", "locations", "conflicts"],
+    "intentional_contradictions": 0
+  },
+  "workflows": ["create_fixture", "draft_chapters", "quality_evaluate", "compatibility_report"],
+  "context_combinations": [
+    { "name": "Auto relevant", "mode": "auto" },
+    { "name": "Pinned only", "mode": "pinned" },
+    { "name": "Wide world", "mode": "wide" }
+  ],
+  "evaluation_goals": ["compare output quality across context sets"],
+  "story_plan": {
+    "title": "Context Combination Story",
+    "premise": "A repeatable scenario compares how context choices affect a generated chapter.",
+    "chapter_titles": ["Context Opening"]
+  }
+}

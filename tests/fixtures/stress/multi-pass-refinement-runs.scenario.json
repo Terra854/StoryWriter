@@ -1,0 +1,23 @@
+{
+  "id": "refinement-scenario",
+  "name": "Refinement Scenario",
+  "genre": "fantasy",
+  "target_length_words": 500,
+  "story_count": 1,
+  "worldbuilding_density": "medium",
+  "timeline_complexity": "linear",
+  "fixture": {
+    "mode": "generate",
+    "seed": "refinement-seed",
+    "required_categories": ["characters", "locations"],
+    "intentional_contradictions": 1
+  },
+  "workflows": ["create_fixture", "draft_chapters", "quality_evaluate", "compatibility_report"],
+  "context_combinations": [{ "name": "Auto", "mode": "auto" }],
+  "evaluation_goals": ["improve output quality across refinement passes"],
+  "story_plan": {
+    "title": "Refinement Story",
+    "premise": "A baseline scenario starts thin enough for refinement to apply generic craft anchors.",
+    "chapter_titles": ["Refinement Opening"]
+  }
+}

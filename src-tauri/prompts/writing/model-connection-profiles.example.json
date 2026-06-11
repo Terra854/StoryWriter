@@ -1,0 +1,12 @@
+{
+  "workflow": "model_connection_profiles",
+  "status": "success",
+  "user_visible_text": "Connected to 1 model.",
+  "proposed_actions": [],
+  "metadata": {
+    "model_count": 1,
+    "active_profile": "Local model"
+  },
+  "warnings": [],
+  "errors": []
+}

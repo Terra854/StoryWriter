@@ -1,0 +1,15 @@
+{
+  "included": [
+    {
+      "title": "Lyra",
+      "reason": "Pinned by user"
+    }
+  ],
+  "truncated": [],
+  "excluded": [
+    {
+      "title": "Citadel",
+      "reason": "Mentioned in active document or question; excluded by context budget"
+    }
+  ]
+}

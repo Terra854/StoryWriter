@@ -1,0 +1,8 @@
+:root {
+  --sw-chrome-0: var(--chrome-0, #0d0e12);
+  --sw-chrome-1: var(--chrome-1, #14161c);
+  --sw-paper-bg: var(--paper-bg, #f5efe1);
+  --sw-accent: var(--accent, #d4a24c);
+  --sw-ui-font: var(--ui-font, 'Inter', system-ui, sans-serif);
+  --sw-prose-font: var(--prose-font, Georgia, serif);
+}

@@ -1,0 +1,22 @@
+{
+  "run_id": "story-quality-fixture",
+  "rubric_version": "story-quality-v1",
+  "evaluator_type": "automated_local_rubric",
+  "genre": "literary mystery",
+  "evaluation_goals": [
+    "detect scene craft weaknesses",
+    "preserve human-reviewable strengths and weaknesses"
+  ],
+  "documents": [
+    {
+      "document_id": "chapter-1",
+      "title": "The Lantern Ledger",
+      "content": "# The Lantern Ledger\n\nMara reached the old quay before dawn, her coat salt-stiff and cold at the cuffs. The harbor bell sounded once, then stopped, as if the city had swallowed the second note.\n\n\"You came alone,\" Iven said from the warehouse door.\n\nMara held up the sealed ledger because anger would have cost her the last calm inch of her voice. She wanted to ask why he had lied, but the black tide was already climbing the steps behind him, warm and bright with reflected fire.\n\nBecause the bridge chains had been cut, she crossed by the roof beams instead, each step rough under her palm and bitter with smoke. By the time she reached him, relief had turned into something sharper: proof."
+    },
+    {
+      "document_id": "chapter-2",
+      "title": "Placeholder Crossing",
+      "content": "# Placeholder Crossing\n\nScene beat tests continuity through the premise. Scene beat tests continuity through the premise.\n\nThe protagonist makes a choice. Then the protagonist makes a choice. TODO: add emotional consequences."
+    }
+  ]
+}

@@ -1,0 +1,196 @@
+/**
+ * Covers the Timeline events workflow at the React integration layer. These tests document the
+ * expected user flow and component collaboration.
+ */
+import { renderApp } from './renderApp';
+import { fireEvent, screen } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
+
+import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
+import { TimelineEventsView } from '../../src/features/world/timeline-events';
+
+vi.mock('../../src/shared/components/ManuscriptEditor', () => ({
+  ManuscriptEditor: ({
+    value,
+    onChange,
+    ariaLabel,
+  }: {
+    value: string;
+    onChange: (value: string) => void;
+    ariaLabel: string;
+  }) => (
+    <textarea
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+    />
+  ),
+}));
+
+vi.mock('../../src/features/search/project-search.api', () => ({
+  emptyProjectSearchFilters: () => ({
+    contentTypes: [],
+    storyIds: [],
+    categoryIds: [],
+    statuses: [],
+  }),
+  loadProjectSearchFilters: vi.fn().mockResolvedValue({
+    contentTypes: [],
+    stories: [],
+    categories: [],
+    statuses: [],
+  }),
+  searchProject: vi.fn().mockResolvedValue({
+    query: '',
+    resultCount: 0,
+    results: [],
+    filters: {
+      contentTypes: [],
+      storyIds: [],
+      categoryIds: [],
+      statuses: [],
+    },
+  }),
+}));
+
+/**
+ * Covers the behavior where the app shows timeline events in chronological order.
+ */
+it('shows timeline events in chronological order', () => {
+  renderApp(
+    <TimelineEventsView
+      calendar={{
+        era_name: 'Common Era',
+        year_prefix: 'YR',
+        year_suffix: '',
+        present_year: 20,
+        days_per_year: 365,
+        month_names: [],
+        display_format: 'year',
+      }}
+      events={[
+        {
+          id: 'event_later',
+          project_id: 'project-1',
+          title: 'Later',
+          description: '',
+          date_mode: 'exact',
+          year: 20,
+          tags: [],
+          created_at: '',
+          updated_at: '',
+        },
+        {
+          id: 'event_earlier',
+          project_id: 'project-1',
+          title: 'Earlier',
+          description: '',
+          date_mode: 'exact',
+          year: 10,
+          tags: [],
+          created_at: '',
+          updated_at: '',
+        },
+      ]}
+    />,
+  );
+
+  expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+    'Earlier · YR 10',
+    'Later · YR 20',
+  ]);
+});
+
+/**
+ * Covers the behavior where the app renders real timeline lanes without placeholder character tracks.
+ */
+it('renders real timeline lanes without placeholder character tracks', () => {
+  renderApp(
+    <StoryWriterWorkspace
+      project={{ id: 'project-1', name: 'Timeline Project', path: '/tmp/timeline-project' }}
+      workspace={{
+        project_id: 'project-1',
+        project_name: 'Timeline Project',
+        root_path: '/tmp/timeline-project',
+        active_story_id: 'story-main',
+        active_document_id: 'chapter-1',
+        calendar: {
+          era_name: 'Common Era',
+          year_prefix: 'YR',
+          year_suffix: '',
+          present_year: 20,
+          days_per_year: 365,
+          month_names: [],
+          display_format: 'year',
+        },
+        timeline_events: [
+          {
+            id: 'event-founding',
+            project_id: 'project-1',
+            title: 'Founding',
+            description: 'The city is founded.',
+            date_mode: 'exact',
+            year: 10,
+            tags: [],
+            created_at: '',
+            updated_at: '',
+          },
+        ],
+        stories: [
+          {
+            id: 'story-main',
+            project_id: 'project-1',
+            name: 'Anchored Story',
+            kind: 'novel',
+            status: 'draft',
+            logline: '',
+            timeline_anchor: 'exact:12',
+            display_order: 0,
+          },
+        ],
+        documents: [
+          {
+            id: 'chapter-1',
+            story_id: 'story-main',
+            title: 'Chapter 1',
+            kind: 'chapter',
+            status: 'draft',
+            content_path: '',
+            metadata_path: '',
+            display_order: 0,
+            word_count: 2,
+            scene_count: 0,
+            created_at: '',
+            updated_at: '',
+            last_saved_at: null,
+          },
+        ],
+      }}
+      activeDocument={{
+        story_id: 'story-main',
+        document_id: 'chapter-1',
+        title: 'Chapter 1',
+        content: '',
+        word_count: 2,
+        scene_count: 0,
+        last_saved_at: null,
+      }}
+      documentTitle="Chapter 1"
+      documentContent=""
+    />,
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
+
+  expect(screen.getByText('World timeline')).toBeInTheDocument();
+  expect(
+    screen.getByRole('button', {
+      name: 'Founding, YR 10. Click to view this year, double-click to edit.',
+    }),
+  ).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Anchored Story, YR 12' })).toBeInTheDocument();
+  expect(screen.queryByText(/^characters$/i)).not.toBeInTheDocument();
+  expect(screen.queryByText('Alive characters')).not.toBeInTheDocument();
+  expect(screen.getByText('World-state lanes')).toBeInTheDocument();
+  expect(screen.getByText('Unavailable')).toBeInTheDocument();
+});

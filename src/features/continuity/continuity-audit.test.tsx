@@ -1,0 +1,331 @@
+/**
+ * Tests Continuity audit behavior for the continuity feature. The cases describe the expected
+ * contract for future changes to preserve.
+ */
+/**
+ * Covers the behavior where the app continuity review frontend behavior for Continuity Audit.
+ */
+import { fireEvent, render, screen } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
+
+import { ContinuityAuditView } from './continuity-audit';
+import {
+  buildContinuityAuditInput,
+  continuityAuditCanRun,
+  continuityAuditIssueCounts,
+  continuityAuditIssueSeverityLabel,
+  requestedContinuityDocumentCount,
+} from './continuity-audit.store';
+import type { ContinuityAuditResponse } from './continuity-audit.types';
+
+/**
+ * Stores the active Document value used by the Continuity audit workflow.
+ */
+const activeDocument = {
+  story_id: 'story-main',
+  document_id: 'chapter-1',
+  title: 'Chapter 1',
+  content: 'Lyra leaves the Citadel.',
+  word_count: 4,
+  scene_count: 1,
+  last_saved_at: null,
+};
+
+/**
+ * Stores the audit Response value used by the Continuity audit workflow.
+ */
+const auditResponse: ContinuityAuditResponse = {
+  parsed_response: {
+    workflow: 'continuity_audit',
+    status: 'success',
+    user_visible_text: 'Found one issue.',
+    proposed_actions: [],
+    metadata: {},
+    warnings: [],
+    errors: [],
+  },
+  prepared_request: {
+    workflow: 'continuity_audit',
+    instruction_template_id: 'continuity-audit-v1',
+    active_document: {
+      story_id: 'story-main',
+      document_id: 'chapter-1',
+      title: 'Chapter 1',
+      excerpt: 'Lyra leaves the Citadel.',
+      word_count: 4,
+      scene_count: 1,
+    },
+    worldbuilding_catalog: [
+      {
+        id: 'world-entry:entry_lyra',
+        entry_id: 'entry_lyra',
+        title: 'Lyra',
+        category_id: 'cat_character',
+        category_name: 'Character',
+        status: 'canon',
+        aliases: [],
+        summary: 'Lyra never leaves.',
+        pinned: true,
+        timeline_hints: [],
+      },
+    ],
+    context_plan: {
+      id: 'context_plan_chapter-1_continuity_audit',
+      workflow: 'continuity_audit',
+      included: [],
+      excluded: [],
+      truncated: [],
+      estimated_input_tokens: 42,
+      limit: 32768,
+    },
+    context_candidates: [],
+    messages: [],
+  },
+  retrieval_steps: [
+    {
+      pass_number: 1,
+      requested_documents: [
+        {
+          story_id: 'world-entry',
+          document_id: 'entry_lyra',
+          title: 'Lyra',
+          document_type: 'world_entry',
+          reason: 'Check Lyra.',
+          resolution: 'added',
+        },
+      ],
+      continued: true,
+    },
+  ],
+  route_mode: 'decomposed',
+  route_reason: 'Model profile enables large-task decomposition for continuity_audit.',
+  phase_trace: [
+    {
+      phase: 'catalog',
+      status: 'success',
+      summary: 'Prepared 1 worldbuilding catalog item(s).',
+      pass_number: 1,
+      bounded_target: '2 manuscript sections',
+      task_elapsed_seconds: 2,
+      overall_elapsed_seconds: 2,
+    },
+  ],
+  issues: [
+    {
+      id: 'issue_lyra',
+      document_id: 'chapter-1',
+      range: { start: 0, end: 24 },
+      severity: 'Warning',
+      message: 'Lyra leaves despite loaded context saying she never leaves.',
+      related_entry_ids: ['entry_lyra'],
+      related_fact_ids: [],
+      suggested_action: 'Clarify the exception.',
+      suggested_edit: {
+        original_text: 'Lyra leaves the Citadel.',
+        replacement_text: 'Lyra stays within the Citadel.',
+        review_mode: 'replace',
+      },
+      status: 'open',
+    },
+    {
+      id: 'issue_premise',
+      document_id: 'chapter-1',
+      range: null,
+      severity: 'High',
+      message: 'The chapter premise depends on Lyra leaving the Citadel.',
+      related_entry_ids: ['entry_lyra'],
+      related_fact_ids: [],
+      suggested_action: 'Delete or rebuild the chapter unless this is an intentional canon change.',
+      status: 'open',
+    },
+  ],
+  workspace: {
+    project_id: 'project-1',
+    project_name: 'Continuity Project',
+    root_path: '/tmp/project',
+    active_story_id: 'story-main',
+    active_document_id: 'chapter-1',
+    active_tab_id: null,
+    open_tabs: [],
+    tabs_initialized: false,
+    stories: [],
+    documents: [],
+    world_entries: [],
+  },
+};
+
+/**
+ * Covers the behavior where the app builds continuity audit input from the active loaded manuscript.
+ */
+it('builds continuity audit input from the active loaded manuscript', () => {
+  expect(buildContinuityAuditInput(activeDocument)).toEqual({
+    storyId: 'story-main',
+    documentId: 'chapter-1',
+    loadedDocument: {
+      storyId: 'story-main',
+      documentId: 'chapter-1',
+      title: 'Chapter 1',
+      content: 'Lyra leaves the Citadel.',
+      wordCount: 4,
+      sceneCount: 1,
+    },
+  });
+  expect(continuityAuditCanRun(activeDocument)).toBe(true);
+  expect(continuityAuditCanRun({ ...activeDocument, story_id: 'world-entry' })).toBe(false);
+});
+
+/**
+ * Covers the behavior where the app standardizes continuity issue severity buckets.
+ */
+it('standardizes continuity issue severity buckets', () => {
+  const issues = [
+    { ...auditResponse.issues[0], id: 'issue-high', severity: 'High' as const },
+    { ...auditResponse.issues[0], id: 'issue-warning', severity: 'Warning' as const },
+    { ...auditResponse.issues[0], id: 'issue-info', severity: 'Info' as const },
+  ];
+
+  expect(continuityAuditIssueCounts(issues)).toMatchObject({
+    high: 1,
+    warning: 1,
+    info: 1,
+  });
+  expect(continuityAuditIssueSeverityLabel('High')).toBe('High');
+  expect(continuityAuditIssueSeverityLabel('Warning')).toBe('Warning');
+  expect(continuityAuditIssueSeverityLabel('Info')).toBe('Info');
+});
+
+/**
+ * Covers the behavior where the app renders issues and model-requested source trace.
+ */
+it('renders issues and model-requested source trace', () => {
+  const onRun = vi.fn();
+  const onStageIssueEdit = vi.fn();
+  const onStageAllIssueEdits = vi.fn();
+  const onUpdateIssueState = vi.fn();
+
+  render(
+    <ContinuityAuditView
+      activeDocument={activeDocument}
+      result={auditResponse}
+      onRun={onRun}
+      onStageIssueEdit={onStageIssueEdit}
+      onStageAllIssueEdits={onStageAllIssueEdits}
+      onUpdateIssueState={onUpdateIssueState}
+    />,
+  );
+
+  expect(screen.getByText('Continuity')).toBeInTheDocument();
+  expect(screen.getByText('Requested sources')).toBeInTheDocument();
+  expect(screen.getByText('Route')).toBeInTheDocument();
+  expect(screen.getByText('Decomposed')).toBeInTheDocument();
+  expect(screen.getByText('Prepared 1 worldbuilding catalog item(s).')).toBeInTheDocument();
+  expect(screen.queryByText('entry_lyra')).not.toBeInTheDocument();
+  expect(screen.queryByText('Lyra')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: /Requested sources/ }));
+  expect(screen.getByText('Lyra')).toBeInTheDocument();
+  expect(
+    screen.getAllByText('Lyra leaves despite loaded context saying she never leaves.'),
+  ).toHaveLength(1);
+  expect(
+    screen.getAllByText('The chapter premise depends on Lyra leaving the Citadel.'),
+  ).toHaveLength(1);
+  expect(screen.queryByText('Entry')).not.toBeInTheDocument();
+  expect(screen.queryByText('Fact')).not.toBeInTheDocument();
+  expect(screen.getByText('Findings')).toBeInTheDocument();
+  expect(screen.getByText('2 issues')).toBeInTheDocument();
+  expect(screen.getAllByText('High').length).toBeGreaterThanOrEqual(1);
+  expect(screen.getByText('Warning')).toBeInTheDocument();
+  expect(screen.getByText('Clarify the exception.')).toBeInTheDocument();
+  expect(
+    screen.getByText('Delete or rebuild the chapter unless this is an intentional canon change.'),
+  ).toBeInTheDocument();
+  expect(screen.queryByText('Edit requests')).not.toBeInTheDocument();
+  expect(screen.queryByText('Suggested edits')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Preview all diffs' }));
+  expect(onStageAllIssueEdits).toHaveBeenCalledWith([auditResponse.issues[0]]);
+  fireEvent.click(screen.getByRole('button', { name: 'View diff in manuscript' }));
+  expect(onStageIssueEdit).toHaveBeenCalledWith(auditResponse.issues[0]);
+  fireEvent.click(screen.getAllByRole('button', { name: 'Resolve' })[0]);
+  expect(onUpdateIssueState).toHaveBeenCalledWith(auditResponse.issues[0], 'resolved');
+  fireEvent.click(screen.getAllByRole('button', { name: 'Ignore' })[0]);
+  expect(onUpdateIssueState).toHaveBeenCalledWith(auditResponse.issues[0], 'ignored');
+  fireEvent.click(screen.getAllByRole('button', { name: 'Plan revision' })[0]);
+  expect(onUpdateIssueState).toHaveBeenCalledWith(auditResponse.issues[0], 'planned_revision');
+  expect(screen.queryByText('Lyra stays within the Citadel.')).not.toBeInTheDocument();
+  expect(requestedContinuityDocumentCount(auditResponse)).toBe(1);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Run audit' }));
+  expect(onRun).toHaveBeenCalled();
+});
+
+/**
+ * Covers the behavior where the app shows progress while continuity audit is running.
+ */
+it('shows progress while continuity audit is running', () => {
+  render(
+    <ContinuityAuditView
+      activeDocument={activeDocument}
+      result={null}
+      loading
+      onRun={vi.fn()}
+      onStageAllIssueEdits={vi.fn()}
+    />,
+  );
+
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Audit in progress' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Preview all diffs' })).toBeDisabled();
+});
+
+/**
+ * Covers the behavior where the app retains the audit completed reply when no issues are returned.
+ */
+it('retains the audit completed reply when no issues are returned', () => {
+  render(
+    <ContinuityAuditView
+      activeDocument={activeDocument}
+      result={{
+        ...auditResponse,
+        issues: [],
+        parsed_response: {
+          ...auditResponse.parsed_response,
+          user_visible_text: 'The audit completed after checking Yuzuki and Bell-Moon Theatre.',
+        },
+      }}
+      onRun={vi.fn()}
+    />,
+  );
+
+  expect(screen.getByText('Audit completed')).toBeInTheDocument();
+  expect(
+    screen.getByText('The audit completed after checking Yuzuki and Bell-Moon Theatre.'),
+  ).toBeInTheDocument();
+});
+
+/**
+ * Covers the behavior where the app does not display raw recovered tool-call markup as audit prose.
+ */
+it('does not display raw recovered tool-call markup as audit prose', () => {
+  render(
+    <ContinuityAuditView
+      activeDocument={activeDocument}
+      result={{
+        ...auditResponse,
+        issues: [],
+        parsed_response: {
+          ...auditResponse.parsed_response,
+          user_visible_text:
+            '<|tool_call>call:request_context_documents{document_ids:[world-entry:entry_lyra]}',
+        },
+      }}
+      onRun={vi.fn()}
+    />,
+  );
+
+  expect(screen.queryByText(/tool_call/)).not.toBeInTheDocument();
+  expect(
+    screen.getByText(
+      'Requested source documents were checked and no continuity issues were returned.',
+    ),
+  ).toBeInTheDocument();
+});

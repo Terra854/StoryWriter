@@ -1,0 +1,635 @@
+/**
+ * Tests App behavior for the StoryWriter feature. The cases describe the expected contract for
+ * future changes to preserve.
+ */
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, expect, it, vi } from 'vitest';
+
+import App from './App';
+import { useStartFromHomeStore } from './features/home/start-from-home.store';
+import { useAppStore } from './store';
+
+/**
+ * Stores the mocks value used by the App workflow.
+ */
+const mocks = vi.hoisted(() => ({
+  askAssistantChat: vi.fn(),
+  destroyWindow: vi.fn(),
+  detectModelCapabilities: vi.fn(),
+  deleteModelProfile: vi.fn(),
+  focusProjectDocument: vi.fn(),
+  getWorkspaceSummary: vi.fn(),
+  listRecentProjects: vi.fn(),
+  listModelProfiles: vi.fn(),
+  onCloseRequested: vi.fn(),
+  openExistingProject: vi.fn(),
+  readActiveDocument: vi.fn(),
+  readProjectDocument: vi.fn(),
+  saveModelProfile: vi.fn(),
+  saveWorkspaceOpenTabs: vi.fn(),
+  saveManuscriptText: vi.fn(),
+  removeRecentProject: vi.fn(),
+  setActiveModelProfile: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: vi.fn(),
+}));
+
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    destroy: mocks.destroyWindow,
+    onCloseRequested: mocks.onCloseRequested,
+  }),
+}));
+
+vi.mock('./features/home/start-from-home', () => ({
+  StartFromHomeView: ({ onOpenRecentProject }: { onOpenRecentProject: (path: string) => void }) => (
+    <button type="button" onClick={() => onOpenRecentProject('/tmp/project')}>
+      Open Project
+    </button>
+  ),
+}));
+
+vi.mock('./features/home/create-a-project', () => ({
+  CreateProjectDialog: () => null,
+}));
+
+vi.mock('./features/home/start-from-home.api', () => ({
+  listRecentProjects: (...args: unknown[]) => mocks.listRecentProjects(...args),
+  removeRecentProject: (...args: unknown[]) => mocks.removeRecentProject(...args),
+}));
+
+vi.mock('./features/home/open-existing-project.api', () => ({
+  openExistingProject: (...args: unknown[]) => mocks.openExistingProject(...args),
+}));
+
+vi.mock('./features/workspace/projectWorkspace.api', () => ({
+  focusProjectDocument: (...args: unknown[]) => mocks.focusProjectDocument(...args),
+  getWorkspaceSummary: (...args: unknown[]) => mocks.getWorkspaceSummary(...args),
+  readActiveDocument: (...args: unknown[]) => mocks.readActiveDocument(...args),
+  readProjectDocument: (...args: unknown[]) => mocks.readProjectDocument(...args),
+  saveWorkspaceOpenTabs: (...args: unknown[]) => mocks.saveWorkspaceOpenTabs(...args),
+}));
+
+vi.mock('./features/editor/edit-manuscript-text.api', () => ({
+  saveManuscriptText: (...args: unknown[]) => mocks.saveManuscriptText(...args),
+}));
+
+vi.mock('./features/ai/assistant-chat.api', () => ({
+  askAssistantChat: (...args: unknown[]) => mocks.askAssistantChat(...args),
+}));
+
+vi.mock('./features/ai/model-capability-detection.api', () => ({
+  detectModelCapabilities: (...args: unknown[]) => mocks.detectModelCapabilities(...args),
+}));
+
+vi.mock('./features/ai/model-connection-profiles.api', () => ({
+  deleteModelProfile: (...args: unknown[]) => mocks.deleteModelProfile(...args),
+  listModelProfiles: (...args: unknown[]) => mocks.listModelProfiles(...args),
+  saveModelProfile: (...args: unknown[]) => mocks.saveModelProfile(...args),
+  setActiveModelProfile: (...args: unknown[]) => mocks.setActiveModelProfile(...args),
+}));
+
+vi.mock('./app/StoryWriterUI', () => ({
+  StoryWriterWorkspace: (props: {
+    documentContent: string;
+    documentTitle: string;
+    openDocumentTabs: Array<{ id: string }>;
+    onCloseProject: () => void;
+    onDocumentChange: (content: string) => void;
+    onEditorHistoryDepthChange: (depth: { undoDepth: number; redoDepth: number }) => void;
+    onOpenDocument: (storyId: string, documentId: string) => void;
+    onAskAssistant: (input: {
+      storyId: string;
+      documentId: string;
+      question: string;
+      conversationTurns?: Array<{ role: string; text: string }>;
+      contextDocuments?: Array<{ storyId: string; documentId: string; source: string }>;
+    }) => Promise<unknown>;
+    onQuit: () => void;
+  }) => (
+    <section>
+      <h1>Workspace</h1>
+      <p>Active: {props.documentTitle}</p>
+      <p>Open tabs: {props.openDocumentTabs.map((tab) => tab.id).join(', ')}</p>
+      <button
+        type="button"
+        onClick={() => props.onDocumentChange(`${props.documentContent} changed`)}
+      >
+        Dirty current
+      </button>
+      <button type="button" onClick={() => props.onDocumentChange('')}>
+        Clear current
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          props.onDocumentChange('Chapter one');
+          props.onEditorHistoryDepthChange({ undoDepth: 2, redoDepth: 0 });
+        }}
+      >
+        Retype saved text
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          props.onDocumentChange('Chapter one');
+          props.onEditorHistoryDepthChange({ undoDepth: 0, redoDepth: 1 });
+        }}
+      >
+        Undo current to save point
+      </button>
+      <button type="button" onClick={() => props.onOpenDocument('story-main', 'chapter-2')}>
+        Open Chapter 2
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          void props
+            .onAskAssistant({
+              storyId: 'story-main',
+              documentId: 'chapter-1',
+              question: 'Test assistant error',
+            })
+            .catch(() => undefined);
+        }}
+      >
+        Ask assistant
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          void props.onAskAssistant({
+            storyId: 'story-main',
+            documentId: 'chapter-1',
+            question: 'Use the requested context',
+            contextDocuments: [
+              {
+                storyId: 'story-main',
+                documentId: 'chapter-2',
+                source: 'requested',
+              },
+            ],
+          });
+        }}
+      >
+        Ask assistant with requested context
+      </button>
+      <button type="button" onClick={props.onCloseProject}>
+        Close project
+      </button>
+      <button type="button" onClick={props.onQuit}>
+        Quit
+      </button>
+    </section>
+  ),
+}));
+
+/**
+ * Stores the workspace value used by the App workflow.
+ */
+const workspace = {
+  project_id: 'project-1',
+  project_name: 'Dirty Close',
+  root_path: '/tmp/project',
+  active_story_id: 'story-main',
+  active_document_id: 'chapter-1',
+  stories: [
+    {
+      id: 'story-main',
+      project_id: 'project-1',
+      name: 'Dirty Close',
+      kind: 'novel',
+      status: 'draft',
+      logline: '',
+      timeline_anchor: null,
+      display_order: 0,
+    },
+  ],
+  documents: [
+    {
+      id: 'chapter-1',
+      story_id: 'story-main',
+      title: 'Chapter 1',
+      kind: 'chapter',
+      status: 'draft',
+      content_path: '',
+      metadata_path: '',
+      display_order: 0,
+      word_count: 2,
+      scene_count: 0,
+      created_at: '',
+      updated_at: '',
+      last_saved_at: null,
+    },
+    {
+      id: 'chapter-2',
+      story_id: 'story-main',
+      title: 'Chapter 2',
+      kind: 'chapter',
+      status: 'draft',
+      content_path: '',
+      metadata_path: '',
+      display_order: 1,
+      word_count: 2,
+      scene_count: 0,
+      created_at: '',
+      updated_at: '',
+      last_saved_at: null,
+    },
+  ],
+};
+
+/**
+ * Stores the chapter One value used by the App workflow.
+ */
+const chapterOne = {
+  story_id: 'story-main',
+  document_id: 'chapter-1',
+  title: 'Chapter 1',
+  content: 'Chapter one',
+  word_count: 2,
+  scene_count: 0,
+  last_saved_at: null,
+};
+
+/**
+ * Stores the chapter Two value used by the App workflow.
+ */
+const chapterTwo = {
+  story_id: 'story-main',
+  document_id: 'chapter-2',
+  title: 'Chapter 2',
+  content: 'Chapter two',
+  word_count: 2,
+  scene_count: 0,
+  last_saved_at: null,
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  Object.defineProperty(window, '__TAURI_INTERNALS__', {
+    configurable: true,
+    value: { metadata: { currentWindow: { label: 'main' } } },
+  });
+  useAppStore.setState({ project: null });
+  useStartFromHomeStore.setState({ recentProjects: [], loading: false, error: null });
+  mocks.destroyWindow.mockResolvedValue(undefined);
+  mocks.onCloseRequested.mockResolvedValue(vi.fn());
+  mocks.listRecentProjects.mockResolvedValue([]);
+  mocks.removeRecentProject.mockResolvedValue([]);
+  mocks.listModelProfiles.mockResolvedValue({
+    profiles: [],
+    active_profile_id: null,
+    active_profile: null,
+    test_result: null,
+  });
+  mocks.openExistingProject.mockResolvedValue({
+    id: 'project-1',
+    name: 'Dirty Close',
+    path: '/tmp/project',
+    metadata: {},
+  });
+  mocks.getWorkspaceSummary.mockResolvedValue(workspace);
+  mocks.readActiveDocument.mockResolvedValue(chapterOne);
+  mocks.readProjectDocument.mockImplementation((_path, _storyId, documentId) =>
+    Promise.resolve(documentId === 'chapter-2' ? chapterTwo : chapterOne),
+  );
+  mocks.saveWorkspaceOpenTabs.mockImplementation((_path, tabs, activeTabId) =>
+    Promise.resolve({
+      ...workspace,
+      open_tabs: tabs.map((tab: { storyId: string; documentId: string }) => ({
+        id: `${tab.storyId}:${tab.documentId}`,
+        story_id: tab.storyId,
+        document_id: tab.documentId,
+      })),
+      active_tab_id: activeTabId,
+      tabs_initialized: true,
+    }),
+  );
+  mocks.focusProjectDocument.mockResolvedValue(chapterTwo);
+  mocks.saveManuscriptText.mockImplementation((_path, input) =>
+    Promise.resolve({
+      activeDocument: {
+        story_id: input.storyId,
+        document_id: input.documentId,
+        title: input.title,
+        content: input.content,
+        word_count: input.content.trim().split(/\s+/).filter(Boolean).length,
+        scene_count: 0,
+        last_saved_at: '2026-05-15T00:00:00Z',
+      },
+    }),
+  );
+  mocks.askAssistantChat.mockResolvedValue({});
+});
+
+/**
+ * Covers the behavior where the app keeps assistant chat failures out of the global feedback center.
+ */
+it('keeps assistant chat failures out of the global feedback center', async () => {
+  mocks.askAssistantChat.mockRejectedValueOnce(
+    new Error('Assistant response was not valid structured JSON'),
+  );
+
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Ask assistant' }));
+
+  await waitFor(() => expect(mocks.askAssistantChat).toHaveBeenCalledTimes(1));
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+});
+
+/**
+ * Covers the behavior where the app passes an open unsaved requested context document snapshot to the assistant.
+ */
+it('passes an open unsaved requested context document snapshot to the assistant', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Open Chapter 2' }));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ask assistant with requested context' }));
+
+  await waitFor(() => expect(mocks.askAssistantChat).toHaveBeenCalledTimes(1));
+  expect(mocks.askAssistantChat).toHaveBeenCalledWith(
+    '/tmp/project',
+    expect.objectContaining({
+      contextDocuments: [
+        {
+          storyId: 'story-main',
+          documentId: 'chapter-2',
+          source: 'requested',
+        },
+      ],
+      loadedContextDocuments: [
+        expect.objectContaining({
+          storyId: 'story-main',
+          documentId: 'chapter-2',
+          content: 'Chapter two changed',
+        }),
+      ],
+    }),
+  );
+});
+
+/**
+ * Covers the behavior where the app passes open unsaved document snapshots as an internal assistant cache.
+ */
+it('passes open unsaved document snapshots as an internal assistant cache', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Open Chapter 2' }));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ask assistant' }));
+
+  await waitFor(() => expect(mocks.askAssistantChat).toHaveBeenCalledTimes(1));
+  expect(mocks.askAssistantChat).toHaveBeenCalledWith(
+    '/tmp/project',
+    expect.objectContaining({
+      loadedContextDocuments: [
+        expect.objectContaining({
+          storyId: 'story-main',
+          documentId: 'chapter-2',
+          content: 'Chapter two changed',
+        }),
+      ],
+    }),
+  );
+});
+
+/**
+ * Covers the behavior where the app passes an open blank requested context document snapshot instead of relying on
+ * disk.
+ */
+it('passes an open blank requested context document snapshot instead of relying on disk', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Open Chapter 2' }));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Clear current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ask assistant with requested context' }));
+
+  await waitFor(() => expect(mocks.askAssistantChat).toHaveBeenCalledTimes(1));
+  expect(mocks.askAssistantChat).toHaveBeenCalledWith(
+    '/tmp/project',
+    expect.objectContaining({
+      loadedContextDocuments: [
+        expect.objectContaining({
+          storyId: 'story-main',
+          documentId: 'chapter-2',
+          content: '',
+          wordCount: 0,
+        }),
+      ],
+    }),
+  );
+});
+
+/**
+ * Covers the behavior where the app restores the project document tabs saved in workspace state.
+ */
+it('restores the project document tabs saved in workspace state', async () => {
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    active_story_id: 'story-main',
+    active_document_id: 'chapter-2',
+    active_tab_id: 'story-main:chapter-2',
+    open_tabs: [
+      { id: 'story-main:chapter-1', story_id: 'story-main', document_id: 'chapter-1' },
+      { id: 'story-main:chapter-2', story_id: 'story-main', document_id: 'chapter-2' },
+    ],
+    tabs_initialized: true,
+  });
+
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+
+  expect(await screen.findByText('Active: Chapter 2')).toBeInTheDocument();
+  expect(
+    screen.getByText('Open tabs: story-main:chapter-1, story-main:chapter-2'),
+  ).toBeInTheDocument();
+  expect(mocks.readProjectDocument).toHaveBeenCalledTimes(2);
+  expect(mocks.readActiveDocument).not.toHaveBeenCalled();
+});
+
+/**
+ * Covers the behavior where the app asks about each dirty document before closing a project and cancel keeps the
+ * project open.
+ */
+it('asks about each dirty document before closing a project and cancel keeps the project open', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Open Chapter 2' }));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Close project' }));
+
+  expect(screen.getByRole('dialog', { name: 'Close project?' })).toHaveTextContent('Chapter 1');
+  expect(screen.getByText('Unsaved document 1 of 2')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Discard and continue' }));
+  expect(screen.getByRole('dialog', { name: 'Close project?' })).toHaveTextContent('Chapter 2');
+  expect(screen.getByText('Unsaved document 2 of 2')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(screen.getByText('Workspace')).toBeInTheDocument();
+});
+
+/**
+ * Covers the behavior where the app keeps a document dirty when the user manually retypes the saved text.
+ */
+it('keeps a document dirty when the user manually retypes the saved text', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Retype saved text' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Close project' }));
+
+  expect(screen.getByRole('dialog', { name: 'Close project?' })).toHaveTextContent('Chapter 1');
+});
+
+/**
+ * Covers the behavior where the app clears dirty state when undo returns the document to the saved history point.
+ */
+it('clears dirty state when undo returns the document to the saved history point', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Undo current to save point' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Close project' }));
+
+  await waitFor(() => expect(screen.queryByText('Workspace')).not.toBeInTheDocument());
+  expect(screen.queryByRole('dialog', { name: 'Close project?' })).not.toBeInTheDocument();
+});
+
+/**
+ * Covers the behavior where the app routes quit through the same per-document dirty close flow.
+ */
+it('routes quit through the same per-document dirty close flow', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+
+  expect(screen.getByRole('dialog', { name: 'Quit StoryWriter?' })).toHaveTextContent('Chapter 1');
+  fireEvent.click(screen.getByRole('button', { name: 'Save and quit' }));
+
+  await waitFor(() => expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(mocks.destroyWindow).toHaveBeenCalledTimes(1));
+});
+
+/**
+ * Covers the behavior where the app destroys the window after discarding the last dirty document on quit.
+ */
+it('destroys the window after discarding the last dirty document on quit', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+  await waitFor(() => expect(mocks.saveManuscriptText).not.toHaveBeenCalled());
+  await waitFor(() => expect(mocks.destroyWindow).toHaveBeenCalledTimes(1));
+});
+
+/**
+ * Covers the behavior where the app destroys the window after discarding every dirty document on quit.
+ */
+it('destroys the window after discarding every dirty document on quit', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Open Chapter 2' }));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+  expect(screen.getByRole('dialog', { name: 'Quit StoryWriter?' })).toHaveTextContent('Chapter 1');
+  fireEvent.click(screen.getByRole('button', { name: 'Discard and continue' }));
+
+  expect(screen.getByRole('dialog', { name: 'Quit StoryWriter?' })).toHaveTextContent('Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+  await waitFor(() => expect(mocks.saveManuscriptText).not.toHaveBeenCalled());
+  await waitFor(() => expect(mocks.destroyWindow).toHaveBeenCalledTimes(1));
+});
+
+/**
+ * Covers the behavior where the app destroys the window after saving every dirty document on quit.
+ */
+it('destroys the window after saving every dirty document on quit', async () => {
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Open Chapter 2' }));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+  expect(screen.getByRole('dialog', { name: 'Quit StoryWriter?' })).toHaveTextContent('Chapter 1');
+  fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }));
+
+  await waitFor(() => expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(screen.getByRole('dialog', { name: 'Quit StoryWriter?' })).toHaveTextContent(
+      'Chapter 2',
+    ),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Save and quit' }));
+
+  await waitFor(() => expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(mocks.destroyWindow).toHaveBeenCalledTimes(1));
+});
+
+/**
+ * Covers the behavior where the app surfaces native quit failures after the dirty close flow completes.
+ */
+it('surfaces native quit failures after the dirty close flow completes', async () => {
+  mocks.destroyWindow.mockRejectedValueOnce(new Error('window destroy denied'));
+  render(<App />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByRole('button', { name: 'Dirty current' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Quit' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+  await waitFor(() => expect(mocks.destroyWindow).toHaveBeenCalledTimes(1));
+  expect(await screen.findByRole('alert')).toHaveTextContent('window destroy denied');
+});

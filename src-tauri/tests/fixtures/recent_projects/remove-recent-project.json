@@ -1,0 +1,15 @@
+[
+  {
+    "project_id": "project-remove",
+    "name": "Remove Reference Only",
+    "root_path": "/tmp/storywriter-remove-reference",
+    "last_opened_at": "2026-05-02T12:00:00Z",
+    "last_active_story_id": "story-main",
+    "last_active_document_id": "chapter-1",
+    "last_workspace_mode": "files",
+    "missing": false,
+    "word_count": 200,
+    "story_count": 1,
+    "active_branch": "local"
+  }
+]

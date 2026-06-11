@@ -1,0 +1,70 @@
+/**
+ * Defines TypeScript contracts for Edit world entries. These shapes mirror backend responses,
+ * project files, or shared UI state used by the world code.
+ */
+import type { ProjectWorkspace, WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
+
+/**
+ * Describes the World Entry Fact Draft shape used by the Edit world entries workflow.
+ */
+export interface WorldEntryFactDraft {
+  id?: string | null;
+  predicate: string;
+  value: string;
+  source?: string | null;
+  status?: string | null;
+  valid_from?: number | null;
+  valid_to?: number | null;
+  confidence?: number | null;
+}
+
+/**
+ * Describes the World Entry Details shape used by the Edit world entries workflow.
+ */
+export interface WorldEntryDetails {
+  entry: WorkspaceWorldEntry;
+  notes: string;
+  facts: WorldEntryFactDraft[];
+  workspace: ProjectWorkspace;
+}
+
+/**
+ * Describes the World Entry Draft shape used by the Edit world entries workflow.
+ */
+export interface WorldEntryDraft {
+  categoryId: string;
+  name: string;
+  aliases: string[];
+  status: string;
+  summary: string;
+  notes: string;
+  facts: WorldEntryFactDraft[];
+}
+
+/**
+ * Describes the Save World Entry Input shape used by the Edit world entries workflow.
+ */
+export interface SaveWorldEntryInput extends WorldEntryDraft {
+  entryId: string;
+}
+
+/**
+ * Describes the World Entry Edit Proposal shape used by the Edit world entries workflow.
+ */
+export interface WorldEntryEditProposal {
+  id: string;
+  entry_id: string;
+  instruction: string;
+  summary?: string | null;
+  notes?: string | null;
+  facts: WorldEntryFactDraft[];
+  status: 'proposed' | 'accepted' | 'rejected' | string;
+}
+
+/**
+ * Describes the World Entry Edit Proposal Result shape used by the Edit world entries
+ * workflow.
+ */
+export interface WorldEntryEditProposalResult {
+  proposal: WorldEntryEditProposal;
+}

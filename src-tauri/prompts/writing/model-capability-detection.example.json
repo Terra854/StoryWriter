@@ -1,0 +1,12 @@
+{
+  "workflow": "model_capability_detection",
+  "context_limit_observed": 65536,
+  "structured_output": {
+    "valid_trials": 1,
+    "total_trials": 1,
+    "recovery_required": 0
+  },
+  "structured_output_reliability": "high",
+  "long_form_suitability": "good",
+  "warnings": []
+}

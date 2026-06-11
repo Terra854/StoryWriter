@@ -1,0 +1,36 @@
+{
+  "workflow": "continuity_audit",
+  "status": "success",
+  "user_visible_text": "2 continuity issues found.",
+  "proposed_actions": [
+    {
+      "type": "create_continuity_issue",
+      "severity": "High",
+      "document_id": "chapter-1",
+      "range": { "start": 42, "end": 66 },
+      "message": "The manuscript says Lyra is right-handed, but the loaded canon world entry says she is left-handed.",
+      "related_entry_ids": ["char_lyra"],
+      "related_fact_ids": ["world-entry:char_lyra"],
+      "suggested_action": "Change the manuscript to left-handed, update the world entry, or mark the discrepancy intentional.",
+      "suggested_edit": {
+        "original_text": "Lyra lifted her right hand",
+        "replacement_text": "Lyra lifted her left hand",
+        "review_mode": "replace"
+      }
+    },
+    {
+      "type": "create_continuity_issue",
+      "severity": "Warning",
+      "document_id": "chapter-1",
+      "message": "The chapter premise depends on Lyra leaving the Citadel, but the loaded canon entry says she never leaves it.",
+      "related_entry_ids": ["char_lyra"],
+      "related_fact_ids": ["world-entry:char_lyra"],
+      "suggested_action": "If the premise is not intentional, delete or rebuild the chapter around a character who can leave the Citadel."
+    }
+  ],
+  "metadata": {
+    "checked_entries": ["world-entry:char_lyra"]
+  },
+  "warnings": [],
+  "errors": []
+}

@@ -1,0 +1,13 @@
+{
+  "workflow": "ai_change_attribution",
+  "status": "success",
+  "user_visible_text": "Revision history includes 1 manual and 1 AI-assisted change.",
+  "proposed_actions": [],
+  "metadata": {
+    "manual_count": 1,
+    "ai_assisted_count": 1,
+    "latest_source": "ai_assisted"
+  },
+  "warnings": [],
+  "errors": []
+}

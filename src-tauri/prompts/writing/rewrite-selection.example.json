@@ -1,0 +1,18 @@
+{
+  "workflow": "rewrite",
+  "status": "success",
+  "user_visible_text": "The bell tolled once, slowly.",
+  "proposed_actions": [
+    {
+      "action_type": "stage_manuscript_text",
+      "range_start": 9,
+      "range_end": 21,
+      "replacement_text": "tolled once, slowly"
+    }
+  ],
+  "metadata": {
+    "summary": "Staged rewrite for the selected passage."
+  },
+  "warnings": [],
+  "errors": []
+}

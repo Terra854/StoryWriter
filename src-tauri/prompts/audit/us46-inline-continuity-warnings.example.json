@@ -1,0 +1,14 @@
+{
+  "workflow": "inline_continuity_warnings",
+  "status": "success",
+  "warnings": [
+    {
+      "issue_id": "issue-lyra-location",
+      "range": { "start": 42, "end": 77 },
+      "severity": "Warning",
+      "message": "This passage moves Lyra outside the Citadel while the loaded entry says she never leaves.",
+      "related_entry_ids": ["entry_lyra"]
+    }
+  ],
+  "skipped_issue_ids": ["issue-premise-broad"]
+}

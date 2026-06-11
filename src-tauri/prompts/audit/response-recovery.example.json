@@ -1,0 +1,9 @@
+{
+  "workflow": "assistant_chat",
+  "raw_response": {
+    "status": "success",
+    "content": "Recovered assistant answer."
+  },
+  "recovered": true,
+  "safe_failure": false
+}

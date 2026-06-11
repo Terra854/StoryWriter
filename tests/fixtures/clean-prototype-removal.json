@@ -1,0 +1,34 @@
+{
+  "project": {
+    "id": "project-clean",
+    "name": "Clean Project",
+    "path": "/tmp/clean-project"
+  },
+  "workspace": {
+    "project_id": "project-clean",
+    "project_name": "Clean Project",
+    "root_path": "/tmp/clean-project",
+    "active_story_id": null,
+    "active_document_id": null,
+    "stories": [],
+    "documents": [],
+    "world_categories": [],
+    "world_entries": []
+  },
+  "sampleTokens": [
+    "Existing Project",
+    "The Sun Shard Chronicles",
+    "Hands That Listen",
+    "The Sun Shard",
+    "Lyra",
+    "Vex",
+    "Citadel",
+    "Lord Thorne",
+    "Iren Coal",
+    "Undermarket",
+    "chapter_03.md",
+    "draft/book-1",
+    "llama 3.1 8B",
+    "Past · 3rd-close"
+  ]
+}

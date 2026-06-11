@@ -1,0 +1,18 @@
+/**
+ * Configures the Vitest environment used by unit and React integration tests.
+ */
+import { defineConfig } from 'vitest/config';
+import react from '@vitejs/plugin-react';
+
+/**
+ * Exports the Vitest configuration that decides which files run in the jsdom test environment.
+ */
+export default defineConfig({
+  plugins: [react()],
+  test: {
+    environment: 'jsdom',
+    setupFiles: ['./src/setupTests.ts'],
+    globals: true,
+    exclude: ['**/node_modules/**', '**/dist/**', '**/tests/e2e/**'],
+  },
+});

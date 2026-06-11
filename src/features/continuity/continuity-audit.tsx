@@ -1,0 +1,406 @@
+/**
+ * Renders the Continuity audit interface for the continuity feature. Components here translate
+ * props and store state into author-facing controls.
+ */
+import type {
+  AssistantActiveDocumentInput,
+  AssistantRetrievalStep,
+} from '../ai/assistant-chat.types';
+import { useState } from 'react';
+import {
+  activeContinuityIssues,
+  continuityAuditCanRun,
+  continuityAuditIssueCounts,
+  continuityAuditIssueSeverityClass,
+  continuityAuditIssueSeverityLabel,
+  requestedContinuityDocumentCount,
+} from './continuity-audit.store';
+import type { ContinuityAuditResponse, ContinuityIssue } from './continuity-audit.types';
+
+/**
+ * Describes the Continuity Audit View Props shape used by the Continuity audit workflow.
+ */
+interface ContinuityAuditViewProps {
+  activeDocument: AssistantActiveDocumentInput | null;
+  result?: ContinuityAuditResponse | null;
+  loading?: boolean;
+  error?: string | null;
+  onRun: () => void;
+  onStageIssueEdit?: (issue: ContinuityIssue) => void;
+  onStageAllIssueEdits?: (issues: ContinuityIssue[]) => void;
+  selectedIssueId?: string | null;
+  onSelectIssue?: (issueId: string) => void;
+  onUpdateIssueState?: (
+    issue: ContinuityIssue,
+    status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
+  ) => void;
+}
+
+/**
+ * Renders or coordinates Continuity Audit View for the Continuity audit UI flow.
+ */
+export function ContinuityAuditView({
+  activeDocument,
+  result = null,
+  loading = false,
+  error = null,
+  onRun,
+  onStageIssueEdit,
+  onStageAllIssueEdits,
+  selectedIssueId = null,
+  onSelectIssue,
+  onUpdateIssueState,
+}: ContinuityAuditViewProps) {
+  const allIssues = result?.issues ?? [];
+  const issues = activeContinuityIssues(allIssues);
+  const hiddenIssueCount = allIssues.length - issues.length;
+  const counts = continuityAuditIssueCounts(allIssues);
+  const diffSuggestions = issues.filter((issue) => !!issue.suggested_edit);
+  const canRun = continuityAuditCanRun(activeDocument) && !loading;
+  const requestedSourceCount = requestedContinuityDocumentCount(result);
+  const summaryText = result ? auditSummaryText(result) : null;
+
+  return (
+    <aside className="sidebar mode-aside continuity-audit-panel" aria-label="Continuity panel">
+      <div className="ctx-head">
+        <div>
+          <h3>Continuity</h3>
+          <div className="ctx-sub">{activeDocument?.title ?? 'No manuscript open'}</div>
+        </div>
+      </div>
+      <div className="ctx-body">
+        <div className="ctx-section continuity-audit-actions">
+          <button
+            type="button"
+            className={loading ? 'btn-primary audit-progress-button' : 'btn-primary'}
+            disabled={!canRun}
+            onClick={onRun}
+            aria-live={loading ? 'polite' : undefined}
+          >
+            {loading ? (
+              <>
+                <span aria-hidden="true" />
+                <small>Audit in progress</small>
+              </>
+            ) : (
+              'Run audit'
+            )}
+          </button>
+          <button
+            type="button"
+            className="audit-diff-toggle audit-preview-all"
+            disabled={loading || diffSuggestions.length === 0 || !onStageAllIssueEdits}
+            onClick={() => onStageAllIssueEdits?.(diffSuggestions)}
+          >
+            Preview all diffs
+          </button>
+          {!activeDocument && (
+            <p className="audit-empty">Open a manuscript document to audit continuity.</p>
+          )}
+          {activeDocument?.story_id === 'world-entry' && (
+            <p className="audit-empty">Continuity audit runs against manuscript documents.</p>
+          )}
+        </div>
+
+        {error && <div className="world-entry-error">{error}</div>}
+        {!loading &&
+          !result &&
+          !error &&
+          activeDocument &&
+          activeDocument.story_id !== 'world-entry' && (
+            <p className="audit-empty continuity-empty">No audit has run for this document.</p>
+          )}
+
+        {result && (
+          <>
+            <div className="audit-summary" aria-label="Continuity audit summary">
+              <AuditStat className="sev-high" value={counts.high} label="High" />
+              <AuditStat className="sev-warning" value={counts.warning} label="Warnings" />
+              <AuditStat className="sev-info" value={counts.info} label="Info" />
+            </div>
+            <AuditRouteTrace result={result} />
+            <AuditRetrievalTrace steps={result.retrieval_steps} />
+            {hiddenIssueCount > 0 && (
+              <div className="audit-note audit-state-note">
+                <strong>{hiddenIssueCount} hidden</strong>
+                <span>Resolved, ignored, or planned findings are hidden from active warnings.</span>
+              </div>
+            )}
+            {issues.length > 0 && (
+              <div className="audit-section-head audit-findings-head">
+                <span>Findings</span>
+                <span>
+                  {issues.length} issue{issues.length === 1 ? '' : 's'}
+                </span>
+              </div>
+            )}
+            <div className="audit-list" aria-label="Continuity issues">
+              {issues.length === 0 ? (
+                <AuditEmptyResult
+                  summary={summaryText}
+                  requestedSourceCount={requestedSourceCount}
+                />
+              ) : (
+                issues.map((issue) => (
+                  <ContinuityIssueCard
+                    key={issue.id}
+                    issue={issue}
+                    onStageIssueEdit={onStageIssueEdit}
+                    selected={issue.id === selectedIssueId}
+                    onSelectIssue={onSelectIssue}
+                    onUpdateIssueState={onUpdateIssueState}
+                  />
+                ))
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+/**
+ * Renders or coordinates Audit Empty Result for the Continuity audit UI flow.
+ */
+function AuditEmptyResult({
+  summary,
+  requestedSourceCount,
+}: {
+  summary: string | null;
+  requestedSourceCount: number;
+}) {
+  if (summary) {
+    return (
+      <div className="audit-note">
+        <strong>{requestedSourceCount > 0 ? 'Audit completed' : 'Audit response'}</strong>
+        <span>{summary}</span>
+      </div>
+    );
+  }
+
+  return (
+    <p className="audit-empty">
+      {requestedSourceCount > 0
+        ? 'Requested source documents were checked and no continuity issues were returned.'
+        : 'No continuity issues found.'}
+    </p>
+  );
+}
+
+/**
+ * Renders or coordinates Audit Stat for the Continuity audit UI flow.
+ */
+function AuditStat({
+  className,
+  value,
+  label,
+}: {
+  className: string;
+  value: number;
+  label: string;
+}) {
+  return (
+    <div className={`aud-stat ${className}`}>
+      <span className="aud-num">{value}</span>
+      <span className="aud-lbl">{label}</span>
+    </div>
+  );
+}
+
+/**
+ * Renders or coordinates Continuity Issue Card for the Continuity audit UI flow.
+ */
+function ContinuityIssueCard({
+  issue,
+  onStageIssueEdit,
+  selected = false,
+  onSelectIssue,
+  onUpdateIssueState,
+}: {
+  issue: ContinuityIssue;
+  onStageIssueEdit?: (issue: ContinuityIssue) => void;
+  selected?: boolean;
+  onSelectIssue?: (issueId: string) => void;
+  onUpdateIssueState?: (
+    issue: ContinuityIssue,
+    status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
+  ) => void;
+}) {
+  const severityClass = continuityAuditIssueSeverityClass(issue.severity);
+  const severityLabel = continuityAuditIssueSeverityLabel(issue.severity);
+  const where = issue.range ? `${issue.range.start}-${issue.range.end}` : null;
+
+  return (
+    <article className={`audit-card ${severityClass}${selected ? ' selected' : ''}`}>
+      <div className="aud-card-head">
+        <span className={`aud-pill ${severityClass}`}>{severityLabel}</span>
+        <span className="aud-title">Continuity issue</span>
+        {where && <span className="aud-where">{where}</span>}
+      </div>
+      <div className="aud-body">
+        <div className="aud-line">
+          <strong>Issue</strong>
+          <span>{issue.message}</span>
+        </div>
+        {issue.suggested_action && (
+          <div className="aud-line audit-suggestion">
+            <strong>Suggestion</strong>
+            <span>{issue.suggested_action}</span>
+          </div>
+        )}
+        {issue.suggested_edit && (
+          <button
+            type="button"
+            className="audit-diff-toggle"
+            onClick={() => onStageIssueEdit?.(issue)}
+            disabled={!onStageIssueEdit}
+          >
+            View diff in manuscript
+          </button>
+        )}
+        {issue.range && (
+          <button
+            type="button"
+            className="audit-diff-toggle audit-locate-toggle"
+            onClick={() => onSelectIssue?.(issue.id)}
+            disabled={!onSelectIssue}
+          >
+            Show in manuscript
+          </button>
+        )}
+        {onUpdateIssueState && (
+          <div className="audit-state-actions" aria-label="Continuity issue state actions">
+            <button type="button" onClick={() => onUpdateIssueState(issue, 'resolved')}>
+              Resolve
+            </button>
+            <button type="button" onClick={() => onUpdateIssueState(issue, 'ignored')}>
+              Ignore
+            </button>
+            <button type="button" onClick={() => onUpdateIssueState(issue, 'planned_revision')}>
+              Plan revision
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
+/**
+ * Renders or coordinates Audit Route Trace for the Continuity audit UI flow.
+ */
+function AuditRouteTrace({ result }: { result: ContinuityAuditResponse }) {
+  const phases = result.phase_trace ?? [];
+  if (!result.route_mode && phases.length === 0) return null;
+  return (
+    <section className="audit-route-trace" aria-label="Continuity audit route">
+      <div className="audit-section-head">
+        <span>Route</span>
+        <span>{result.route_mode === 'decomposed' ? 'Decomposed' : 'Direct'}</span>
+      </div>
+      {result.route_reason && <p>{result.route_reason}</p>}
+      {phases.length > 0 && (
+        <div className="audit-phase-list">
+          {phases.map((phase, index) => (
+            <div key={`${phase.phase}-${phase.pass_number}-${index}`} className="audit-phase">
+              <strong>{phaseLabel(phase.phase)}</strong>
+              <span>{phase.summary}</span>
+              <small>
+                Pass {phase.pass_number || 1}
+                {phase.bounded_target ? ` · ${phase.bounded_target}` : ''}
+                {' · '}
+                {phase.task_elapsed_seconds}s task · {phase.overall_elapsed_seconds}s overall
+              </small>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Renders or coordinates phase Label for the Continuity audit UI flow.
+ */
+function phaseLabel(phase: string): string {
+  return phase
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+}
+
+/**
+ * Renders or coordinates Audit Retrieval Trace for the Continuity audit UI flow.
+ */
+function AuditRetrievalTrace({ steps }: { steps: AssistantRetrievalStep[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (steps.length === 0) return null;
+  const requestedCount = steps.reduce((total, step) => total + step.requested_documents.length, 0);
+
+  return (
+    <section
+      className="assistant-retrieval continuity-retrieval"
+      aria-label="Continuity source requests"
+    >
+      <button
+        type="button"
+        className="assistant-retrieval-head"
+        onClick={() => setExpanded((value) => !value)}
+        aria-expanded={expanded}
+      >
+        <span>Requested sources</span>
+        <span>
+          {requestedCount} source{requestedCount === 1 ? '' : 's'} · {steps.length} pass
+          {steps.length === 1 ? '' : 'es'}
+        </span>
+      </button>
+      {expanded && (
+        <div className="assistant-retrieval-steps">
+          {steps.map((step) => (
+            <div key={`continuity-pass-${step.pass_number}`} className="assistant-retrieval-step">
+              <div className="assistant-retrieval-step-head">
+                <span>Pass {step.pass_number}</span>
+                <small>{step.continued ? 'Loaded and continued' : 'No further request'}</small>
+              </div>
+              <div className="assistant-retrieval-docs">
+                {step.requested_documents.map((document) => (
+                  <div
+                    key={`${step.pass_number}-${document.story_id}-${document.document_id}`}
+                    className="assistant-retrieval-doc"
+                  >
+                    <span>{document.title}</span>
+                    <small>
+                      {document.story_id}/{document.document_id} ·{' '}
+                      {document.resolution.replace(/_/g, ' ')}
+                    </small>
+                    {document.reason && <small>{document.reason}</small>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Renders or coordinates audit Summary Text for the Continuity audit UI flow.
+ */
+function auditSummaryText(result: ContinuityAuditResponse): string | null {
+  const text = result.parsed_response.user_visible_text?.trim();
+  if (!text || looksLikeRawModelMarkup(text)) {
+    return null;
+  }
+  return text;
+}
+
+/**
+ * Renders or coordinates looks Like Raw Model Markup for the Continuity audit UI flow.
+ */
+function looksLikeRawModelMarkup(text: string): boolean {
+  return /<\|?tool_|<tool_|request_context_documents\s*\{|document_ids\s*:\s*\[/i.test(text);
+}

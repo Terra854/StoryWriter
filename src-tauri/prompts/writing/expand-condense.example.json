@@ -1,0 +1,18 @@
+{
+  "workflow": "expand",
+  "status": "success",
+  "user_visible_text": "She waited by the cold gate, listening until the hinge settled into silence.",
+  "proposed_actions": [
+    {
+      "action_type": "stage_manuscript_text",
+      "range_start": 0,
+      "range_end": 11,
+      "replacement_text": "She waited by the cold gate, listening until the hinge settled into silence."
+    }
+  ],
+  "metadata": {
+    "summary": "Staged expansion for the selected passage."
+  },
+  "warnings": [],
+  "errors": []
+}

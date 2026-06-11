@@ -1,0 +1,15 @@
+{
+  "workflow": "context_combination_testing",
+  "status": "completed",
+  "runs": [
+    {
+      "combination_name": "Auto relevant",
+      "context_mode": "auto",
+      "quality_score": 3.8,
+      "continuity_issues_open": 0,
+      "notes": ["Context was sufficient and not overloaded."]
+    }
+  ],
+  "best_context_mode": "auto",
+  "warnings": []
+}

@@ -1,0 +1,187 @@
+// Implements worldbuilding persistence and projections for Create world categories. World
+// documents remain editable project files while derived views are rebuilt from them.
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::models::world_category::WorldCategory;
+use crate::models::world_store_create_world_categories::{
+    CreateWorldCategoryRequest, SaveWorldCategoriesRequest, WorldCategoriesResponse,
+    WorldCategoryInput, WorldCategoryResponse,
+};
+use crate::services::project_store::json_store::{read_json, write_json};
+use crate::services::project_store::manifest_repository::read_manifest;
+use crate::services::project_store::project_lifecycle;
+
+use super::create_world_entries::read_world_entries;
+
+/// Implements the create world category operation for Create world categories.
+pub fn create_world_category(
+    request: CreateWorldCategoryRequest,
+) -> Result<WorldCategoryResponse, String> {
+    let root = Path::new(&request.project_path);
+    let manifest = read_manifest(root)?;
+    let mut categories = read_world_categories(root)?;
+    let display_order = categories.len() as i32 + 1;
+    let category = WorldCategory {
+        id: unique_category_id(&categories, &request.name),
+        project_id: manifest.id,
+        name: required_name(&request.name, "World category name is required.")?,
+        plural_name: request
+            .plural_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}s", request.name.trim())),
+        icon_key: fallback_value(&request.icon_key, "scroll"),
+        accent_color: fallback_value(&request.accent_color, "#d8a76f"),
+        display_order,
+        default_open: true,
+    };
+    categories.push(category.clone());
+    write_world_categories(root, &categories)?;
+
+    Ok(WorldCategoryResponse { category, workspace: project_lifecycle::read_workspace(root)? })
+}
+
+/// Implements the save world categories operation for Create world categories.
+pub fn save_world_categories(
+    request: SaveWorldCategoriesRequest,
+) -> Result<WorldCategoriesResponse, String> {
+    let root = Path::new(&request.project_path);
+    let manifest = read_manifest(root)?;
+    let previous = read_world_categories(root)?;
+    let mut categories = Vec::new();
+
+    for (index, input) in request.categories.iter().enumerate() {
+        categories.push(category_from_input(input, &previous, &manifest.id, index as i32 + 1)?);
+    }
+
+    let category_ids =
+        categories.iter().map(|category| category.id.as_str()).collect::<HashSet<_>>();
+    for entry in read_world_entries(root)? {
+        if !category_ids.contains(entry.category_id.as_str()) {
+            return Err(format!(
+                "Cannot remove category {} while world entry {} still uses it.",
+                entry.category_id, entry.name
+            ));
+        }
+    }
+
+    write_world_categories(root, &categories)?;
+    Ok(WorldCategoriesResponse { categories, workspace: project_lifecycle::read_workspace(root)? })
+}
+
+/// Implements the read world categories operation for Create world categories.
+pub fn read_world_categories(root: impl AsRef<Path>) -> Result<Vec<WorldCategory>, String> {
+    let path = categories_path(root);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut categories: Vec<WorldCategory> = read_json(path)?;
+    categories.sort_by_key(|category| category.display_order);
+    Ok(categories)
+}
+
+/// Implements the write world categories operation for Create world categories.
+pub fn write_world_categories(
+    root: impl AsRef<Path>,
+    categories: &[WorldCategory],
+) -> Result<(), String> {
+    write_json(categories_path(root), &categories)
+}
+
+/// Implements the category from input operation for Create world categories.
+fn category_from_input(
+    input: &WorldCategoryInput,
+    previous: &[WorldCategory],
+    project_id: &str,
+    display_order: i32,
+) -> Result<WorldCategory, String> {
+    let name = required_name(&input.name, "World category name is required.")?;
+    let id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| unique_category_id(previous, &name));
+
+    Ok(WorldCategory {
+        id,
+        project_id: project_id.to_string(),
+        name,
+        plural_name: required_name(&input.plural_name, "World category plural label is required.")?,
+        icon_key: fallback_value(&input.icon_key, "scroll"),
+        accent_color: fallback_value(&input.accent_color, "#d8a76f"),
+        display_order,
+        default_open: input.default_open.unwrap_or(true),
+    })
+}
+
+/// Implements the categories path operation for Create world categories.
+fn categories_path(root: impl AsRef<Path>) -> std::path::PathBuf {
+    root.as_ref().join("world").join("categories.json")
+}
+
+/// Implements the unique category id operation for Create world categories.
+fn unique_category_id(existing: &[WorldCategory], name: &str) -> String {
+    unique_id("cat", name, |candidate| existing.iter().any(|category| category.id == candidate))
+}
+
+/// Implements the unique id operation for Create world categories.
+pub fn unique_id(prefix: &str, name: &str, exists: impl Fn(&str) -> bool) -> String {
+    let slug = slugify(name);
+    let base = if slug.is_empty() { prefix.to_string() } else { format!("{prefix}_{slug}") };
+    if !exists(&base) {
+        return base;
+    }
+
+    for suffix in 2.. {
+        let candidate = format!("{base}_{suffix}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+
+    unreachable!()
+}
+
+/// Implements the slugify operation for Create world categories.
+pub fn slugify(value: &str) -> String {
+    let mut slug = String::new();
+    let mut previous_separator = false;
+
+    for character in value.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            previous_separator = false;
+        } else if !previous_separator {
+            slug.push('_');
+            previous_separator = true;
+        }
+    }
+
+    slug.trim_matches('_').to_string()
+}
+
+/// Implements the fallback value operation for Create world categories.
+fn fallback_value(value: &str, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Implements the required name operation for Create world categories.
+fn required_name(value: &str, message: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(message.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}

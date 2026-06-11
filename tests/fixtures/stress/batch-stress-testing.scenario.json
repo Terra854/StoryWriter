@@ -1,0 +1,23 @@
+{
+  "id": "batch-scenario",
+  "name": "Batch Scenario",
+  "genre": "adventure",
+  "target_length_words": 500,
+  "story_count": 1,
+  "worldbuilding_density": "medium",
+  "timeline_complexity": "linear",
+  "fixture": {
+    "mode": "generate",
+    "seed": "batch-seed",
+    "required_categories": ["characters", "locations"],
+    "intentional_contradictions": 0
+  },
+  "workflows": ["create_fixture", "draft_chapters", "quality_evaluate", "compatibility_report"],
+  "context_combinations": [{ "name": "auto", "mode": "auto" }],
+  "evaluation_goals": ["batch aggregate comparison"],
+  "story_plan": {
+    "title": "Batch Story",
+    "premise": "A repeatable scenario checks batch aggregation.",
+    "chapter_titles": ["Batch Opening"]
+  }
+}

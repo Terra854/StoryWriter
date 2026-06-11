@@ -1,0 +1,31 @@
+/**
+ * Defines TypeScript contracts for Timeline events. These shapes mirror backend responses,
+ * project files, or shared UI state used by the world code.
+ */
+import type { ProjectWorkspace, WorkspaceTimelineEvent } from '../workspace/projectWorkspace.types';
+
+/**
+ * Names the Timeline Event Record contract so related code can share one typed shape.
+ */
+export type TimelineEventRecord = WorkspaceTimelineEvent;
+
+/**
+ * Describes the Timeline Event Draft shape used by the Timeline events workflow.
+ */
+export interface TimelineEventDraft {
+  id?: string;
+  title: string;
+  description: string;
+  date_mode: 'exact' | 'approximate' | 'relative' | 'unknown' | string;
+  year: number | null;
+  relative_to_event_id?: string | null;
+  tags: string[];
+}
+
+/**
+ * Describes the Timeline Events Result shape used by the Timeline events workflow.
+ */
+export interface TimelineEventsResult {
+  events: TimelineEventRecord[];
+  workspace: ProjectWorkspace;
+}

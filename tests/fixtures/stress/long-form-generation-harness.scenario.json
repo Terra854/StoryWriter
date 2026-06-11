@@ -1,0 +1,37 @@
+{
+  "id": "long-form-generation-harness",
+  "name": "Long Form Harness Fixture",
+  "genre": "secondary-world fantasy",
+  "target_length_words": 720,
+  "story_count": 1,
+  "worldbuilding_density": "medium",
+  "timeline_complexity": "branching",
+  "fixture": {
+    "mode": "generate",
+    "seed": "bell-moon-seed",
+    "required_categories": ["characters", "locations", "conflicts"],
+    "intentional_contradictions": 1
+  },
+  "workflows": [
+    "outline_story",
+    "chapter_plan",
+    "draft_chapters",
+    "continuity_audit",
+    "revise_chapters",
+    "quality_evaluate"
+  ],
+  "context_combinations": [
+    { "name": "pinned-and-automatic", "mode": "pinned+automatic" },
+    { "name": "automatic-only", "mode": "automatic" }
+  ],
+  "evaluation_goals": [
+    "complete multi-chapter artifact",
+    "trace context choices",
+    "record quality findings"
+  ],
+  "story_plan": {
+    "title": "The Glass Bridge Trial",
+    "premise": "A performer tests a fragile alliance while the city watches for contradictions.",
+    "chapter_titles": ["Glass Overture", "Mirror Verdict", "Ash Encore"]
+  }
+}

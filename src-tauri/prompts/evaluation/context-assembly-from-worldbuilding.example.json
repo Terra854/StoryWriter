@@ -1,0 +1,26 @@
+{
+  "workflow": "assistant_chat",
+  "context_plan": {
+    "id": "context_plan_chapter-1_assistant_chat",
+    "included": [
+      {
+        "item_type": "world_entry",
+        "id": "entry_lyra",
+        "title": "Lyra",
+        "reason": "Pinned by user",
+        "priority": 0
+      },
+      {
+        "item_type": "world_entry",
+        "id": "entry_citadel",
+        "title": "Citadel",
+        "reason": "Mentioned in active document or question",
+        "priority": 10
+      }
+    ],
+    "excluded": [],
+    "truncated": [],
+    "estimated_input_tokens": 44,
+    "limit": 32768
+  }
+}

@@ -88,6 +88,24 @@ pub fn select_large_task_route(input: LargeTaskRouteInput<'_>) -> LargeTaskRoute
     )
 }
 
+/// Resolve fit after the exact target, required pins and minimum output are known.
+/// Splitting cannot repair an impossible output cap or an empty input allowance.
+pub fn route_by_budget(
+    budget: &crate::models::context::TokenBudget,
+    allow_split: bool,
+) -> Result<LargeTaskRouteMode, String> {
+    if budget.shortfall == 0 {
+        return Ok(LargeTaskRouteMode::Direct);
+    }
+    if allow_split
+        && budget.preferred >= budget.minimum
+        && budget.window.saturating_sub(budget.margin) > budget.minimum
+    {
+        return Ok(LargeTaskRouteMode::Decomposed);
+    }
+    budget.require_fit().map(|_| LargeTaskRouteMode::Direct)
+}
+
 /// Implements the select large task route for profile operation for Large task routing.
 pub fn select_large_task_route_for_profile(
     workflow: LargeTaskWorkflow,

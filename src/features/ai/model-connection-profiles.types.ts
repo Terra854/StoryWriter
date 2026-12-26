@@ -18,7 +18,8 @@ export interface ModelProfile {
   model_name: string;
   request_mode: string;
   context_limit: number;
-  api_key?: string | null;
+  has_credential?: boolean;
+  credential_storage?: 'none' | 'native' | 'session' | 'migration_pending' | 'unavailable';
   temperature_defaults: TemperatureDefaults;
   decomposition_enabled?: boolean;
   /**
@@ -47,7 +48,10 @@ export interface ModelProfileDraft {
   model_name: string;
   request_mode: string;
   context_limit: number;
+  /** Only held until a user-confirmed replacement is submitted. */
   api_key?: string | null;
+  credentialAction?: 'keep' | 'replace' | 'clear';
+  sessionOnly?: boolean;
   temperature_defaults: TemperatureDefaults;
   decomposition_enabled: boolean;
   supports_json_response_format: boolean;

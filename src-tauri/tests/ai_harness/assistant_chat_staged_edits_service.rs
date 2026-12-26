@@ -281,13 +281,13 @@ fn assistant_chat_sanitizes_polish_that_adds_markdown_emphasis() {
         .any(|warning| warning.contains("document Markdown edit repair")));
 }
 
-/// Checks that assistant chat repairs sparse long document polish.
+/// One intentional change in a complete manuscript is advice to review, not a reason to resend.
 #[test]
-fn assistant_chat_repairs_sparse_long_document_polish() {
+fn assistant_chat_keeps_the_first_complete_polish_for_review() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Sparse Polish")
         .expect("create");
-    let mut lines = (0..500)
+    let lines = (0..500)
         .map(|index| format!("This line {index} could be clearer in context."))
         .collect::<Vec<_>>();
     let content = format!("{}\n", lines.join("\n"));
@@ -295,11 +295,6 @@ fn assistant_chat_repairs_sparse_long_document_polish() {
     let mut sparse_lines = lines.clone();
     sparse_lines[0] = "This line 0 is clearer in context.".to_string();
     let sparse_replacement = format!("{}\n", sparse_lines.join("\n"));
-
-    lines[0] = "This opening line is clearer in context.".to_string();
-    lines[200] = "This middle line is clearer in context.".to_string();
-    lines[400] = "This closing line is clearer in context.".to_string();
-    let complete_replacement = format!("{}\n", lines.join("\n"));
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
         project_path: project.path,
@@ -310,7 +305,7 @@ fn assistant_chat_repairs_sparse_long_document_polish() {
         sampling_mode: Some("drafting".to_string()),
         conversation_turns: Vec::new(),
         model_response: None,
-        model_responses: vec![sparse_replacement, complete_replacement.clone()],
+        model_responses: vec![sparse_replacement.clone()],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
             document_id: "chapter-1".to_string(),
@@ -328,12 +323,12 @@ fn assistant_chat_repairs_sparse_long_document_polish() {
         .staged_edit
         .unwrap_or_else(|| panic!("staged edit: {:?}", response.parsed_response));
     assert_eq!(staged.original_text.trim_end(), content.trim_end());
-    assert_eq!(staged.replacement_text.trim_end(), complete_replacement.trim_end());
+    assert_eq!(staged.replacement_text.trim_end(), sparse_replacement.trim_end());
     assert!(response
         .parsed_response
         .warnings
         .iter()
-        .any(|warning| warning.contains("document Markdown edit repair")));
+        .any(|warning| warning.contains("changed only 1 line")));
 }
 
 /// Checks that assistant chat repairs truncated long document polish.
@@ -460,7 +455,7 @@ fn assistant_chat_uses_local_validation_on_default_semantic_broad_rewrite_path()
     let replacement =
         "# Crimson Matinee\n\nYuzuki carried Aiko and Sayuri as remembered courage in the wing.";
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -494,18 +489,16 @@ fn assistant_chat_uses_local_validation_on_default_semantic_broad_rewrite_path()
     assert!(response.parsed_response.metadata.get("prose_quality_audit").is_none());
 }
 
-/// Checks that assistant chat repairs broad rewrite that contradicts requested relationship.
+/// Compare the terms in the instruction with the original proposal before suggesting review.
 #[test]
-fn assistant_chat_repairs_broad_rewrite_that_contradicts_requested_relationship() {
+fn assistant_chat_flags_contradictory_relationship_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Relation Revamp")
         .expect("create");
     let content =
         "# Archive Night\n\nRowan and Ilya sealed the vault together before Meridian woke.";
     let invalid_replacement = "# Archive Night\n\nMeridian woke with Rowan and Ilya inside its memory, although Rowan and Ilya had never known each other.";
-    let repaired_replacement = "# Archive Night\n\nMeridian woke with Rowan and Ilya's old married partnership braided through its memory, carrying the trust and vows that once let them seal the vault together.";
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -519,7 +512,6 @@ fn assistant_chat_repairs_broad_rewrite_that_contradicts_requested_relationship(
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make Meridian the revised premise formed from the source elements.","revision_brief":"Rewrite the manuscript around the transformed relationship.","new_premise_requirements":["Meridian carries the source elements"],"invalidated_old_facts":["Rowan and Ilya no longer act independently"],"required_transformations":["Internalize the source elements"],"scene_functions_to_preserve":["vault pressure"],"source_elements_requiring_trace":["Meridian"],"forbidden_reinterpretations":[],"shallow_failure_modes":[],"validation_checks":["Required source traces remain visible"]},"warnings":[],"errors":[]}"#.to_string(),
             invalid_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -534,35 +526,33 @@ fn assistant_chat_repairs_broad_rewrite_that_contradicts_requested_relationship(
     }))
     .expect("assistant response");
 
-    let staged = response
-        .staged_edit
-        .unwrap_or_else(|| panic!("staged edit: {:?}", response.parsed_response));
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(staged.replacement_text.contains("partnership"));
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, invalid_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(
+        advice.iter().any(|v| {
+            let note = v.as_str().unwrap();
+            note.contains("partners") && note.contains("never known each other")
+        }),
+        "{advice:?}"
+    );
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("relationship validation")));
-    let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
-    assert!(prompt.contains("Relationship obligation validation failed"));
-    assert!(prompt.contains("Rowan"));
-    assert!(prompt.contains("Ilya"));
-    assert!(prompt.contains("married"));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
-/// Checks that assistant chat repairs broad rewrite with shallow relationship trace.
+/// An inferred relationship may be implicit and should never cause an automatic rewrite.
 #[test]
-fn assistant_chat_repairs_broad_rewrite_with_shallow_relationship_trace() {
+fn assistant_chat_flags_shallow_relationship_trace_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Relation Trace")
         .expect("create");
     let content = "# Lantern House\n\nMira and Sol kept the lantern house through every storm.";
     let shallow_replacement =
         "# Lantern House\n\nAurora carried Mira and Sol as two remembered keepers of the lantern house.";
-    let repaired_replacement = "# Lantern House\n\nAurora carried Mira and Sol's old love inside every ritual of the lantern house, remembering the way the couple had steadied each other through storms before becoming one keeper.";
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -576,7 +566,6 @@ fn assistant_chat_repairs_broad_rewrite_with_shallow_relationship_trace() {
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make Aurora the revised premise formed from the source elements.","revision_brief":"Rewrite the manuscript around transformed source elements.","new_premise_requirements":["Aurora carries the source elements"],"invalidated_old_facts":["Mira and Sol no longer act independently"],"required_transformations":["Internalize the source elements"],"scene_functions_to_preserve":["lantern house duty"],"source_elements_requiring_trace":["Mira","Sol"],"relationship_obligations":["Mira + Sol: couple"],"forbidden_reinterpretations":[],"shallow_failure_modes":["Naming the source elements without preserving their relationship"],"validation_checks":["The couple relationship remains visible"]},"warnings":[],"errors":[]}"#.to_string(),
             shallow_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -591,31 +580,26 @@ fn assistant_chat_repairs_broad_rewrite_with_shallow_relationship_trace() {
     }))
     .expect("assistant response");
 
-    let staged = response
-        .staged_edit
-        .unwrap_or_else(|| panic!("staged edit: {:?}", response.parsed_response));
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, shallow_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(advice.iter().any(|v| v.as_str().unwrap().contains("couple")), "{advice:?}");
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("relationship trace validation")));
-    let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
-    assert!(prompt.contains("Relationship trace validation failed"));
-    assert!(prompt.contains("couple"));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
-/// Checks that assistant chat enforces source traces for non person source elements.
+/// Missing place names can indicate intentional allusion, so leave the choice to the author.
 #[test]
-fn assistant_chat_enforces_source_traces_for_non_person_source_elements() {
+fn assistant_chat_flags_missing_place_names_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Object Revamp")
         .expect("create");
     let content = "# Crossing\n\nThe Observatory lowered its signal over North Bridge before dawn.";
     let invalid_replacement = "# Crossing\n\nThe Signal Choir lowered its signal before dawn.";
-    let repaired_replacement = "# Crossing\n\nThe Signal Choir carried The Observatory's old signal and North Bridge's dawn crossing in one voice.";
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -629,7 +613,6 @@ fn assistant_chat_enforces_source_traces_for_non_person_source_elements() {
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make the Signal Choir the revised premise formed from source elements.","revision_brief":"Rewrite the manuscript around transformed source elements.","new_premise_requirements":["The new premise carries the source elements"],"invalidated_old_facts":["The old structures no longer act independently"],"required_transformations":["Internalize structural traces"],"scene_functions_to_preserve":["dawn signal pressure"],"source_elements_requiring_trace":[],"forbidden_reinterpretations":[],"shallow_failure_modes":[],"validation_checks":["Required source traces remain visible"]},"warnings":[],"errors":[]}"#.to_string(),
             invalid_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -644,17 +627,15 @@ fn assistant_chat_enforces_source_traces_for_non_person_source_elements() {
     }))
     .expect("assistant response");
 
-    let staged = response
-        .staged_edit
-        .unwrap_or_else(|| panic!("staged edit: {:?}", response.parsed_response));
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(staged.replacement_text.contains("The Observatory"));
-    assert!(staged.replacement_text.contains("North Bridge"));
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, invalid_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(advice.iter().any(|v| v.as_str().unwrap().contains("North Bridge")), "{advice:?}");
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("source trace validation")));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
 /// Checks that assistant chat rejects scaffolded broad markdown before staging.
@@ -687,7 +668,7 @@ Yuzuki waited in the wing again.
     let clean_replacement =
         "# Crimson Matinee\n\nYuzuki waited in the wing with two remembered hearts.";
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -732,18 +713,15 @@ Yuzuki waited in the wing again.
     assert!(prompt.contains("no proposed actions"));
 }
 
-/// Checks that assistant chat repairs broad rewrite that drops required source traces.
+/// A name can be absent from a revision without changing its subject.
 #[test]
-fn assistant_chat_repairs_broad_rewrite_that_drops_required_source_traces() {
+fn assistant_chat_flags_missing_character_names_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Source Trace Revamp")
         .expect("create");
     let content = "# Chapter\n\nAiko and Sayuri waited in the wing.\nYuzuki danced alone.";
     let shallow_replacement = "# Chapter\n\nYuzuki danced alone with two unnamed halves.";
-    let repaired_replacement =
-        "# Chapter\n\nYuzuki danced with Aiko's bright courage and Sayuri's careful focus carried inside her, while neither girl remained as a separate actor in the wing.";
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -756,7 +734,6 @@ fn assistant_chat_repairs_broad_rewrite_that_drops_required_source_traces() {
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make Yuzuki the requested new premise created from the source elements.","revision_brief":"Rewrite the manuscript around the source-element transformation.","new_premise_requirements":["Yuzuki embodies the source elements"],"invalidated_old_facts":["Aiko and Sayuri no longer act independently"],"required_transformations":["Carry source traces into Yuzuki without separate actors"],"scene_functions_to_preserve":["wing pressure"],"source_elements_requiring_trace":["Yuzuki"],"forbidden_reinterpretations":["Replacing Aiko and Sayuri with unnamed generic halves"],"shallow_failure_modes":["Dropping the source elements completely"],"validation_checks":["Aiko and Sayuri remain traceable without acting independently"]},"warnings":[],"errors":[]}"#.to_string(),
             shallow_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -771,24 +748,20 @@ fn assistant_chat_repairs_broad_rewrite_that_drops_required_source_traces() {
     }))
     .expect("assistant response");
 
-    let staged = response.staged_edit.expect("staged edit");
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(staged.replacement_text.contains("Aiko"));
-    assert!(staged.replacement_text.contains("Sayuri"));
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, shallow_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(advice.iter().any(|v| v.as_str().unwrap().contains("Aiko")), "{advice:?}");
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("source trace validation")));
-    let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
-    assert!(prompt.contains("Source trace validation failed"));
-    assert!(prompt.contains("Aiko"));
-    assert!(prompt.contains("Sayuri"));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
-/// Checks that assistant chat repairs broad rewrite that compresses story functions.
+/// Changes in length provide useful context while the first complete draft stays reviewable.
 #[test]
-fn assistant_chat_repairs_broad_rewrite_that_compresses_story_functions() {
+fn assistant_chat_flags_condensed_story_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project =
         project_lifecycle::create_project(parent.path(), "Assistant Function Ledger Revamp")
@@ -835,47 +808,7 @@ Mara wrote that down, because someone had to keep the true record."#;
     let compressed_replacement = r#"# River Gate
 
 Meridian remembered Rowan and Ilya when the warning bell rang before dawn. The old gate had once belonged to their separate hands, but now their shared will moved inside one guardian. Meridian sealed the river gate, saved the lower city, and kept the ferry lamps burning. The council later recorded that the crisis ended at sunrise."#;
-    let repaired_replacement = r#"# River Gate
-
-The warning bell rang before dawn, while the ferry lamps still trembled on the black water. Meridian stood at the toll arch with the old ledger tucked against its ribs and one hand already resting on the gate chains. It had Rowan's habit of counting every cost before moving and Ilya's habit of moving before fear could turn into law. The city had slept through three false alarms that winter. This one made the river answer back.
-
-"Tell me that is another broken pulley," Mara said, arriving with her coat half-buttoned and ink on her cheek.
-
-"It is not another broken pulley," Meridian said. The dry humor in its voice sounded like an old exchange remembered from two mouths at once. "And before breakfast, apparently, I still do not lie."
-
-The joke should have helped. It did not. Beyond the bridge, a second bell answered from the south tower, then a third from the drowned chapel. Every signal named the same impossible thing: the river gate was opening from below.
-
-Mara looked from the ledger to the chain wheel. "The council wants the gate sealed and the boats released."
-
-"They cannot have both."
-
-"They know."
-
-For a moment Meridian did not move. The gate had been built by Rowan's family, repaired by Ilya's, and cursed by everyone who had ever paid a toll there. Both histories pressed through its fused memory with equal force. If the gate failed, the lower city would flood. If it held, the ferry crews trapped outside the wall would drown.
-
-Meridian opened the ledger with Rowan's precision and set both hands on the chain wheel with Ilya's strength.
-
-"Same as the lockhouse fire?" Mara asked, because she had heard the story often enough to know it mattered.
-
-"Same as the lockhouse fire," Meridian said, and smiled without looking away from the river. "I read. I pull. I argue with myself afterward."
-
-It worked while the bells multiplied. Meridian called measurements, counterweights, names of boats, names of streets. Then it hauled the wheel until the chain cut through its gloves. Mara ran messages between the toll arch and the shouting council clerk. Once, when the wheel slipped, Meridian caught itself against the stone and laughed in the sharp, breathless way Rowan and Ilya had once laughed together when fear had no time to finish.
-
-At sunrise, the river gate locked. The lower city stayed dry. Outside the wall, seven ferry lamps still burned.
-
-Only then did Mara notice that Meridian's hands were bleeding.
-
-"You should have told me," she said.
-
-"You were busy being dramatic."
-
-"I was taking minutes."
-
-"Then write that the city was saved by a very quiet argument."
-
-Mara wrote that down, because someone had to keep the true record."#;
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -889,7 +822,6 @@ Mara wrote that down, because someone had to keep the true record."#;
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make Meridian the revised premise formed from the source elements.","revision_brief":"Rewrite the manuscript around Meridian while preserving the original crisis structure.","new_premise_requirements":["Meridian carries Rowan and Ilya"],"invalidated_old_facts":["Rowan and Ilya no longer act as separate people"],"required_transformations":["Internalize Rowan and Ilya into Meridian"],"scene_functions_to_preserve":["warning bell setup","river gate crisis","council pressure","ferry stakes","Mara witness/payoff","dialogue banter function"],"source_elements_requiring_trace":["Rowan","Ilya"],"forbidden_reinterpretations":["summarizing the crisis instead of dramatizing it"],"shallow_failure_modes":["A compressed summary that drops the gate work and final record beat"],"validation_checks":["The revised manuscript preserves the crisis and payoff"]},"warnings":[],"errors":[]}"#.to_string(),
             compressed_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -904,33 +836,27 @@ Mara wrote that down, because someone had to keep the true record."#;
     }))
     .expect("assistant response");
 
-    let staged = response
-        .staged_edit
-        .unwrap_or_else(|| panic!("staged edit: {:?}", response.parsed_response));
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, compressed_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(advice.iter().any(|v| v.as_str().unwrap().contains("words")), "{advice:?}");
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("local validation")));
-    let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
-    assert!(prompt.contains("Original story function ledger"));
-    assert!(prompt.contains("preservation floor"));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
-/// Checks that assistant chat repairs broad rewrite that fails static quality validation.
+/// An unmatched quote can be intentional in a multi-paragraph speech.
 #[test]
-fn assistant_chat_repairs_broad_rewrite_that_fails_static_quality_validation() {
+fn assistant_chat_flags_unbalanced_quote_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Static Quality")
         .expect("create");
     let content = "# Chapter\n\nAiko and Sayuri waited in the wing.\nYuzuki danced alone.";
     let malformed_replacement =
         "# Chapter\n\nYuzuki whispered, \"Aiko and Sayuri are still with me.\nThe theatre waited.";
-    let repaired_replacement =
-        "# Chapter\n\nYuzuki whispered, \"Aiko and Sayuri are still with me.\"\nThe theatre waited while their shared courage steadied her feet.";
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -943,7 +869,6 @@ fn assistant_chat_repairs_broad_rewrite_that_fails_static_quality_validation() {
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make Yuzuki the requested new premise created from source elements.","revision_brief":"Rewrite the manuscript around the new premise.","new_premise_requirements":["Yuzuki embodies the source elements"],"invalidated_old_facts":["Aiko and Sayuri no longer act independently"],"required_transformations":["Carry source traces into Yuzuki"],"scene_functions_to_preserve":["wing pressure"],"source_elements_requiring_trace":["Aiko","Sayuri"],"forbidden_reinterpretations":[],"shallow_failure_modes":[],"validation_checks":["Dialogue is mechanically sound"]},"warnings":[],"errors":[]}"#.to_string(),
             malformed_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -958,28 +883,26 @@ fn assistant_chat_repairs_broad_rewrite_that_fails_static_quality_validation() {
     }))
     .expect("assistant response");
 
-    let staged = response.staged_edit.expect("staged edit");
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, malformed_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(advice.iter().any(|v| v.as_str().unwrap().contains("quotation marks")), "{advice:?}");
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("local validation")));
-    let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
-    assert!(prompt.contains("unbalanced dialogue quotation marks"));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
-/// Checks that assistant chat repairs broad rewrite with stale event reference.
+/// A reference to recovery may refer to an event outside the selected chapter.
 #[test]
-fn assistant_chat_repairs_broad_rewrite_with_stale_event_reference() {
+fn assistant_chat_flags_possible_stale_reference_without_sending_again() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Stale Event Revamp")
         .expect("create");
     let content = "# Dawn Trial\n\nLena crossed the trial bridge under arrow fire. One arrow cut her palm, but she kept the oath-stone raised until the gate opened.\n\nAfterward, the wound healed under the morning bell.";
     let stale_replacement = "# Dawn Trial\n\nLena crossed the trial bridge in silence and raised the oath-stone until the gate opened.\n\nAfterward, she healed before the morning bell.";
-    let repaired_replacement = "# Dawn Trial\n\nLena crossed the trial bridge beneath quiet arrow fire. One arrow cut her palm, but she kept the oath-stone raised until the gate opened without a shout.\n\nAfterward, the wound healed under the morning bell.";
-
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -992,7 +915,6 @@ fn assistant_chat_repairs_broad_rewrite_with_stale_event_reference() {
         model_responses: vec![
             r#"{"workflow":"assistant_rewrite_semantic_contract","status":"success","user_visible_text":"Semantic rewrite contract prepared.","proposed_actions":[],"metadata":{"requested_change":"Make the trial quieter in tone.","revision_brief":"Rewrite the manuscript with quieter tone while preserving event logic.","new_premise_requirements":["The tone is quieter"],"invalidated_old_facts":[],"required_transformations":["Reduce intensity without removing event support"],"scene_functions_to_preserve":["bridge trial","oath-stone gate opening","injury and healing consequence"],"source_elements_requiring_trace":[],"forbidden_reinterpretations":[],"shallow_failure_modes":["Referencing healing after removing the injury"],"validation_checks":["Event references remain supported"]},"warnings":[],"errors":[]}"#.to_string(),
             stale_replacement.to_string(),
-            repaired_replacement.to_string(),
         ],
         loaded_document: Some(AssistantLoadedDocument {
             story_id: "story-main".to_string(),
@@ -1007,31 +929,30 @@ fn assistant_chat_repairs_broad_rewrite_with_stale_event_reference() {
     }))
     .expect("assistant response");
 
-    let staged = response
-        .staged_edit
-        .unwrap_or_else(|| panic!("staged edit: {:?}", response.parsed_response));
-    assert_eq!(staged.replacement_text, repaired_replacement);
-    assert!(response
-        .parsed_response
-        .warnings
+    let staged = response.staged_edit.expect("the author can review the first proposal");
+    assert_eq!(staged.replacement_text, stale_replacement);
+    let advice = response.parsed_response.metadata["validation_concerns"].as_array().unwrap();
+    assert!(
+        advice.iter().any(|v| v.as_str().unwrap().contains("healing or recovery")),
+        "{advice:?}"
+    );
+    assert!(!response
+        .prepared_request
+        .messages
         .iter()
-        .any(|warning| warning.contains("local validation")));
-    let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
-    assert!(prompt.contains("healing or recovery"));
-    assert!(prompt.contains("injury event"));
+        .any(|m| m.content.contains("Your previous broad rewrite failed")));
 }
 
-/// Checks that assistant chat stages broad rewrite with review required when local validation
-/// still fails.
+/// The author can inspect a complete draft even when a local heuristic raises a concern.
 #[test]
-fn assistant_chat_stages_broad_rewrite_with_review_required_when_local_validation_still_fails() {
+fn assistant_chat_stages_broad_rewrite_with_optional_review_notes() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Review Required")
         .expect("create");
     let content = "# Dawn Trial\n\nLena crossed the trial bridge under arrow fire. One arrow cut her palm, but she kept the oath-stone raised until the gate opened.\n\nAfterward, the wound healed under the morning bell.";
     let stale_replacement = "# Dawn Trial\n\nLena crossed the trial bridge in silence and raised the oath-stone until the gate opened.\n\nAfterward, she healed before the morning bell.";
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1073,7 +994,7 @@ fn assistant_chat_stages_broad_rewrite_with_review_required_when_local_validatio
         .parsed_response
         .warnings
         .iter()
-        .any(|warning| warning.contains("staged for user review instead of blocking")));
+        .any(|warning| warning.contains("Optional review")));
     assert!(response
         .parsed_response
         .warnings
@@ -1268,9 +1189,9 @@ fn assistant_chat_escalates_repeated_tiny_revamp_patch_to_full_document_replacem
         .any(|warning| warning.contains("broader staged edit coverage")));
 }
 
-/// Checks that assistant chat editing mode keeps multiple actions to one focused edit.
+/// A one-edit workflow cannot accept a subset of an interdependent change.
 #[test]
-fn assistant_chat_editing_mode_keeps_multiple_actions_to_one_focused_edit() {
+fn assistant_chat_editing_mode_rejects_multiple_actions_as_a_set() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project =
         project_lifecycle::create_project(parent.path(), "Assistant Focused Edit").expect("create");
@@ -1299,14 +1220,8 @@ fn assistant_chat_editing_mode_keeps_multiple_actions_to_one_focused_edit() {
     }))
     .expect("assistant response");
 
-    let staged = response.staged_edit.expect("staged edit");
-    assert_eq!(staged.hunks.len(), 1);
-    assert_eq!(staged.original_text, "The bell rang quickly.");
-    assert!(response
-        .parsed_response
-        .warnings
-        .iter()
-        .any(|warning| warning.contains("only the first safe edit")));
+    assert!(response.staged_edit.is_none());
+    assert!(response.parsed_response.errors.iter().any(|e| e.contains("one focused edit")));
     let prompt = response.prepared_request.messages.last().expect("prompt").content.as_str();
     assert!(prompt.contains("Assistant mode:\nediting"));
     assert!(prompt.contains("Return at most one stage_manuscript_text action"));
@@ -1352,9 +1267,9 @@ fn assistant_chat_drafting_mode_rejects_overlapping_staged_edits() {
         .any(|error| error.contains("overlapping active-document ranges")));
 }
 
-/// Checks that assistant chat drafting mode stages valid edits when one hunk is invalid.
+/// Missing source evidence for the middle hunk invalidates the whole proposal.
 #[test]
-fn assistant_chat_drafting_mode_stages_valid_edits_when_one_hunk_is_invalid() {
+fn assistant_chat_drafting_mode_rejects_all_edits_when_one_hunk_is_invalid() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project = project_lifecycle::create_project(parent.path(), "Assistant Partial Multi Edit")
         .expect("create");
@@ -1383,16 +1298,8 @@ fn assistant_chat_drafting_mode_stages_valid_edits_when_one_hunk_is_invalid() {
     }))
     .expect("assistant response");
 
-    let staged = response.staged_edit.expect("staged edit");
-    assert_eq!(staged.hunks.len(), 2);
-    assert_eq!(staged.hunks[0].original_text, "The bell rang quickly.");
-    assert_eq!(staged.hunks[1].original_text, "Lyra ran through the gate.");
-    assert!(response.parsed_response.errors.is_empty());
-    assert!(response
-        .parsed_response
-        .warnings
-        .iter()
-        .any(|warning| warning.contains("Skipped 1 invalid assistant edit")));
+    assert!(response.staged_edit.is_none());
+    assert!(!response.parsed_response.errors.is_empty());
 }
 
 /// Checks that assistant chat finds unique original text when range is absent.

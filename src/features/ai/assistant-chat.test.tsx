@@ -9,6 +9,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest';
 
 import { AssistantChatView } from './assistant-chat';
+import { acceptAiEvent, AiPreviewCancelled } from './ai-operation';
 import {
   assistantConversationKey,
   assistantConversationTurnsForRequest,
@@ -737,4 +738,109 @@ it('retries failed assistant requests from the error message', async () => {
 
   await waitFor(() => expect(onAsk).toHaveBeenCalledTimes(2));
   expect(onAsk).toHaveBeenLastCalledWith('Try this again', [], null);
+});
+
+/** Interleaved operation events must never mix drafts or resurrect a finished stream. */
+it('isolates per-session deltas and ignores stale or duplicate terminal events', () => {
+  const state = {
+    operationId: 'request-a',
+    sessionId: 'session-a',
+    targetId: 'chapter-1',
+    sequence: -1,
+    workflow: 'chat' as const,
+    phase: 'starting',
+    text: '',
+    warning: '',
+    terminal: null,
+  };
+  const event = {
+    operation_id: state.operationId,
+    session_id: state.sessionId,
+    target_id: state.targetId,
+    sequence: 1,
+    phase: 'drafting',
+    kind: 'delta' as const,
+    payload: { text: 'Opening words' },
+  };
+  const drawn = acceptAiEvent(state, event);
+  expect(drawn.text).toEqual('Opening words');
+  for (const stray of [
+    { session_id: 'another' },
+    { target_id: 'chapter-2' },
+    { operation_id: 'request-b' },
+    { sequence: 0 },
+  ]) {
+    expect(acceptAiEvent(drawn, { ...event, sequence: 2, ...stray })).toBe(drawn);
+  }
+  const ended = acceptAiEvent(drawn, {
+    ...event,
+    kind: 'terminal',
+    sequence: 2,
+    payload: { status: 'failed' },
+  });
+  expect(ended.text).toEqual('');
+  expect(ended.terminal).toBe('failed');
+  expect(
+    acceptAiEvent(ended, {
+      ...event,
+      kind: 'terminal',
+      sequence: 3,
+      payload: { status: 'complete' },
+    }),
+  ).toBe(ended);
+  expect(acceptAiEvent(ended, { ...event, sequence: 4 })).toBe(ended);
+});
+
+/** Provisional stream text must be visible without forming proposals or announcing every token. */
+it('displays provisional text separately and gives keyboard users a Stop control', () => {
+  const stop = vi.fn();
+  const staged = vi.fn();
+  render(
+    <AssistantChatView
+      activeDocument={document}
+      contextCandidates={[]}
+      messages={[]}
+      loading
+      onAsk={vi.fn()}
+      onStopRequest={stop}
+      onStagedEditProposal={staged}
+      operationProgress={{
+        operationId: 'op',
+        sessionId: 's',
+        targetId: document.document_id,
+        sequence: 1,
+        workflow: 'chat',
+        phase: 'drafting',
+        text: 'Provisional phrase',
+        warning: '',
+        terminal: null,
+      }}
+    />,
+  );
+  const partial = screen.getByText('Provisional phrase');
+  expect(partial.closest('[role="status"]')).toBeNull();
+  expect(staged).not.toHaveBeenCalled();
+  const button = screen.getByRole('button', { name: 'Stop' });
+  button.focus();
+  expect(button).toHaveFocus();
+  fireEvent.click(button);
+  expect(stop).toHaveBeenCalledOnce();
+});
+
+/** Cancelling disclosure leaves the question editable and out of subsequent chat history. */
+it('restores the composer after a cancelled preview', async () => {
+  render(
+    <AssistantChatView
+      activeDocument={document}
+      contextCandidates={[]}
+      messages={[]}
+      onAsk={vi.fn().mockRejectedValue(new AiPreviewCancelled())}
+    />,
+  );
+  const composer = screen.getByLabelText('Ask assistant');
+  fireEvent.change(composer, { target: { value: 'Keep my unsent question' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
+  await waitFor(() => expect(composer).toHaveValue('Keep my unsent question'));
+  expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  expect(screen.getByText('No messages yet.')).toBeInTheDocument();
 });

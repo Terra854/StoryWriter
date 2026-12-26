@@ -19,6 +19,8 @@ export interface DetectModelCapabilitiesRequest {
  * workflow.
  */
 export interface StructuredOutputProbeResult {
+  readable_trials?: number;
+  declared_support?: boolean | null;
   valid_trials: number;
   total_trials: number;
   recovery_required: number;
@@ -30,7 +32,9 @@ export interface StructuredOutputProbeResult {
 export interface ModelCapabilityReport {
   model_profile_id: string;
   status: string;
-  context_limit_observed: number;
+  context_limit_observed: number | null;
+  configured_context_limit?: number;
+  context_limit_claimed?: number | null;
   structured_output: StructuredOutputProbeResult;
   structured_output_reliability: string;
   long_form_suitability: string;

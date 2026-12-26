@@ -34,43 +34,46 @@ fn assistant_chat_decomposes_broad_rewrite_into_section_hunks() {
     let sections = detect_document_sections(content);
     assert_eq!(sections.len(), 2);
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1", "section-2"]),
-            plan_response(&["section-1", "section-2"]),
-            section_response(
-                &sections[0].text,
-                "# Scene 1\nYuzuki carried Aiko's bright courage in every step.\n\n",
-            ),
-            section_response(
-                &sections[1].text,
-                "# Scene 2\nYuzuki watched the stage with Sayuri's careful focus.",
-            ),
-            section_response(
-                &sections[1].text,
-                "# Scene 2\nYuzuki watched the stage with Sayuri's careful focus.",
-            ),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 13,
-            scene_count: 2,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1", "section-2"]),
+                plan_response(&["section-1", "section-2"]),
+                blueprint_response(),
+                section_response(
+                    &sections[0].text,
+                    "# Scene 1\nYuzuki carried Aiko's bright courage in every step.\n\n",
+                ),
+                blueprint_response(),
+                section_response(
+                    &sections[1].text,
+                    "# Scene 2\nYuzuki watched the stage with Sayuri's careful focus.",
+                ),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 13,
+                scene_count: 2,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");
@@ -87,9 +90,11 @@ fn assistant_chat_decomposes_broad_rewrite_into_section_hunks() {
     assert!(trace.phases.iter().any(|phase| phase.phase == "plan"));
     assert!(trace.phases.iter().any(|phase| phase.phase == "assemble"));
     let section_prompt = response.prepared_request.messages[1].content.as_str();
-    assert!(section_prompt.contains("Original story function ledger"));
-    assert!(section_prompt.contains("quoted dialogue exchange"));
-    assert!(section_prompt.contains("Target section exact text"));
+    // The final request may summarize its neighbor, but only section 2 is editable.
+    assert!(section_prompt.contains("Read-only neighbors (never rewrite)"));
+    assert!(section_prompt.contains("Target section id:\nsection-2"));
+    assert!(section_prompt.contains(&format!("Target section exact text:\n{}", sections[1].text)));
+    assert!(!section_prompt.contains(content));
     assert!(section_prompt.contains("Section self-check before responding"));
 }
 
@@ -112,16 +117,15 @@ fn assistant_chat_decomposed_progress_uses_readable_section_labels() {
         conversation_turns: Vec::new(),
         model_response: None,
         model_responses: vec![
+            semantic_contract_response(),
             analysis_response(&["section-1", "section-2"]),
             plan_response(&["section-1", "section-2"]),
+            blueprint_response(),
             section_response(
                 &sections[0].text,
                 "# Scene 1\nYuzuki carried Aiko's bright courage in every step.\n\n",
             ),
-            section_response(
-                &sections[1].text,
-                "# Scene 2\nYuzuki watched the stage with Sayuri's careful focus.",
-            ),
+            blueprint_response(),
             section_response(
                 &sections[1].text,
                 "# Scene 2\nYuzuki watched the stage with Sayuri's careful focus.",
@@ -145,9 +149,12 @@ fn assistant_chat_decomposed_progress_uses_readable_section_labels() {
             event_sink.lock().expect("events").push(event);
         });
 
-    let response =
-        tauri::async_runtime::block_on(ask_assistant_chat_with_progress(request, reporter))
-            .expect("assistant response");
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        |r| ask_assistant_chat_with_progress(r, reporter),
+        request,
+    ))
+    .expect("assistant response");
 
     assert!(response.staged_edit.is_some());
     let labels =
@@ -167,36 +174,41 @@ fn assistant_chat_decomposed_rewrite_uses_semantic_contract_when_supplied() {
     let content = "# Scene 1\nAiko waved from the wing.";
     let sections = detect_document_sections(content);
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            semantic_contract_response(),
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            section_response(
-                &sections[0].text,
-                "# Scene 1\nYuzuki carried the old wing gesture as memory.",
-            ),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                section_response(
+                    &sections[0].text,
+                    "# Scene 1\nYuzuki carried the old wing gesture as memory.",
+                ),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");
@@ -260,32 +272,38 @@ fn assistant_chat_recovers_plain_markdown_section_output() {
     let sections = detect_document_sections(content);
     let replacement = "# Scene 1\nYuzuki carried Aiko's bright courage in every step.";
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            replacement.to_string(),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                replacement.to_string(),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");
@@ -306,33 +324,38 @@ fn assistant_chat_uses_generic_blueprint_before_section_prose() {
     let content = "# Scene 1\nAiko warned Yuzuki from the wing.";
     let sections = detect_document_sections(content);
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            blueprint_response(),
-            section_response(&sections[0].text, "# Scene 1\nYuzuki paused before the wing."),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                section_response(&sections[0].text, "# Scene 1\nYuzuki paused before the wing."),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");
@@ -357,33 +380,42 @@ fn assistant_chat_repairs_invalid_section_target_before_assembly() {
     let content = "# Scene 1\nAiko waved from the wing.";
     let sections = detect_document_sections(content);
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            section_response_without_replacement(&sections[0].text),
-            section_response(&sections[0].text, "# Scene 1\nYuzuki carried Aiko's wave as memory."),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                section_response_without_replacement(&sections[0].text),
+                section_response(
+                    &sections[0].text,
+                    "# Scene 1\nYuzuki carried Aiko's wave as memory.",
+                ),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");
@@ -402,34 +434,40 @@ fn assistant_chat_fails_closed_when_decomposed_sections_remain_invalid() {
         .expect("create");
     let content = "# Scene 1\nAiko waved from the wing.";
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            section_response_without_replacement(content),
-            section_response_without_replacement(content),
-            section_response_without_replacement(content),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                section_response_without_replacement(content),
+                section_response_without_replacement(content),
+                section_response_without_replacement(content),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     assert!(response.staged_edit.is_none());
@@ -451,36 +489,42 @@ fn assistant_chat_repairs_malformed_section_json_instead_of_recovering_it_as_pro
 {"workflow":"assistant_rewrite_validate","status":"success","stage_manuscript_text":"# Scene 1\nAiko stood beside Yuzuki."}
 ```"##;
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            malformed_json.to_string(),
-            section_response(
-                &sections[0].text,
-                "# Scene 1\nYuzuki remembered Aiko's courage without seeing her in the wing.",
-            ),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                malformed_json.to_string(),
+                section_response(
+                    &sections[0].text,
+                    "# Scene 1\nYuzuki remembered Aiko's courage without seeing her in the wing.",
+                ),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");
@@ -501,35 +545,41 @@ fn assistant_chat_anchors_section_rewrite_to_known_section_when_original_text_dr
         .expect("create");
     let content = "# Scene 1\nAiko waved from the wing.";
 
-    let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
-        project_path: project.path,
-        story_id: Some("story-main".to_string()),
-        document_id: Some("chapter-1".to_string()),
-        question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
-            .to_string(),
-        model_profile_id: None,
-        sampling_mode: Some("drafting".to_string()),
-        conversation_turns: Vec::new(),
-        model_response: None,
-        model_responses: vec![
-            analysis_response(&["section-1"]),
-            plan_response(&["section-1"]),
-            section_response(
-                "# Scene 1\nAiko waved from the wing",
-                "# Scene 1\nYuzuki carried Aiko's courage into the wing.",
-            ),
-        ],
-        loaded_document: Some(AssistantLoadedDocument {
-            story_id: "story-main".to_string(),
-            document_id: "chapter-1".to_string(),
-            title: "Chapter 1".to_string(),
-            content: content.to_string(),
-            word_count: 7,
-            scene_count: 1,
-        }),
-        loaded_context_documents: Vec::new(),
-        context_documents: Vec::new(),
-    }))
+    let response = tauri::async_runtime::block_on(crate::chat_provider::chat(
+        true,
+        ask_assistant_chat,
+        AssistantChatRequest {
+            project_path: project.path,
+            story_id: Some("story-main".to_string()),
+            document_id: Some("chapter-1".to_string()),
+            question: "Need to revamp the story as Yuzuki is now a fusion between Aiko and Sayuri."
+                .to_string(),
+            model_profile_id: None,
+            sampling_mode: Some("drafting".to_string()),
+            conversation_turns: Vec::new(),
+            model_response: None,
+            model_responses: vec![
+                semantic_contract_response(),
+                analysis_response(&["section-1"]),
+                plan_response(&["section-1"]),
+                blueprint_response(),
+                section_response(
+                    "# Scene 1\nAiko waved from the wing",
+                    "# Scene 1\nYuzuki carried Aiko's courage into the wing.",
+                ),
+            ],
+            loaded_document: Some(AssistantLoadedDocument {
+                story_id: "story-main".to_string(),
+                document_id: "chapter-1".to_string(),
+                title: "Chapter 1".to_string(),
+                content: content.to_string(),
+                word_count: 7,
+                scene_count: 1,
+            }),
+            loaded_context_documents: Vec::new(),
+            context_documents: Vec::new(),
+        },
+    ))
     .expect("assistant response");
 
     let staged = response.staged_edit.expect("staged edit");

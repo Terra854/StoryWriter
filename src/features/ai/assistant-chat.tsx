@@ -14,6 +14,7 @@ import {
   assistantStagedEditFromResponse,
 } from './assistant-chat.store';
 import { listenForAssistantChatProgress } from './assistant-chat.api';
+import { AiPreviewCancelled, AiOperationStopped, type AiProgress } from './ai-operation';
 import { ContextSelectionTransparencyView } from './context-selection-transparency';
 import { ContextBudgetAwarenessView } from '../context/context-budget-awareness';
 import type {
@@ -45,6 +46,7 @@ interface AssistantChatViewProps {
   progressEvents?: Array<AssistantChatProgressEvent & { receivedAtMs?: number }>;
   externalProgressEvents?: Array<AssistantChatProgressEvent & { receivedAtMs?: number }>;
   nativeProgressListener?: boolean;
+  operationProgress?: AiProgress;
   loading?: boolean;
   error?: string | null;
   draftQuestion?: string;
@@ -114,6 +116,7 @@ export function AssistantChatView({
   progressEvents = [],
   externalProgressEvents = [],
   nativeProgressListener = true,
+  operationProgress,
   loading = false,
   error = null,
   draftQuestion = '',
@@ -176,7 +179,7 @@ export function AssistantChatView({
   const stoppedRequestIdsRef = useRef(new Set<number>());
   const requestSequenceRef = useRef(0);
   const mountedRef = useRef(true);
-  const isProcessing = loading || localLoading;
+  const isProcessing = loading || localLoading || !!operationProgress;
   const externalProgressItems = externalProgressEvents.map((event) => ({
     ...event,
     receivedAtMs: event.receivedAtMs ?? progressNowMs,
@@ -449,6 +452,16 @@ export function AssistantChatView({
       if (activeRequestIdRef.current !== requestId || stoppedRequestIdsRef.current.has(requestId)) {
         return;
       }
+      if (err instanceof AiOperationStopped) return;
+      if (err instanceof AiPreviewCancelled) {
+        // The unsent question stays editable and cannot become conversation history.
+        applyLocalMessages(visibleMessages);
+        if (mountedRef.current) {
+          setQuestion(nextQuestion);
+          composerRef.current?.focus();
+        }
+        return;
+      }
       const failedMessages = assistantMessagesWithError(messagesWithUser, err, {
         kind: 'chat',
         question: nextQuestion,
@@ -538,6 +551,7 @@ export function AssistantChatView({
             visibleMessages.map((message, index) => {
               const stagedEditKey = assistantMessageStagedEditKey(message, index);
               const stagedEdit = visibleStagedEditsByMessageKey[stagedEditKey];
+              const original = visibleMessages[index - 1];
               return (
                 <div
                   key={stagedEditKey}
@@ -545,6 +559,26 @@ export function AssistantChatView({
                 >
                   <span>{message.role}</span>
                   <p>{message.text}</p>
+                  {!!message.reviewAdvice?.length && (
+                    <section aria-label="Optional editorial advice">
+                      {message.reviewAdvice.map((advice, i) => (
+                        <p key={i}>{advice}</p>
+                      ))}
+                      <button
+                        type="button"
+                        className="assistant-error-retry"
+                        onClick={() => {
+                          applyLocalMessages(
+                            visibleMessages.map((item, i) =>
+                              i === index ? { ...item, reviewAdvice: [] } : item,
+                            ),
+                          );
+                        }}
+                      >
+                        Dismiss advice
+                      </button>
+                    </section>
+                  )}
                   {message.role === 'assistant' && stagedEdit && (
                     <AssistantStagedEditSummary
                       proposal={stagedEdit}
@@ -561,10 +595,32 @@ export function AssistantChatView({
                       Retry
                     </button>
                   )}
+                  {message.role === 'assistant' &&
+                    message.kind !== 'error' &&
+                    original?.role === 'user' &&
+                    (!stagedEdit || stagedEdit.workflow === 'assistant_chat') && (
+                      <button
+                        type="button"
+                        className="assistant-error-retry"
+                        disabled={isProcessing}
+                        onClick={() =>
+                          void submitQuestion(original.text, visibleMessages.slice(0, index - 1))
+                        }
+                      >
+                        Regenerate
+                      </button>
+                    )}
                 </div>
               );
             })
           )}
+          {operationProgress?.text && (
+            <div className="assistant-message assistant" aria-live="off">
+              <span>Draft response · incomplete</span>
+              <p>{operationProgress.text}</p>
+            </div>
+          )}
+          {operationProgress?.warning && <div role="alert">{operationProgress.warning}</div>}
           {showProgress && (
             <div
               className="assistant-message assistant assistant-processing"
@@ -577,9 +633,11 @@ export function AssistantChatView({
                 <i aria-hidden="true" />
                 <i aria-hidden="true" />
                 <p>
-                  {assistantProgressTaskTitle(
-                    visibleProgressItems[visibleProgressItems.length - 1],
-                  ) ?? 'Thinking through the current context...'}
+                  {operationProgress?.phase ??
+                    assistantProgressTaskTitle(
+                      visibleProgressItems[visibleProgressItems.length - 1],
+                    ) ??
+                    'Thinking through the current context...'}
                 </p>
               </div>
               <AssistantProgressView events={visibleProgressItems} nowMs={progressNowMs} />

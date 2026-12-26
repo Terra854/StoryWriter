@@ -26,7 +26,8 @@ export function createDefaultModelProfileDraft(): ModelProfileDraft {
     model_name: '',
     request_mode: 'chat',
     context_limit: 32768,
-    api_key: null,
+    credentialAction: 'keep',
+    sessionOnly: false,
     temperature_defaults: defaultTemperatureDefaults(),
     decomposition_enabled: false,
     supports_json_response_format: true,
@@ -44,7 +45,9 @@ export function draftFromProfile(profile: ModelProfile): ModelProfileDraft {
     model_name: profile.model_name,
     request_mode: profile.request_mode || 'chat',
     context_limit: profile.context_limit || 32768,
-    api_key: profile.api_key ?? null,
+    // Never hydrate a saved key, including one from a legacy desktop response.
+    credentialAction: 'keep',
+    sessionOnly: false,
     temperature_defaults: normalizeTemperatureDefaults(profile.temperature_defaults),
     decomposition_enabled:
       !!profile.decomposition_enabled || profile.broad_rewrite_strategy === 'decomposed_sections',
@@ -65,7 +68,8 @@ export function normalizeModelProfileDraft(draft: ModelProfileDraft): ModelProfi
     model_name: draft.model_name.trim(),
     request_mode: draft.request_mode.trim() || 'chat',
     context_limit: Math.max(1024, Math.round(Number(draft.context_limit) || 32768)),
-    api_key: draft.api_key?.trim() || null,
+    api_key: draft.credentialAction === 'replace' ? draft.api_key?.trim() || null : null,
+    sessionOnly: draft.credentialAction === 'replace' && !!draft.sessionOnly,
     temperature_defaults: normalizeTemperatureDefaults(draft.temperature_defaults),
     decomposition_enabled: !!draft.decomposition_enabled,
     supports_json_response_format: draft.supports_json_response_format !== false,
@@ -82,7 +86,8 @@ export function modelProfileCanBeSaved(draft: ModelProfileDraft): boolean {
     normalized.name &&
     normalized.model_service_address &&
     normalized.model_name &&
-    normalized.context_limit >= 1024,
+    normalized.context_limit >= 1024 &&
+    (normalized.credentialAction !== 'replace' || normalized.api_key),
   );
 }
 

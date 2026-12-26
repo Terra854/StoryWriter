@@ -5,10 +5,22 @@ pub mod assistant_chat;
 pub mod assistant_rewrite_decomposition;
 /// Groups context assembly backend code under the Mod module.
 pub mod context_assembly;
+/// Keeps resolved credentials private to the Rust transport.
+pub mod credentials;
 /// Groups context selection transparency backend code under the Mod module.
 pub mod context_selection_transparency;
 /// Groups document sections backend code under the Mod module.
 pub mod document_sections;
+/// Enforce single-use author permission across asynchronous workflows.
+pub mod disclosure;
+/// Shared admission clock and attempt provider.
+pub mod execution;
+/// Operation ownership, deadlines and cancellation.
+pub mod operations;
+/// Incremental decoding and terminal completion evidence.
+pub mod stream_decoder;
+/// Stable request identities for replay and continuation.
+pub mod request_identity;
 /// Groups instruction packs backend code under the Mod module.
 pub mod instruction_packs;
 /// Groups large task routing backend code under the Mod module.
@@ -35,3 +47,6 @@ pub mod template_loader;
 pub mod text_edit;
 /// Groups trace writer backend code under the Mod module.
 pub mod trace_writer;
+
+/// Shared conservative token accounting for every rendered attempt.
+pub mod budget;

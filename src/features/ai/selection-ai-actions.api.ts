@@ -2,7 +2,7 @@
  * Wraps Tauri command calls for Selection ai actions. Keeping backend invocations here makes
  * payload changes visible and keeps React components free of command names.
  */
-import { invokeCommand } from '../../shared/api/tauriClient';
+import { invokeReviewed } from './ai-operation';
 import type {
   SelectionAiActionInput,
   SelectionAiActionResponse,
@@ -56,7 +56,7 @@ function invokeSelectionCommand(
   projectPath: string,
   input: SelectionAiActionInput & { workflow: SelectionAiWorkflow },
 ): Promise<SelectionAiActionResponse> {
-  return invokeCommand<SelectionAiActionResponse>(command, {
+  return invokeReviewed<SelectionAiActionResponse>(input.aiOperation, input.workflow, command, {
     request: {
       project_path: projectPath,
       story_id: input.storyId,

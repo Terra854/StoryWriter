@@ -1,15 +1,16 @@
 // Implements context-selection behavior for Budget awareness projection. These services decide
 // which project documents are included while keeping selection traceable.
-use crate::models::context::{ContextAssemblyPlan, ContextItem};
+use crate::models::context::{ContextAssemblyPlan, OutputClass};
 use crate::models::context_budget_awareness::{ContextBudgetDocument, ContextBudgetSummary};
 use crate::models::context_pin_context_entries::ContextEntryCandidate;
+use crate::services::ai_harness::budget::pack_candidates;
 
 /// Defines the DEFAULT CONTEXT LIMIT constant used by Budget awareness projection.
 pub const DEFAULT_CONTEXT_LIMIT: usize = 32_768;
 
 /// Implements the estimate context tokens operation for Budget awareness projection.
 pub fn estimate_context_tokens(content: &str) -> usize {
-    content.len() / 4 + 1
+    content.len()
 }
 
 /// Implements the build budget plan operation for Budget awareness projection.
@@ -19,31 +20,28 @@ pub fn build_budget_plan(
     candidates: &[ContextEntryCandidate],
     limit: usize,
 ) -> (ContextAssemblyPlan, ContextBudgetSummary, Vec<String>) {
-    let mut estimated_input_tokens =
-        active_document.map(|document| estimate_context_tokens(&document.content)).unwrap_or(0);
-    let included: Vec<_> = candidates
-        .iter()
-        .map(|candidate| {
-            estimated_input_tokens += estimate_context_tokens(&candidate.content);
-            context_item_from_candidate(candidate)
-        })
-        .collect();
-    let usage_ratio = if limit == 0 { 1.0 } else { estimated_input_tokens as f64 / limit as f64 };
-    let (severity, message, warnings) =
-        budget_status(estimated_input_tokens, limit, included.len(), active_document.is_some());
+    let input = active_document.map_or(0, |document| estimate_context_tokens(&document.content));
     let active_id = active_document.map(|document| document.document_id.as_str()).unwrap_or("none");
-    let plan = ContextAssemblyPlan {
-        id: format!("context_budget_{}_{}", active_id, workflow),
-        workflow: workflow.to_string(),
-        included,
-        excluded: Vec::new(),
-        truncated: Vec::new(),
-        estimated_input_tokens,
-        limit,
+    let class = match workflow {
+        "continuity_audit" | "quality_evaluation" => OutputClass::Analysis,
+        "rewrite" | "expand" | "condense" => OutputClass::Selection,
+        "broad_rewrite" | "stress_test" => OutputClass::Prose,
+        _ => OutputClass::Chat,
     };
+    let (plan, _) = pack_candidates(active_id, workflow, input, candidates, limit, class);
+    let estimated_input_tokens = plan.estimated_input_tokens;
+    let reserve = plan.budget.as_ref().unwrap();
+    let total =
+        estimated_input_tokens.saturating_add(reserve.minimum).saturating_add(reserve.margin);
+    let usage_ratio = if limit == 0 { 1.0 } else { total as f64 / limit as f64 };
+    let (severity, message, mut warnings) =
+        budget_status(total, limit, plan.included.len(), active_document.is_some());
+    if let Err(reason) = reserve.require_fit() {
+        warnings.push(reason)
+    }
     let summary = ContextBudgetSummary {
         included_count: plan.included.len(),
-        excluded_count: 0,
+        excluded_count: plan.excluded.len(),
         truncated_count: 0,
         estimated_input_tokens,
         limit,
@@ -53,18 +51,6 @@ pub fn build_budget_plan(
     };
 
     (plan, summary, warnings)
-}
-
-/// Implements the context item from candidate operation for Budget awareness projection.
-fn context_item_from_candidate(candidate: &ContextEntryCandidate) -> ContextItem {
-    ContextItem {
-        item_type: candidate.item_type.clone(),
-        id: candidate.id.clone(),
-        title: candidate.title.clone(),
-        content: candidate.content.clone(),
-        reason: candidate.reason.clone(),
-        priority: candidate.priority,
-    }
 }
 
 /// Implements the budget status operation for Budget awareness projection.
@@ -94,7 +80,7 @@ fn budget_status(
         );
     }
 
-    if limit > 0 && estimated_input_tokens * 100 >= limit * 80 {
+    if limit > 0 && estimated_input_tokens >= limit.saturating_sub(limit / 5) {
         warnings.push("Context is close to the configured model limit.".to_string());
         return (
             "warning".to_string(),

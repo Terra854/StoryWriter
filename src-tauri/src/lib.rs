@@ -11,10 +11,23 @@ pub mod services;
 /// Implements the run operation for Lib.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Expire any prior opt-in before an editor window can start a new operation.
+    if services::ai_harness::trace_writer::expire_startup_captures().is_err() {
+        tracing::warn!("AI diagnostic cleanup failed. Check local capture storage.");
+    }
     tauri::Builder::default()
+        .on_window_event(|window,event|{
+            if matches!(event,tauri::WindowEvent::Destroyed){
+                services::ai_harness::disclosure::PREVIEWS.revoke(window.label(),None);
+                services::ai_harness::operations::REGISTRY.cancel_window(window.label());
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            cmd::ai_operation::prepare_ai_operation,
+            cmd::ai_operation::cancel_ai_operation,
+            cmd::ai_operation::manage_ai_capture,
             cmd::project::create_project,
             cmd::project::create_project_from_home,
             cmd::project::open_project,
@@ -46,12 +59,13 @@ pub fn run() {
             cmd::document_store_chapter_organization::reorder_chapters,
             cmd::document_store_delete_documents::delete_document,
             cmd::document_store_delete_stories::delete_story,
-            cmd::document_store_edit_manuscript_text::edit_manuscript_text,
+            cmd::document_store_edit_manuscript_text::edit_manuscript_text_checked,
+            cmd::document_store_edit_manuscript_text::recover_editor_draft,
             cmd::document_store_focus_mode::focus_mode_status,
             cmd::document_store_unsaved_change_indicators::unsaved_change_indicator_status,
             cmd::document_store_multiple_document_tabs::open_document_tab,
             cmd::document_store_outline_navigation::outline_navigation,
-            cmd::document_store_save_and_save_all::save_all_documents,
+            cmd::document_store_save_and_save_all::save_all_documents_checked,
             cmd::document_store_close_project_safely::close_project_safety_status,
             cmd::document_store_project_tree_navigation::project_tree_navigation,
             cmd::document_store_responsive_workspace_panels::responsive_workspace_panels_status,
@@ -64,9 +78,9 @@ pub fn run() {
             cmd::world_store_create_world_entries::create_world_entry,
             cmd::world_store_delete_world_entries::delete_world_entry,
             cmd::world_store_edit_world_entries::read_world_entry,
-            cmd::world_store_edit_world_entries::update_world_entry,
+            cmd::world_store_edit_world_entries::update_world_entry_checked,
             cmd::world_store_edit_world_entries::propose_world_entry_edit,
-            cmd::world_store_edit_world_entries::accept_world_entry_edit_proposal,
+            cmd::world_store_edit_world_entries::accept_world_entry_edit_proposal_checked,
             cmd::world_store_edit_world_entries::reject_world_entry_edit_proposal,
             cmd::world_store_calendar_configuration::get_calendar_configuration,
             cmd::world_store_calendar_configuration::update_calendar_configuration,
@@ -91,8 +105,8 @@ pub fn run() {
             cmd::settings::get_settings,
             cmd::settings::update_settings,
             cmd::settings::reset_settings_group,
-            cmd::ai_harness_assistant_chat::ask_assistant_chat,
-            cmd::ai_harness_assistant_chat::ask_assistant_chat_with_progress,
+            cmd::ai_harness_assistant_chat::ipc::ask_assistant_chat,
+            cmd::ai_harness_assistant_chat::ipc::ask_assistant_chat_with_progress,
             cmd::ai_harness_context_assembly::assemble_context_from_worldbuilding,
             cmd::ai_harness_context_selection_transparency::summarize_context_selection,
             cmd::ai_harness_instruction_packs::list_instruction_packs,
@@ -103,9 +117,9 @@ pub fn run() {
             cmd::ai_harness_model_connection_profiles::delete_model_profile,
             cmd::ai_harness_model_connection_profiles::test_model_profile,
             cmd::ai_harness_model_capability_detection::detect_model_capabilities,
-            cmd::ai_harness_selection_edit::rewrite_selection,
-            cmd::ai_harness_selection_edit::expand_selection,
-            cmd::ai_harness_selection_edit::condense_selection,
+            cmd::ai_harness_selection_edit::ipc::rewrite_selection,
+            cmd::ai_harness_selection_edit::ipc::expand_selection,
+            cmd::ai_harness_selection_edit::ipc::condense_selection,
             cmd::ai_harness_structured_responses::list_structured_response_contracts,
             cmd::ai_harness_structured_responses::interpret_structured_response,
             cmd::ai_harness_response_recovery::recover_malformed_response,
@@ -113,7 +127,7 @@ pub fn run() {
             cmd::continuity::get_continuity_warnings,
             cmd::continuity::update_continuity_issue_state,
             cmd::continuity::create_planned_revision_from_continuity_issue,
-            cmd::continuity_audit::run_continuity_audit,
+            cmd::continuity_audit::ipc::run_continuity_audit,
             cmd::revisions::revision_command_status,
             cmd::revisions::list_revisions,
             cmd::revisions::preview_revision,
@@ -126,14 +140,19 @@ pub fn run() {
             cmd::import_export::export_project_content,
             cmd::import_export::import_clean_project_content,
             cmd::stress::stress_command_status,
-            cmd::stress_runner_external_agent::run_external_agent_harness,
+            cmd::stress_runner_external_agent::ipc::run_external_agent_harness,
             cmd::stress_runner_batch::generate_test_project_fixture,
-            cmd::stress_runner_batch::run_batch_stress_testing,
+            cmd::stress_runner_batch::ipc::run_batch_stress_testing,
             cmd::stress_runner_batch::resume_long_run,
+            cmd::stress_runner_batch::continue_harness_run,
             cmd::stress_runner_batch::compare_quality_regression,
-            cmd::stress_runner_context_refinement::run_context_combination_testing,
-            cmd::stress_runner_context_refinement::run_multi_pass_refinement,
-            cmd::stress_runner_long_form_generation::run_long_form_generation_harness,
+            cmd::stress_runner_batch::compare_harness_reports,
+            cmd::stress_runner_batch::create_blind_session,
+            cmd::stress_runner_batch::record_blind_vote,
+            cmd::stress_runner_batch::close_blind_session,
+            cmd::stress_runner_context_refinement::ipc::run_context_combination_testing,
+            cmd::stress_runner_context_refinement::ipc::run_multi_pass_refinement,
+            cmd::stress_runner_long_form_generation::ipc::run_long_form_generation_harness,
             cmd::stress_runner_model_neutral_output_contracts::list_model_neutral_output_contracts,
             cmd::stress_runner_model_neutral_output_contracts::get_model_neutral_output_contract,
             cmd::stress_runner_model_neutral_output_contracts::export_model_neutral_output_contract_report,

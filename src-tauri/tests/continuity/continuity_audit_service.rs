@@ -10,6 +10,135 @@ use storytelling_ai_canvas_lib::services::world_store::create_world_categories::
 use storytelling_ai_canvas_lib::services::world_store::create_world_entries::create_world_entry;
 use storytelling_ai_canvas_lib::services::world_store::edit_world_entries::update_world_entry;
 
+/// Surface recurring details even without worldbuilding. A match alone is never a finding.
+#[test]
+fn direct_audit_compares_distant_descriptions_without_inventing_findings() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Recurring detail").unwrap();
+    let draft = "# Start\nThe copper medallion showed a hare.\n# Middle\nIt rained.\n# End\nThe copper medallion showed a swan.";
+    project_lifecycle::save_document(&project.path, "story-main", "chapter-1", draft).unwrap();
+    let reply = serde_json::json!({
+        "workflow":"continuity_audit", "status":"success", "user_visible_text":"Reviewed.",
+        "proposed_actions":[], "metadata":{}, "warnings":[], "errors":[]
+    });
+    let request = serde_json::from_value(serde_json::json!({
+        "project_path":project.path,"story_id":"story-main","document_id":"chapter-1",
+        "model_response":reply.to_string()
+    }))
+    .unwrap();
+    let response = tauri::async_runtime::block_on(run_continuity_audit(request)).unwrap();
+    let prepared = response.prepared_request;
+    let prompt = &prepared.messages.last().unwrap().content;
+    assert!(prompt
+        .contains("The copper medallion showed a hare. / The copper medallion showed a swan."));
+    assert!(response.issues.is_empty());
+    assert_eq!(
+        prepared.context_plan.estimated_input_tokens,
+        storytelling_ai_canvas_lib::services::ai_harness::budget::estimate_messages(
+            &prepared.messages
+        )
+        .unwrap()
+    );
+}
+
+/// Check values against both loaded records, independent of their order in the reply.
+/// A shorter number embedded in the actual count must not count as a second match.
+#[test]
+fn disputed_records_use_the_verified_draft_value_and_loaded_titles() {
+    let parent = tempfile::tempdir().unwrap();
+    let project =
+        project_lifecycle::create_project(parent.path(), "Conflicting manifests").unwrap();
+    let draft = "The cargo weighed 110 tons. The deck held twelve crates.";
+    project_lifecycle::save_document(&project.path, "story-main", "chapter-1", draft).unwrap();
+    let reply = serde_json::json!({
+        "workflow":"continuity_audit", "status":"success", "user_visible_text":"Reviewed.",
+        "proposed_actions":[{
+            "action_type":"create_continuity_issue","severity":"High","message":"Both records disagree with the draft.",
+            "conflicting_records":[{"title":"Invoice","value":"10 tons"},{"title":"entry_log","value":"110 tons"}],
+            "evidence":[{"quote":"The cargo weighed 110 tons."}],
+            "suggested_edit":{"original_text":"110 tons","replacement_text":"10 tons"}
+        },{
+            "action_type":"create_continuity_issue","severity":"High","current_fact":"twelve crates",
+            "message":"The deck load conflicts with Invoice and Logbook.",
+            "evidence":[{"quote":"The deck held twelve crates."}]
+        },{
+            "action_type":"create_continuity_issue","severity":"High","current_fact":"cargo",
+            "message":"Invoice and Logbook both forbid this cargo.",
+            "evidence":[{"quote":"The cargo weighed 110 tons."}]
+        }], "metadata":{}, "warnings":[], "errors":[]
+    });
+    let request = serde_json::from_value(serde_json::json!({
+        "project_path":project.path,"story_id":"story-main","document_id":"chapter-1",
+        "model_response":reply.to_string(),
+        "context_documents":[
+            {"story_id":"world-entry","document_id":"entry_bill"},
+            {"story_id":"world-entry","document_id":"entry_log"}
+        ],
+        "loaded_context_documents":[
+            {"story_id":"world-entry","document_id":"entry_bill","title":"Invoice",
+             "content":"Weight: 10 tons. The deck holds twelve crates.","word_count":8,"scene_count":0},
+            {"story_id":"world-entry","document_id":"entry_log","title":"Logbook",
+             "content":"Weight: 110 tons. The deck holds nine crates.","word_count":8,"scene_count":0}
+        ]
+    }))
+    .unwrap();
+    let result = tauri::async_runtime::block_on(run_continuity_audit(request)).unwrap();
+    let issue = &result.issues[0];
+    assert_eq!(issue.severity, "Warning");
+    assert_eq!(
+        issue.message,
+        "The draft agrees with Logbook (110 tons) and differs from Invoice (10 tons)."
+    );
+    assert!(issue.suggested_edit.is_none());
+    assert_eq!(result.coverage.unwrap().evidence[&issue.id].len(), 1);
+    assert!(result.parsed_response.proposed_actions[0]["suggested_edit"].is_null());
+    let prose = &result.issues[1];
+    assert_eq!(prose.severity, "Warning");
+    assert_eq!(
+        prose.message,
+        "The draft agrees with Invoice (twelve crates) and differs from Logbook (nine crates)."
+    );
+    // Merely naming two records is insufficient to infer a dispute about another fact.
+    assert_eq!(result.issues[2].severity, "High");
+}
+
+/// A direct finding can cite both sides of a contradiction without offering an edit.
+#[test]
+fn direct_audit_locates_only_unique_manuscript_quotes_in_editor_units() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Quoted evidence").unwrap();
+    let draft = "🌊 Green lamp. Silence. Red lamp. Silence. aaa";
+    project_lifecycle::save_document(&project.path, "story-main", "chapter-1", draft).unwrap();
+    let reply = serde_json::json!({
+        "workflow":"continuity_audit", "status":"success", "user_visible_text":"Conflict.",
+        "proposed_actions":[
+            {"action_type":"create_continuity_issue", "message":"Colors conflict.",
+             "severity":"High", "evidence":[{"quote":"Red lamp."},{"quote":"Green lamp."},
+             {"quote":"Green lamp."},{"quote":"Silence."},{"quote":"Invented."}]},
+            {"action_type":"create_continuity_issue", "message":"Uncertain.",
+             "severity":"Info", "evidence":[{"quote":"aa"},{"quote":"Silence."},{"quote":" "}]}
+        ], "metadata":{}, "warnings":[], "errors":[]
+    });
+    let response = tauri::async_runtime::block_on(run_continuity_audit(ContinuityAuditRequest {
+        project_path: project.path,
+        story_id: Some("story-main".into()),
+        document_id: Some("chapter-1".into()),
+        model_response: Some(reply.to_string()),
+        model_responses: vec![],
+        loaded_document: None,
+        loaded_context_documents: vec![],
+        context_documents: vec![],
+        max_passes: None,
+    }))
+    .unwrap();
+    assert_eq!(response.issues.len(), 2);
+    assert_eq!(response.issues[0].range.as_ref().unwrap().start, 3);
+    assert!(response.issues[1].range.is_none());
+    let coverage = response.coverage.unwrap();
+    let spans = &coverage.evidence[&response.issues[0].id];
+    assert_eq!(spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), [(3, 14), (24, 33)]);
+}
+
 /// Checks that continuity audit first pass sends catalog without full world entry notes.
 #[test]
 fn continuity_audit_first_pass_sends_catalog_without_full_world_entry_notes() {
@@ -293,9 +422,9 @@ fn continuity_audit_continues_when_model_requests_bare_world_entry_id() {
     assert_eq!(response.issues[0].severity, "High");
 }
 
-/// Checks that continuity audit repairs summary only issue responses.
+/// A summary cannot justify a new model call, even when a second fixture could invent an edit.
 #[test]
-fn continuity_audit_repairs_summary_only_issue_responses() {
+fn continuity_summary_only_is_unverified_without_a_follow_up() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project =
         project_lifecycle::create_project(parent.path(), "Continuity Repair").expect("create");
@@ -330,23 +459,17 @@ fn continuity_audit_repairs_summary_only_issue_responses() {
         .map(|message| message.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(prompt.contains("Correction required"));
-    assert!(prompt.contains("previous audit response claimed continuity problems"));
-    assert_eq!(response.issues.len(), 1);
-    assert_eq!(response.issues[0].severity, "High");
-    assert_eq!(
-        response.issues[0].suggested_action.as_deref(),
-        Some("Move the scene to night or establish a canon exception.")
-    );
-    let suggested_edit = response.issues[0].suggested_edit.as_ref().expect("suggested edit");
-    assert_eq!(suggested_edit.original_text, "appears in daylight");
-    assert_eq!(suggested_edit.replacement_text, "appears after sunset");
+    assert!(!prompt.contains("Correction required"));
+    assert!(response.issues.is_empty());
+    assert!(response.parsed_response.proposed_actions.is_empty());
+    assert_eq!(response.parsed_response.status, "partial");
+    assert_eq!(response.parsed_response.metadata["verification"], "unverified");
+    assert!(response.parsed_response.user_visible_text.contains("Yuzuki"));
 }
 
-/// Checks that continuity audit falls back for unstructured issue summary when repair is
-/// unavailable.
+/// An unverified claim must never gain a synthetic severity, suggestion or standalone issue.
 #[test]
-fn continuity_audit_falls_back_for_unstructured_issue_summary_when_repair_is_unavailable() {
+fn continuity_summary_cannot_be_promoted_to_a_finding() {
     let parent = tempfile::tempdir().expect("temp parent");
     let project =
         project_lifecycle::create_project(parent.path(), "Continuity Invalid").expect("create");
@@ -371,16 +494,11 @@ fn continuity_audit_falls_back_for_unstructured_issue_summary_when_repair_is_una
             max_passes: Some(1),
         },
     ))
-    .expect("summary-only issue response should produce fallback findings");
+    .expect("reviewable summary");
 
-    assert_eq!(response.issues.len(), 1);
-    assert_eq!(response.issues[0].severity, "High");
-    assert!(response.issues[0].message.contains("unstructured continuity finding"));
-    assert!(response
-        .parsed_response
-        .warnings
-        .iter()
-        .any(|warning| { warning.contains("fallback continuity finding") }));
+    assert!(response.issues.is_empty());
+    assert_eq!(response.parsed_response.status, "partial");
+    assert!(response.parsed_response.warnings.iter().any(|warning| warning.contains("Unverified")));
 }
 
 /// Checks that continuity audit recovers gemma nested issue actions.
@@ -591,6 +709,7 @@ fn continuity_audit_reanchors_suggested_edit_when_range_is_wrong_but_text_is_uni
     assert_eq!(edit.original_text, "Yuzuki appears in daylight");
     assert_eq!(edit.replacement_text, "Yuzuki appears after sunset");
     assert_eq!(edit.range.as_ref().expect("range").start, 26);
+    assert_eq!(response.issues[0].range, edit.range);
 }
 
 /// Checks that continuity audit requests corrected suggested diffs before returning findings.

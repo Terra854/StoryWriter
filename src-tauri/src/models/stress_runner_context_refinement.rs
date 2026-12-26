@@ -2,6 +2,9 @@
 // part of the JSON boundary between TypeScript, project files, and backend services.
 use serde::{Deserialize, Serialize};
 
+use crate::models::harness_execution::ExecutionMode;
+use crate::models::stress_runner_long_form_generation::RunTotals;
+
 use crate::models::stress_runner_long_form_generation::{
     LongFormContextCombination, LongFormGenerationResult, LongFormGenerationScenario,
     LongFormModelProfileInput,
@@ -33,6 +36,13 @@ pub struct ContextCombinationTestingRequest {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContextCombinationRun {
+    /// Legacy reports have no verified mode or accounting schema.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, flatten)]
+    pub totals: RunTotals,
     pub combination_name: String,
     pub context_mode: String,
     pub run_id: String,
@@ -54,6 +64,13 @@ pub struct ContextCombinationRun {
 /// backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContextCombinationTestingResult {
+    /// Legacy reports have no verified mode or accounting schema.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, flatten)]
+    pub totals: RunTotals,
     pub scenario_id: String,
     pub status: String,
     pub total_combinations: usize,
@@ -105,6 +122,13 @@ pub struct RefinementAdjustment {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MultiPassRefinementPass {
+    /// Legacy reports have no verified mode or accounting schema.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, flatten)]
+    pub totals: RunTotals,
     pub pass_number: usize,
     pub run_id: String,
     pub status: String,
@@ -123,6 +147,13 @@ pub struct MultiPassRefinementPass {
 /// backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MultiPassRefinementResult {
+    /// Legacy reports have no verified mode or accounting schema.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, flatten)]
+    pub totals: RunTotals,
     pub scenario_id: String,
     pub status: String,
     pub total_passes: usize,

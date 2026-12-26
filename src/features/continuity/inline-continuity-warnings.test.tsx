@@ -37,9 +37,27 @@ it('projects only open ranged audit issues into inline warnings', () => {
   expect(inlineContinuityWarningByIssueId(result.warnings, 'late')?.range.start).toBe(12);
 });
 
-/**
- * Renders or coordinates issue for the Inline continuity warnings UI flow.
- */
+/** Both sides share one finding, while the intervening text stays unmarked. */
+it('projects all cited passages under one issue and skips invalid locations', () => {
+  const first = { start: 0, end: 5 };
+  const result = buildInlineContinuityWarnings({
+    documentId: 'chapter-1',
+    content: 'Green then red',
+    issues: [issue('colors', first)],
+    evidence: {
+      colors: [
+        { section_id: 'a', ...first },
+        { section_id: 'b', start: 11, end: 14 },
+        { section_id: 'c', start: 20, end: 28 },
+      ],
+    },
+  });
+  expect(result.warnings.map((warning) => warning.range)).toEqual([first, { start: 11, end: 14 }]);
+  expect(result.warnings.map((warning) => warning.issueId)).toEqual(['colors', 'colors']);
+  expect(new Set(result.warnings.map((warning) => warning.id)).size).toBe(2);
+});
+
+/** Build an open finding for the active chapter. */
 function issue(id: string, range: ContinuityIssue['range']): ContinuityIssue {
   return {
     id,

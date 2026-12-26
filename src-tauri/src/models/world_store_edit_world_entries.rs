@@ -71,6 +71,8 @@ pub struct UpdateWorldEntryRequest {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorldEntryDetailsResponse {
+    #[serde(default)]
+    pub disk_version: String,
     pub entry: WorldEntry,
     pub notes: String,
     pub facts: Vec<WorldFact>,
@@ -81,6 +83,9 @@ pub struct WorldEntryDetailsResponse {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorldEntryEditProposal {
+    /// Old unversioned proposals may be read or rejected but must be recreated before acceptance.
+    #[serde(default)]
+    pub expected_disk_version: Option<String>,
     pub id: String,
     pub entry_id: String,
     pub instruction: String,

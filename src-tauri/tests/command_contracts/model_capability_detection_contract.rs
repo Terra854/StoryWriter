@@ -29,8 +29,12 @@ fn draft() -> ModelProfileDraft {
 fn model_capability_detection_command_updates_selected_profile() {
     let app_data = tempfile::tempdir().expect("app data");
     std::env::set_var("STORYWRITER_APP_DATA_DIR", app_data.path());
-    let saved = save_model_profile(SaveModelProfileRequest { profile: draft(), make_active: true })
-        .expect("save");
+    let saved = tauri::async_runtime::block_on(save_model_profile(
+        SaveModelProfileRequest { profile: draft(), make_active: true },
+        None,
+        None,
+    ))
+    .expect("save");
     let profile_id = saved.active_profile_id.expect("active profile");
 
     let result =
@@ -55,6 +59,6 @@ fn model_capability_detection_command_updates_selected_profile() {
             .find(|profile| profile.id == profile_id)
             .expect("profile")
             .structured_output_reliability,
-        "high"
+        "single_trial"
     );
 }

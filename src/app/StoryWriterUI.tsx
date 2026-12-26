@@ -37,7 +37,8 @@ import { buildContextBudgetAwareness } from '../features/context/context-budget-
 import { DerivedContextPanelView } from '../features/context/context-panel-redesign';
 import { buildDerivedContextPanelModel } from '../features/context/context-panel-redesign.store';
 import { AssistantChatView } from '../features/ai/assistant-chat';
-import { listenForAssistantChatProgress } from '../features/ai/assistant-chat.api';
+import { AiOperationSession, AiOperationStopped, AiPreviewCancelled } from '../features/ai/ai-operation';
+import { AiOperationReview } from '../features/ai/context-selection-transparency';
 import { assistantAskSelectionExtension } from '../features/ai/assistant-ask-selection.extension';
 import {
   assistantErrorMessage,
@@ -48,7 +49,8 @@ import {
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
 import { inlineSuggestionReviewExtension } from '../features/ai/inline-suggestion-review.extension';
 import {
-  applyInlineSuggestionReview,
+  reviewInlineAcceptance,
+  stageInlineReview,
   resolveInlineSuggestionReview,
 } from '../features/ai/inline-suggestion-review.store';
 import { ContinuityAuditView } from '../features/continuity/continuity-audit';
@@ -264,29 +266,6 @@ function entityWarning() {
   return null;
 }
 
-/**
- * Renders or coordinates assistant Progress Event Key for the Story Writer UI UI flow.
- */
-function assistantProgressEventKey(event) {
-  return [
-    event.request_id,
-    event.workflow,
-    event.task,
-    event.pass_number,
-    event.attempt ?? 'none',
-  ].join(':');
-}
-
-/**
- * Renders or coordinates merge Assistant Progress Event for the Story Writer UI UI flow.
- */
-function mergeAssistantProgressEvent(current, next) {
-  const key = assistantProgressEventKey(next);
-  const existingIndex = current.findIndex((item) => assistantProgressEventKey(item) === key);
-  if (existingIndex < 0) return [...current, next].slice(-12);
-
-  return current.map((item, index) => (index === existingIndex ? next : item));
-}
 
 /**
  * Renders or coordinates exists At for the Story Writer UI UI flow.
@@ -2082,10 +2061,10 @@ function Editor({
             <small>{stagedEditCopy.description}</small>
           </div>
           <div className="ai-staged-edit-actions">
-            <button type="button" onClick={onRejectInlineSuggestion}>
+            <button type="button" onClick={() => onRejectInlineSuggestion?.(inlineSuggestion.id)}>
               Reject
             </button>
-            <button type="button" className="primary" onClick={onAcceptInlineSuggestion}>
+            <button type="button" className="primary" onClick={() => onAcceptInlineSuggestion?.(inlineSuggestion.id)}>
               Accept all
             </button>
           </div>
@@ -5747,6 +5726,12 @@ export function StoryWriterWorkspace({
   };
 
   const stageInlineSuggestion = (suggestion, message, icon) => {
+    if (!reviewTargetId || reviewTargetId !== reviewTargetRef.current) return;
+    const bound = stageInlineReview(documentContentRef.current, suggestion, reviewTargetId);
+    if (!bound) {
+      toast('The draft changed. Review the source before trying again.', 'info');
+      return;
+    }
     const token = inlineSuggestionStageTokenRef.current + 1;
     inlineSuggestionStageTokenRef.current = token;
     setInlineSuggestion(null);
@@ -5755,9 +5740,9 @@ export function StoryWriterWorkspace({
     // next staged edit. This keeps selection edits, Assistant edits, and
     // Continuity fixes from stacking decorations.
     const applySuggestion = () => {
-      if (inlineSuggestionStageTokenRef.current !== token) return;
-      setInlineSuggestion(suggestion);
-      const firstHunk = suggestion?.hunks?.[0];
+      if (inlineSuggestionStageTokenRef.current !== token || reviewTargetId !== reviewTargetRef.current) return;
+      setInlineSuggestion(bound);
+      const firstHunk = bound.hunks?.[0];
       const scrollPosition = Number.isFinite(firstHunk?.rangeStart)
         ? firstHunk.rangeStart
         : suggestion?.rangeStart;
@@ -6012,9 +5997,11 @@ export function StoryWriterWorkspace({
     ],
   );
   const defaultAssistantModelProfileId = useMemo(() => {
+    const active = modelProfiles.find(profile => profile.id === activeModelProfileId);
+    if (active && modelProfileIsUsable(active)) return active.id;
     const usableProfile = modelProfiles.find(modelProfileIsUsable);
     return usableProfile?.id || modelProfiles[0]?.id || null;
-  }, [modelProfiles]);
+  }, [modelProfiles, activeModelProfileId]);
   const commandPaletteItems = useMemo(
     () => buildCommandPaletteItems(commandContext),
     [commandContext],
@@ -6022,12 +6009,19 @@ export function StoryWriterWorkspace({
   const activeContinuityDocumentKey = activeDocument
     ? projectDocumentKey(activeDocument.story_id, activeDocument.document_id)
     : null;
-  const continuityAuditResult = activeContinuityDocumentKey
+  const savedAudit = activeContinuityDocumentKey
     ? continuityAuditResultsByDocument[activeContinuityDocumentKey] || null
     : null;
-  const continuityAuditError = activeContinuityDocumentKey
-    ? continuityAuditErrorsByDocument[activeContinuityDocumentKey] || null
-    : null;
+  // A bounded response contains only the final section. Compare the entire submitted
+  // draft instead, including changes made while the model was still working.
+  const auditStale =
+    savedAudit && savedAudit.auditedContent !== (documentContent ?? activeDocument?.content ?? '');
+  const continuityAuditResult = auditStale ? null : savedAudit;
+  const continuityAuditError = auditStale
+    ? 'The draft has changed. Run the audit again to refresh highlights.'
+    : activeContinuityDocumentKey
+      ? continuityAuditErrorsByDocument[activeContinuityDocumentKey] || null
+      : null;
   const continuityAuditLoading =
     !!activeContinuityDocumentKey && continuityAuditLoadingKey === activeContinuityDocumentKey;
   const allContinuityIssues = continuityIssuesFromResponse(continuityAuditResult);
@@ -6039,8 +6033,15 @@ export function StoryWriterWorkspace({
         documentId: activeDocument?.document_id || null,
         content: documentContent ?? activeDocument?.content ?? '',
         issues: activeContinuityIssues,
+        evidence: continuityAuditResult?.coverage?.evidence,
       }).warnings,
-    [activeContinuityIssues, activeDocument?.content, activeDocument?.document_id, documentContent],
+    [
+      activeContinuityIssues,
+      activeDocument?.content,
+      activeDocument?.document_id,
+      documentContent,
+      continuityAuditResult,
+    ],
   );
   const selectedInlineContinuityWarning = inlineContinuityWarningByIssueId(
     inlineContinuityWarnings,
@@ -6136,6 +6137,23 @@ export function StoryWriterWorkspace({
   const assistantSessionForActiveDocument = activeAssistantConversationKey
     ? assistantSessionsByDocument[activeAssistantConversationKey] || EMPTY_ASSISTANT_SESSION
     : EMPTY_ASSISTANT_SESSION;
+  // Scope and pending approvals belong to the project window. Bind the model before
+  // App adds open drafts so preparation and execution see the same snapshots.
+  const aiSession = useMemo(() => new AiOperationSession(), [editorHistoryScopeKey]);
+  // A reused title or identical passage in another document cannot authorize an edit.
+  const reviewTargetId = activeProjectDocumentKey
+    ? JSON.stringify([aiSession.id, activeProjectDocumentKey])
+    : null;
+  const reviewTargetRef = useRef(reviewTargetId);
+  reviewTargetRef.current = reviewTargetId;
+  const nativeProgress = React.useSyncExternalStore(aiSession.subscribe, aiSession.progressSnapshot);
+  const activeOperation = nativeProgress.get(activeAssistantConversationKey);
+  useEffect(() => () => aiSession.dispose(), [aiSession]);
+  useEffect(() => aiSession.reconcile(openDocumentTabs), [aiSession, openDocumentTabs]);
+  const aiApproval = (profileId = null) => aiSession.bind(
+    activeAssistantConversationKey,
+    profileId || assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId,
+  );
   const selectedAssistantContextLimit = useMemo(() => {
     const selectedProfileId =
       assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId;
@@ -6185,45 +6203,6 @@ export function StoryWriterWorkspace({
       };
     });
   }, []);
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten = null;
-
-    void listenForAssistantChatProgress((event) => {
-      if (cancelled) return;
-      const sessionKey = assistantConversationKey(
-        event.project_path || assistantProjectPathRef.current,
-        {
-          story_id: event.story_id,
-          document_id: event.document_id,
-        },
-      );
-      if (!sessionKey) return;
-
-      const progressEvent = { ...event, receivedAtMs: Date.now() };
-      updateAssistantSessionForKey(sessionKey, (previous) => ({
-        progressEvents: mergeAssistantProgressEvent(
-          previous.progressEvents || EMPTY_ASSISTANT_PROGRESS_EVENTS,
-          progressEvent,
-        ),
-      }));
-    })
-      .then((dispose) => {
-        if (cancelled) {
-          dispose();
-          return;
-        }
-        unlisten = dispose;
-      })
-      .catch(() => {
-        // Browser test runs and non-Tauri previews do not expose native progress events.
-      });
-
-    return () => {
-      cancelled = true;
-      if (unlisten) unlisten();
-    };
-  }, [updateAssistantSessionForKey]);
   const setAssistantMessagesForActiveDocument = React.useCallback(
     (messages) => {
       updateAssistantSessionForKey(activeAssistantConversationKey, { messages });
@@ -6339,6 +6318,12 @@ export function StoryWriterWorkspace({
   const stopAssistantRequestForKey = React.useCallback(
     (sessionKey) => {
       if (!sessionKey) return;
+      // Revoke the specific window-owned operation, then report what Rust acknowledged.
+      void aiSession.stop(sessionKey).then((outcome) => {
+        if (sessionKey !== activeAssistantConversationKeyRef.current) return;
+        if (outcome === 'cancelled') toast('Stopped locally. Remote processing may continue.', 'info');
+        else if (outcome !== 'already_terminal') toast('Ignored later results. Local Stop could not be confirmed.', 'info');
+      });
       const pending = assistantPendingRequestsRef.current[sessionKey];
       if (pending) {
         assistantPendingRequestsRef.current = {
@@ -6348,7 +6333,7 @@ export function StoryWriterWorkspace({
       }
       updateAssistantSessionForKey(sessionKey, { loading: false });
     },
-    [updateAssistantSessionForKey],
+    [aiSession, toast, updateAssistantSessionForKey],
   );
   const completeAssistantRequestForKey = React.useCallback(
     (sessionKey, requestId, patch = {}) => {
@@ -7043,19 +7028,26 @@ export function StoryWriterWorkspace({
   };
 
   const selectContinuityIssue = React.useCallback(
-    (issueId) => {
-      const issue = activeContinuityIssues.find((item) => item.id === issueId);
-      const range = issue?.range || null;
+    (issueId, passageStart) => {
+      const range = inlineContinuityWarnings.find(
+        (warning) =>
+          warning.issueId === issueId &&
+          (passageStart === undefined || warning.range.start === passageStart),
+      )?.range;
       setSelectedContinuityIssueId(issueId);
-      setRightPanelMode('context');
-      applyResponsivePanelState(
-        responsivePanelStateFor({
-          focusMode: false,
-          contextVisible: true,
-          contextRevealMode: true,
-          preferredPanel: 'context',
-        }),
-      );
+      // Opening Context can collapse the audit panel on compact windows. Keep the
+      // numbered passage buttons available while the writer compares the evidence.
+      if (activity !== 'continuity' || !sidebarVisible) {
+        setRightPanelMode('context');
+        applyResponsivePanelState(
+          responsivePanelStateFor({
+            focusMode: false,
+            contextVisible: true,
+            contextRevealMode: true,
+            preferredPanel: 'context',
+          }),
+        );
+      }
 
       if (!range) return;
       const editorView = activeManuscriptEditorView();
@@ -7074,7 +7066,9 @@ export function StoryWriterWorkspace({
       }));
     },
     [
-      activeContinuityIssues,
+      activity,
+      sidebarVisible,
+      inlineContinuityWarnings,
       applyResponsivePanelState,
       responsivePanelStateFor,
       setEditorScrollTarget,
@@ -7177,29 +7171,37 @@ export function StoryWriterWorkspace({
     revealAssistantPanel();
     setSelectionAiState({ action: workflow, error: null, startedAtMs: Date.now() });
     try {
-      const response = await onRunSelectionEdit(input);
+      const response = await onRunSelectionEdit({...input, aiOperation: aiApproval()});
       if (!response) {
         setSelectionAiState({ action: null, error: null, startedAtMs: null });
         return;
       }
-      const suggestion = suggestionFromResponse(response, activeSelectionRange, workflow);
+      if (response.parsed_response?.status !== 'success') {
+        throw new Error('Selection response incomplete. No changes were staged.');
+      }
+      const suggestion = { ...suggestionFromResponse(response, activeSelectionRange, workflow), targetId: reviewTargetId };
       appendSelectionAiAssistantResult(sessionKey, workflow, response, suggestion);
       stageInlineSuggestion(suggestion, suggestion.title, 'sparkles');
       setSelectionAiState({ action: null, error: null, startedAtMs: null });
     } catch (error) {
+      if (error instanceof AiPreviewCancelled || error instanceof AiOperationStopped) {
+        setSelectionAiState({ action: null, error: null, startedAtMs: null });
+        return;
+      }
       setSelectionAiState({ action: null, error: String(error), startedAtMs: null });
       appendSelectionAiAssistantFailure(sessionKey, workflow, error);
       toast(String(error), 'info');
     }
   };
 
-  const acceptInlineSuggestion = () => {
-    if (!inlineSuggestion) return;
-    const resolvedSuggestion = resolveInlineSuggestionReview(
-      documentContent || '',
-      inlineSuggestion,
-    );
-    if (!resolvedSuggestion) {
+  const acceptInlineSuggestion = (suggestionId) => {
+    if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
+    const review = reviewInlineAcceptance(documentContentRef.current, inlineSuggestion, reviewTargetRef.current);
+    if (review.status === 'relocated') {
+      stageInlineSuggestion(review.suggestion, 'The passage moved. Review the new location and accept again.', 'info');
+      return;
+    }
+    if (review.status === 'invalid') {
       clearInlineSuggestion();
       toast(
         inlineSuggestion.workflow === 'revision_history'
@@ -7209,10 +7211,9 @@ export function StoryWriterWorkspace({
       );
       return;
     }
-    const nextContent = applyInlineSuggestionReview(documentContent || '', resolvedSuggestion);
     setEditorExternalValueRevision((revision) => revision + 1);
     onDocumentChange?.(
-      nextContent,
+      review.content,
       inlineSuggestion.workflow === 'revision_history'
         ? {
             revisionSource: 'restored',
@@ -7224,14 +7225,17 @@ export function StoryWriterWorkspace({
           },
     );
     clearInlineSuggestion();
+    activeManuscriptEditorView()?.focus();
     toast(
       inlineSuggestion.workflow === 'revision_history' ? 'Accepted revision diff' : 'Accepted edit',
       'check',
     );
   };
 
-  const rejectInlineSuggestion = () => {
+  const rejectInlineSuggestion = (suggestionId) => {
+    if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
     clearInlineSuggestion();
+    activeManuscriptEditorView()?.focus();
     toast('Rejected staged edit', 'x');
   };
 
@@ -7404,14 +7408,23 @@ export function StoryWriterWorkspace({
     try {
       const response = await onRunContinuityAudit({
         ...buildContinuityAuditInput(activeContinuityDocument),
+        aiOperation: aiApproval(),
         contextDocuments: pinnedDocumentContextDocuments,
       });
       if (response) {
         setContinuityAuditResultsByDocument((current) => ({
           ...current,
-          [auditKey]: response,
+          [auditKey]: { ...response, auditedContent: activeContinuityDocument.content },
         }));
         const issueTotal = continuityAuditIssueCounts(response.issues || []).total;
+        if (response.parsed_response?.status === 'not_run') {
+          toast('Continuity audit did not run.', 'info');
+          return;
+        }
+        if (response.parsed_response?.status === 'partial' || response.coverage?.missing?.length) {
+          toast('Incomplete audit. Check the missing coverage before relying on these findings.', 'info');
+          return;
+        }
         toast(
           issueTotal > 0
             ? `Continuity audit found ${issueTotal} issue${issueTotal === 1 ? '' : 's'}.`
@@ -7420,6 +7433,7 @@ export function StoryWriterWorkspace({
         );
       }
     } catch (error) {
+      if (error instanceof AiPreviewCancelled || error instanceof AiOperationStopped) return;
       setContinuityAuditErrorsByDocument((current) => ({
         ...current,
         [auditKey]: String(error),
@@ -8235,6 +8249,7 @@ export function StoryWriterWorkspace({
                 progressEvents={assistantSessionForActiveDocument.progressEvents || []}
                 externalProgressEvents={selectionAiProgressEvents}
                 nativeProgressListener={false}
+                operationProgress={activeOperation}
                 loading={!!assistantSessionForActiveDocument.loading}
                 error={assistantSessionForActiveDocument.error}
                 draftQuestion={assistantDraftQuestion.text}
@@ -8281,19 +8296,23 @@ export function StoryWriterWorkspace({
                     toast('Assistant is not available.', 'info');
                     return null;
                   }
-                  if (activeAssistantAskSelection) {
-                    setAssistantAskSelection(null);
-                    setEditorSelection(null);
-                  }
                   const requestId = beginAssistantRequestForKey(sessionKey);
                   try {
-                    const response = await onAskAssistant(assistantInput);
+                    const response = await onAskAssistant({...assistantInput, aiOperation: aiApproval(modelProfileId)});
+                    if (activeAssistantAskSelection && sessionKey === activeAssistantConversationKeyRef.current) {
+                      setAssistantAskSelection(null);
+                      setEditorSelection(null);
+                    }
                     if (requestId && assistantRequestIsStopped(sessionKey, requestId)) {
                       completeAssistantRequestForKey(sessionKey, requestId);
                       return null;
                     }
                     if (requestId) {
                       completeAssistantRequestForKey(sessionKey, requestId);
+                    }
+                    // Hold the initiating target through tab switches and message retries.
+                    if (response?.staged_edit) {
+                      return { ...response, staged_edit: { ...response.staged_edit, targetId: reviewTargetId } };
                     }
                     return response;
                   } catch (error) {
@@ -8482,6 +8501,16 @@ export function StoryWriterWorkspace({
         }}
         onConfirm={confirmDeleteWorldEntry}
       />
+      <AiOperationReview session={aiSession} />
+      {activeOperation && (!contextVisible || rightPanelMode !== 'assistant') && (
+        <div className="ai-operation-stop">
+          <span role="status">{activeOperation.phase}</span>
+          {activeOperation.warning && <span role="alert">{activeOperation.warning}</span>}
+          <button type="button" className="btn-danger" onClick={() => stopAssistantRequestForKey(activeAssistantConversationKey)}>
+            Stop
+          </button>
+        </div>
+      )}
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}

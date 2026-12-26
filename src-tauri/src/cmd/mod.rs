@@ -3,6 +3,8 @@
 pub mod accessibility;
 /// Groups ai backend code under the Mod module.
 pub mod ai;
+/// Author approval and diagnostic capture commands.
+pub mod ai_operation;
 /// Groups ai harness assistant chat backend code under the Mod module.
 pub mod ai_harness_assistant_chat;
 /// Groups ai harness context assembly backend code under the Mod module.

@@ -52,14 +52,14 @@ export interface StoryQualityMetric {
  * Describes the Story Quality Scores shape used by the Story quality evaluation workflow.
  */
 export interface StoryQualityScores {
-  narrative_coherence: number;
-  character_consistency: number;
-  voice: number;
-  pacing: number;
-  scene_craft: number;
-  emotional_believability: number;
-  continuity: number;
-  prose_quality: number;
+  narrative_coherence: number | null;
+  character_consistency: number | null;
+  voice: number | null;
+  pacing: number | null;
+  scene_craft: number | null;
+  emotional_believability: number | null;
+  continuity: number | null;
+  prose_quality: number | null;
   response_format_adherence: number;
 }
 

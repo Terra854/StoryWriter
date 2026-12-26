@@ -1,20 +1,19 @@
 // Implements AI harness behavior for Model connection profiles. Model output is parsed,
 // repaired, traced, or staged so author content is never silently overwritten.
+use crate::models::context::OutputClass;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
-use crate::models::ai_harness_assistant_chat::AssistantModelMessage;
+use super::credentials::{Binding, CredentialAction, NativeVault, SessionVault, Vault, SESSION};
 use crate::models::ai_harness_model_connection_profiles::{
     DeleteModelProfileRequest, ModelProfileDraft, ModelProfileTestResult, ModelProfilesResult,
     SaveModelProfileRequest, SetActiveModelProfileRequest, TestModelProfileRequest,
 };
-use crate::models::model_profile::{ModelProfile, TemperatureDefaults};
+use crate::models::model_profile::{ModelProfile, PublicModelProfile, TemperatureDefaults};
 use crate::services::project_store::json_store::write_json;
 use crate::services::project_store::project_lifecycle::now_rfc3339;
 use crate::services::project_store::recent_projects::default_app_data_dir;
@@ -22,6 +21,8 @@ use crate::services::project_store::recent_projects::default_app_data_dir;
 /// Carries Chat Completion Options data across the Model connection profiles backend boundary.
 #[derive(Debug, Clone, Copy)]
 pub struct ChatCompletionOptions {
+    /// Retained when transport options are removed or a response requires repair.
+    pub output_class: OutputClass,
     pub temperature: f32,
     pub top_p: Option<f32>,
     pub seed: Option<i64>,
@@ -37,6 +38,7 @@ impl ChatCompletionOptions {
         // Use drafting temperature by default, leave it unseeded so repeated prompts can vary, and
         // reserve enough output budget for multi-hunk rewrites instead of tiny representative patches.
         Self {
+            output_class: OutputClass::Chat,
             temperature: profile.temperature_defaults.drafting,
             top_p: None,
             seed: None,
@@ -52,6 +54,7 @@ impl ChatCompletionOptions {
         // sampling slightly, and leave the seed unset so separate sections do not collapse into the
         // same phrasing.
         Self {
+            output_class: OutputClass::Prose,
             temperature: profile.temperature_defaults.editing,
             top_p: Some(0.85),
             seed: None,
@@ -66,10 +69,13 @@ impl ChatCompletionOptions {
         // JSON. Leave response_format disabled so remote and llama.cpp endpoints can stream large
         // Markdown outputs without schema-pressure timeouts.
         Self {
+            output_class: OutputClass::Prose,
             temperature: profile.temperature_defaults.drafting,
             top_p: None,
             seed: None,
-            max_tokens: Some((profile.context_limit / 2).clamp(8_192, 32_768)),
+            max_tokens: Some(
+                (profile.context_limit / 2).clamp(OutputClass::Prose.minimum(), 32_768),
+            ),
             json_response: false,
         }
     }
@@ -80,6 +86,7 @@ impl ChatCompletionOptions {
         // missing sections. Low temperature keeps the section plan stable while allowing minor
         // judgment calls when the manuscript structure is ambiguous.
         Self {
+            output_class: OutputClass::Analysis,
             temperature: 0.15,
             top_p: Some(1.0),
             seed: Some(42),
@@ -94,6 +101,7 @@ impl ChatCompletionOptions {
         // prose variation, so use editing temperature instead of the freer drafting setting. Keep the
         // output budget smaller because this path should not rewrite the whole document.
         Self {
+            output_class: OutputClass::Selection,
             temperature: profile.temperature_defaults.editing,
             top_p: None,
             seed: None,
@@ -107,6 +115,7 @@ impl ChatCompletionOptions {
         // First-pass generation benefits from variety. Leave it unseeded by default so repeated
         // drafting can explore different phrasing and story beats, with room for longer passages.
         Self {
+            output_class: OutputClass::Prose,
             temperature: profile.temperature_defaults.drafting,
             top_p: None,
             seed: None,
@@ -120,6 +129,7 @@ impl ChatCompletionOptions {
         // Audits and probes are validation tasks, not creative writing. A zero temperature plus
         // full nucleus and a fixed seed makes back-to-back runs reproducible when supported.
         Self {
+            output_class: OutputClass::Analysis,
             temperature: 0.0,
             top_p: Some(1.0),
             seed: Some(42),
@@ -135,18 +145,21 @@ pub struct ChatCompletionResult {
     pub content: String,
     pub transport: String,
     pub diagnostics: Vec<String>,
+    pub usage: crate::models::harness_execution::TokenUsage,
 }
 
-/// Carries Model Profiles File data across the Model connection profiles backend boundary.
+/// Profile metadata on disk contains versioned references, never a new plaintext key.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ModelProfilesFile {
     #[serde(default)]
     active_profile_id: Option<String>,
     #[serde(default)]
     profiles: Vec<ModelProfile>,
+    #[serde(default)]
+    credentials: std::collections::BTreeMap<String, Binding>,
 }
 
-/// Enumerates the supported Stored Model Profiles states for Model connection profiles.
+/// Previous releases also accepted an array without an active-profile selection.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum StoredModelProfiles {
@@ -154,162 +167,370 @@ enum StoredModelProfiles {
     Legacy(Vec<ModelProfile>),
 }
 
-/// Implements the list model profiles operation for Model connection profiles.
+/// Serialize metadata transactions, but release ownership before any HTTP operation.
+static PROFILE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Refuse to proceed after failed in-process ownership rather than publishing stale state.
+fn profile_lock() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    PROFILE_WRITE.lock().map_err(|_| "Model profiles are temporarily unavailable.".into())
+}
+
+/// A testable instance of the file store and the two credential backends.
+pub struct ProfileStore<'a> {
+    root: &'a Path,
+    native: &'a dyn Vault,
+    session: &'a SessionVault,
+}
+
+impl<'a> ProfileStore<'a> {
+    /// Isolated roots and vaults allow deterministic migration and failure tests.
+    pub fn new(root: &'a Path, native: &'a dyn Vault, session: &'a SessionVault) -> Self {
+        Self { root, native, session }
+    }
+
+    /// Production callers select the real native adapter and shared ephemeral store.
+    pub(crate) fn desktop(root: &'a Path) -> Self {
+        Self::new(root, &NativeVault, &SESSION)
+    }
+
+    /// Choose the recorded backend without ever substituting a missing value.
+    fn vault(&self, binding: &Binding) -> &dyn Vault {
+        if binding.session {
+            self.session
+        } else {
+            self.native
+        }
+    }
+
+    /// Imported keys must all verify before the first metadata rewrite. A partial migration
+    /// leaves the source untouched and discards the new accounts.
+    fn load(&self) -> Result<ModelProfilesFile, String> {
+        let original = read_profiles_file(self.root)?;
+        if !has_legacy(&original) {
+            return Ok(original);
+        }
+        let mut staged = original.clone();
+        let mut accounts = Vec::<String>::new();
+        let migrated = (|| -> Result<(), String> {
+            for profile in &mut staged.profiles {
+                let Some(key) = profile.api_key.take().filter(|key| !key.trim().is_empty()) else {
+                    continue;
+                };
+                let binding =
+                    Binding::stage(profile, &key, self.native, self.session, false, false)?;
+                accounts.push(binding.account(profile));
+                staged.credentials.insert(profile.id.clone(), binding);
+            }
+            write_profiles_file(self.root, &staged)
+        })();
+        if migrated.is_err() {
+            for account in accounts {
+                self.native.remove(&account)?;
+            }
+            return Ok(original);
+        }
+        Ok(staged)
+    }
+
+    /// Resolve a profile only for the private request path. Legacy keys are migration inputs only.
+    fn resolve_from(&self, store: &ModelProfilesFile, id: &str) -> Result<ModelProfile, String> {
+        let mut profile = store
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or("Model profile was not found.")?;
+        if profile.api_key.take().is_some_and(|key| !key.trim().is_empty()) {
+            profile.api_key=Some(self.session.get(&Binding::pending().account(&profile))?.ok_or("API key migration incomplete. Enter an API key for this session or unlock secure storage.")?);
+        } else if let Some(binding) = store.credentials.get(id) {
+            profile.api_key = Some(
+                self.vault(binding)
+                    .get(&binding.account(&profile))?
+                    .filter(|v| !v.is_empty())
+                    .ok_or("API key unavailable. Enter a new API key or remove the saved API key.")?,
+            );
+        }
+        Ok(profile)
+    }
+
+    /// Resolve a credential without marking another profile active.
+    pub fn resolve(&self, id: &str) -> Result<ModelProfile, String> {
+        let _guard = profile_lock()?;
+        self.resolve_from(&self.load()?, id)
+    }
+
+    /// Return safe fields and credential status for both the list and active selection.
+    fn result(
+        &self,
+        store: ModelProfilesFile,
+        test_result: Option<ModelProfileTestResult>,
+    ) -> ModelProfilesResult {
+        let profiles = store
+            .profiles
+            .into_iter()
+            .map(|profile| {
+                let status = if profile.api_key.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                    if self
+                        .session
+                        .get(&Binding::pending().account(&profile))
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        "session"
+                    } else {
+                        "migration_pending"
+                    }
+                } else if let Some(binding) = store.credentials.get(&profile.id) {
+                    if self.vault(binding).get(&binding.account(&profile)).ok().flatten().is_none()
+                    {
+                        "unavailable"
+                    } else if binding.session {
+                        "session"
+                    } else {
+                        "native"
+                    }
+                } else {
+                    "none"
+                };
+                PublicModelProfile::from_profile(profile, status)
+            })
+            .collect::<Vec<_>>();
+        let active_profile =
+            profiles.iter().find(|p| Some(&p.id) == store.active_profile_id.as_ref()).cloned();
+        ModelProfilesResult {
+            profiles,
+            active_profile_id: store.active_profile_id,
+            active_profile,
+            test_result,
+        }
+    }
+
+    /// Listing attempts migration, returning visible pending state if native verification fails.
+    pub fn list(&self) -> Result<ModelProfilesResult, String> {
+        let _guard = profile_lock()?;
+        Ok(self.result(self.load()?, None))
+    }
+
+    /// A failed migration must not let deletion remove the only recoverable source.
+    pub fn delete(&self, id: &str) -> Result<ModelProfilesResult, String> {
+        let _guard = profile_lock()?;
+        let storage = self;
+        let mut store = storage.load()?;
+        if has_legacy(&store) {
+            return Err("API key migration incomplete. Unlock protected storage before deleting a profile.".into());
+        }
+        let pos =
+            store.profiles.iter().position(|p| p.id == id).ok_or("Model profile was not found.")?;
+        let deleted = store.profiles.remove(pos);
+        let binding = store.credentials.remove(id);
+        if !active_id_is_valid(&store) {
+            store.active_profile_id = store.profiles.first().map(|p| p.id.clone());
+        }
+        write_profiles_file(storage.root, &store)?;
+        if let Some(binding) = binding {
+            storage.vault(&binding).remove(&binding.account(&deleted))?;
+        }
+        Ok(storage.result(store, None))
+    }
+
+    /// Atomically publish new metadata before retiring any prior credential version.
+    pub fn save(
+        &self,
+        request: SaveModelProfileRequest,
+        action: CredentialAction,
+        session_only: bool,
+    ) -> Result<ModelProfilesResult, String> {
+        let _guard = profile_lock()?;
+        validate_profile_draft(&request.profile)?;
+        if (action == CredentialAction::Replace) != request.profile.api_key.is_some() {
+            return Err("Select “Enter a new API key” to replace the saved API key.".into());
+        }
+        let mut profile = profile_from_draft(request.profile, &now_rfc3339());
+        let input = profile.api_key.take();
+        if action == CredentialAction::Replace && input.is_none() {
+            return Err("Enter a new API key.".into());
+        }
+        let mut store = self.load()?;
+        let previous = store.profiles.iter().find(|p| p.id == profile.id).cloned();
+        let old_binding = store.credentials.get(&profile.id).cloned();
+        if has_legacy(&store) {
+            // A temporary override authorizes only the original destination. Never rewrite
+            // an unmigrated file, even to apply an unrelated preference or activation.
+            if let (Some(old), Some(key)) = (&previous, &input) {
+                if session_only && old.api_key.is_some() && same_target(old, &profile) {
+                    self.session.put(&Binding::pending().account(old), key)?;
+                    return Ok(self.result(store, None));
+                }
+            }
+            return Err("API key migration incomplete. Unlock secure storage or enter an API key for this session.".into());
+        }
+        if let Some(old) = &previous {
+            profile.created_at = old.created_at.clone();
+            if same_target(old, &profile) {
+                profile.last_tested_at = old.last_tested_at.clone();
+                profile.compatibility_status = old.compatibility_status.clone();
+                profile.capability_notes = old.capability_notes.clone();
+                profile.capability_warnings = old.capability_warnings.clone();
+                profile.structured_output_reliability = old.structured_output_reliability.clone();
+                profile.long_form_suitability = old.long_form_suitability.clone();
+            } else if old_binding.is_some() && action == CredentialAction::Keep {
+                return Err(
+                    "The destination changed. Replace or remove the saved API key.".into()
+                );
+            }
+        }
+        let staged = match action {
+            CredentialAction::Keep => None,
+            CredentialAction::Clear => {
+                store.credentials.remove(&profile.id);
+                None
+            }
+            CredentialAction::Replace => {
+                let new = Binding::stage(
+                    &profile,
+                    input.as_deref().ok_or("Enter a new API key.")?,
+                    self.native,
+                    self.session,
+                    session_only,
+                    true,
+                )?;
+                store.credentials.insert(profile.id.clone(), new.clone());
+                Some(new)
+            }
+        };
+        store.profiles.retain(|p| p.id != profile.id);
+        store.profiles.push(profile.clone());
+        store.profiles.sort_by_key(|p| p.name.to_lowercase());
+        if request.make_active || store.active_profile_id.is_none() {
+            store.active_profile_id = Some(profile.id.clone());
+        }
+        if let Err(error) = write_profiles_file(self.root, &store) {
+            if let Some(binding) = staged {
+                self.vault(&binding).remove(&binding.account(&profile))?;
+            }
+            return Err(error);
+        }
+        if action != CredentialAction::Keep {
+            if let (Some(old), Some(binding)) = (previous, old_binding) {
+                self.vault(&binding).remove(&binding.account(&old))?;
+            }
+        }
+        Ok(self.result(store, None))
+    }
+}
+
+/// Destination and model identity jointly scope credentials and advisory evidence.
+fn same_target(a: &ModelProfile, b: &ModelProfile) -> bool {
+    a.model_service_address == b.model_service_address && a.model_name == b.model_name
+}
+
+/// No unrelated update may rewrite an unmigrated file.
+fn has_legacy(store: &ModelProfilesFile) -> bool {
+    store.profiles.iter().any(|p| p.api_key.as_deref().is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// List sanitized profiles for the current application.
 pub fn list_model_profiles() -> Result<ModelProfilesResult, String> {
     list_model_profiles_in(default_app_data_dir())
 }
-
-/// Implements the list model profiles in operation for Model connection profiles.
-pub fn list_model_profiles_in(
-    app_data_dir: impl AsRef<Path>,
-) -> Result<ModelProfilesResult, String> {
-    let store = read_profiles_file(app_data_dir.as_ref())?;
-    Ok(result_from_store(store, None))
+/// List metadata for an explicit application-data location.
+pub fn list_model_profiles_in(root: impl AsRef<Path>) -> Result<ModelProfilesResult, String> {
+    ProfileStore::desktop(root.as_ref()).list()
 }
 
-/// Implements the active model profile operation for Model connection profiles.
+/// Resolve the active profile and its credential as a single snapshot.
 pub fn active_model_profile() -> Result<Option<ModelProfile>, String> {
-    let store = read_profiles_file(default_app_data_dir())?;
-    Ok(active_profile_from_store(&store))
+    let root = default_app_data_dir();
+    let storage = ProfileStore::desktop(&root);
+    let _guard = profile_lock()?;
+    let store = storage.load()?;
+    store.active_profile_id.as_deref().map(|id| storage.resolve_from(&store, id)).transpose()
 }
 
-/// Implements the model profile by id operation for Model connection profiles.
-pub fn model_profile_by_id(profile_id: &str) -> Result<ModelProfile, String> {
-    model_profile_by_id_in(default_app_data_dir(), profile_id)
+/// Resolve a specific profile, including its backend-only credential.
+pub fn model_profile_by_id(id: &str) -> Result<ModelProfile, String> {
+    model_profile_by_id_in(default_app_data_dir(), id)
+}
+/// Resolve a profile from an isolated app-data directory.
+pub fn model_profile_by_id_in(root: impl AsRef<Path>, id: &str) -> Result<ModelProfile, String> {
+    ProfileStore::desktop(root.as_ref()).resolve(id)
 }
 
-/// Implements the model profile by id in operation for Model connection profiles.
-pub fn model_profile_by_id_in(
-    app_data_dir: impl AsRef<Path>,
-    profile_id: &str,
-) -> Result<ModelProfile, String> {
-    let store = read_profiles_file(app_data_dir.as_ref())?;
-    store
-        .profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-        .cloned()
-        .ok_or_else(|| "Model profile was not found.".to_string())
-}
-
-/// Implements the update model profile operation for Model connection profiles.
+/// Apply advisory profile metadata using the default application path.
 pub fn update_model_profile(
-    profile_id: &str,
+    id: &str,
     update: impl FnOnce(&mut ModelProfile),
 ) -> Result<ModelProfilesResult, String> {
-    update_model_profile_in(default_app_data_dir(), profile_id, update)
+    update_model_profile_in(default_app_data_dir(), id, update)
 }
-
-/// Implements the update model profile in operation for Model connection profiles.
+/// Apply evidence to the latest settings so a slow check cannot overwrite concurrent edits.
 pub fn update_model_profile_in(
-    app_data_dir: impl AsRef<Path>,
-    profile_id: &str,
+    root: impl AsRef<Path>,
+    id: &str,
     update: impl FnOnce(&mut ModelProfile),
 ) -> Result<ModelProfilesResult, String> {
-    let app_data_dir = app_data_dir.as_ref();
-    let mut store = read_profiles_file(app_data_dir)?;
-    let Some(profile) = store.profiles.iter_mut().find(|profile| profile.id == profile_id) else {
-        return Err("Model profile was not found.".to_string());
-    };
+    let _guard = profile_lock()?;
+    let storage = ProfileStore::desktop(root.as_ref());
+    let mut store = storage.load()?;
+    let profile =
+        store.profiles.iter_mut().find(|p| p.id == id).ok_or("Model profile was not found.")?;
     update(profile);
-    write_profiles_file(app_data_dir, &store)?;
-    Ok(result_from_store(store, None))
+    write_profiles_file(storage.root, &store)?;
+    Ok(storage.result(store, None))
 }
 
-/// Implements the save model profile operation for Model connection profiles.
+/// Legacy Rust saves remain compatible with callers supplying a new transient key.
 pub fn save_model_profile(request: SaveModelProfileRequest) -> Result<ModelProfilesResult, String> {
     save_model_profile_in(default_app_data_dir(), request)
 }
-
-/// Implements the save model profile in operation for Model connection profiles.
+/// Absence of a legacy key must never silently clear the existing credential.
 pub fn save_model_profile_in(
-    app_data_dir: impl AsRef<Path>,
+    root: impl AsRef<Path>,
     request: SaveModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    let app_data_dir = app_data_dir.as_ref();
-    validate_profile_draft(&request.profile)?;
-    let mut store = read_profiles_file(app_data_dir)?;
-    let now = now_rfc3339();
-    let mut profile = profile_from_draft(request.profile, &now);
-
-    if let Some(existing) = store.profiles.iter().find(|existing| existing.id == profile.id) {
-        profile.created_at = existing.created_at.clone();
-        profile.last_tested_at = existing.last_tested_at.clone();
-        profile.compatibility_status = existing.compatibility_status.clone();
-        profile.capability_notes = existing.capability_notes.clone();
-        profile.capability_warnings = existing.capability_warnings.clone();
-        profile.structured_output_reliability = existing.structured_output_reliability.clone();
-        profile.long_form_suitability = existing.long_form_suitability.clone();
-    }
-
-    if let Some(existing) = store.profiles.iter_mut().find(|existing| existing.id == profile.id) {
-        *existing = profile.clone();
+    let action = if request.profile.api_key.is_some() {
+        CredentialAction::Replace
     } else {
-        store.profiles.push(profile.clone());
-    }
-
-    store.profiles.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
-
-    if request.make_active || store.active_profile_id.is_none() {
-        store.active_profile_id = Some(profile.id);
-    }
-
-    write_profiles_file(app_data_dir, &store)?;
-    Ok(result_from_store(store, None))
+        CredentialAction::Keep
+    };
+    ProfileStore::desktop(root.as_ref()).save(request, action, false)
 }
 
-/// Implements the set active model profile operation for Model connection profiles.
+/// Set an active profile without reserializing a private key.
 pub fn set_active_model_profile(
     request: SetActiveModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
     set_active_model_profile_in(default_app_data_dir(), request)
 }
-
-/// Implements the set active model profile in operation for Model connection profiles.
+/// Validate the selection against the latest profile list under the transaction lock.
 pub fn set_active_model_profile_in(
-    app_data_dir: impl AsRef<Path>,
+    root: impl AsRef<Path>,
     request: SetActiveModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    let app_data_dir = app_data_dir.as_ref();
-    let mut store = read_profiles_file(app_data_dir)?;
-    if !store.profiles.iter().any(|profile| profile.id == request.profile_id) {
-        return Err("Model profile was not found.".to_string());
+    let _guard = profile_lock()?;
+    let storage = ProfileStore::desktop(root.as_ref());
+    let mut store = storage.load()?;
+    if !store.profiles.iter().any(|p| p.id == request.profile_id) {
+        return Err("Model profile was not found.".into());
     }
-
     store.active_profile_id = Some(request.profile_id);
-    write_profiles_file(app_data_dir, &store)?;
-    Ok(result_from_store(store, None))
+    write_profiles_file(storage.root, &store)?;
+    Ok(storage.result(store, None))
 }
 
-/// Implements the delete model profile operation for Model connection profiles.
+/// Delete a profile and its credential from the selected backend.
 pub fn delete_model_profile(
     request: DeleteModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
     delete_model_profile_in(default_app_data_dir(), request)
 }
-
-/// Implements the delete model profile in operation for Model connection profiles.
+/// Release the credential only once its metadata is durably removed.
 pub fn delete_model_profile_in(
-    app_data_dir: impl AsRef<Path>,
+    root: impl AsRef<Path>,
     request: DeleteModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    let app_data_dir = app_data_dir.as_ref();
-    let mut store = read_profiles_file(app_data_dir)?;
-    let original_len = store.profiles.len();
-    store.profiles.retain(|profile| profile.id != request.profile_id);
-
-    if store.profiles.len() == original_len {
-        return Err("Model profile was not found.".to_string());
-    }
-
-    if store.active_profile_id.as_deref() == Some(request.profile_id.as_str())
-        || !active_id_is_valid(&store)
-    {
-        store.active_profile_id = store.profiles.first().map(|profile| profile.id.clone());
-    }
-
-    write_profiles_file(app_data_dir, &store)?;
-    Ok(result_from_store(store, None))
+    ProfileStore::desktop(root.as_ref()).delete(&request.profile_id)
 }
 
 /// Tests a saved model profile and returns the refreshed profile list with probe results.
@@ -324,10 +545,30 @@ pub async fn test_model_profile_in(
     app_data_dir: impl AsRef<Path>,
     request: TestModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    let app_data_dir = app_data_dir.as_ref();
-    let mut store = read_profiles_file(app_data_dir)?;
-    let profile =
-        resolve_test_profile(&store, request.profile.clone(), request.profile_id.clone())?;
+    let app_data_dir = app_data_dir.as_ref().to_path_buf();
+    let root = app_data_dir.clone();
+    let profile = tauri::async_runtime::spawn_blocking(move || {
+        let storage = ProfileStore::desktop(&root);
+        let _guard = profile_lock()?;
+        let store = storage.load()?;
+        if let Some(draft) = request.profile {
+            validate_profile_draft(&draft)?;
+            let mut profile = profile_from_draft(draft, &now_rfc3339());
+            if profile.api_key.is_none()
+                && store.profiles.iter().any(|p| p.id == profile.id && same_target(p, &profile))
+            {
+                profile.api_key = storage.resolve_from(&store, &profile.id)?.api_key;
+            }
+            Ok(profile)
+        } else {
+            storage.resolve_from(
+                &store,
+                request.profile_id.as_deref().ok_or("Select a profile before testing.")?,
+            )
+        }
+    })
+    .await
+    .map_err(|_| "API key lookup failed.")??;
     validate_profile(&profile)?;
 
     let probe_text = if let Some(mock_response) = request.mock_response {
@@ -351,464 +592,52 @@ pub async fn test_model_profile_in(
         warnings: warnings.clone(),
     };
 
-    if let Some(existing) = store.profiles.iter_mut().find(|existing| existing.id == profile.id) {
-        existing.compatibility_status = "passed".to_string();
-        existing.last_tested_at = Some(now);
-        existing.capability_notes = vec![test_result.message.clone()];
-        existing.capability_warnings = warnings.clone();
-    }
-
-    write_profiles_file(app_data_dir, &store)?;
-    Ok(result_from_store(store, Some(test_result)))
-}
-
-/// Sends a chat completion request with default assistant-dialog options.
-pub async fn send_chat_completion(
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-) -> Result<String, String> {
-    send_chat_completion_with_options_and_timeout(
-        profile,
-        messages,
-        ChatCompletionOptions::assistant_dialog(profile),
-        Duration::from_secs(120),
-        "Model request timed out",
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = ProfileStore::desktop(&app_data_dir);
+        let _guard = profile_lock()?;
+        let mut store = storage.load()?;
+        if let Some(existing) = store
+            .profiles
+            .iter_mut()
+            .find(|existing| existing.id == profile.id && same_target(existing, &profile))
+        {
+            existing.compatibility_status = "passed".to_string();
+            existing.last_tested_at = Some(now);
+            existing.capability_notes = vec![test_result.message.clone()];
+            existing.capability_warnings = warnings.clone();
+            write_profiles_file(&app_data_dir, &store)?;
+        }
+        Ok(storage.result(store, Some(test_result)))
+    })
     .await
+    .map_err(|_| "Profile evidence update failed.")?
 }
 
-/// Sends a chat completion request with caller-selected sampling options.
-pub async fn send_chat_completion_with_options(
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-    options: ChatCompletionOptions,
-) -> Result<String, String> {
-    send_chat_completion_with_options_and_timeout(
-        profile,
-        messages,
-        options,
-        Duration::from_secs(120),
-        "Model request timed out",
-    )
-    .await
-}
+/// Retain the public service surface while transport lives behind one bounded client.
+pub use super::model_client::{
+    chat_completion_url, fetch_openai_models, fetch_openai_models_with_timeout,
+    parse_openai_chat_content, parse_openai_chat_stream_content, parse_openai_model_count,
+    send_chat_completion, send_chat_completion_with_options,
+    send_chat_completion_with_options_and_timeout,
+    send_chat_completion_with_options_and_timeout_detailed, send_chat_completion_with_timeout,
+};
 
-/// Sends a chat completion request with an explicit timeout.
-pub async fn send_chat_completion_with_timeout(
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-    request_timeout: Duration,
-    timeout_message: &str,
-) -> Result<String, String> {
-    send_chat_completion_with_options_and_timeout(
-        profile,
-        messages,
-        ChatCompletionOptions::assistant_dialog(profile),
-        request_timeout,
-        timeout_message,
-    )
-    .await
-}
-
-/// Sends a chat completion request with explicit options and timeout.
-pub async fn send_chat_completion_with_options_and_timeout(
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-    options: ChatCompletionOptions,
-    request_timeout: Duration,
-    timeout_message: &str,
-) -> Result<String, String> {
-    send_chat_completion_with_options_and_timeout_detailed(
-        profile,
-        messages,
-        options,
-        request_timeout,
-        timeout_message,
-    )
-    .await
-    .map(|result| result.content)
-}
-
-/// Sends a chat completion request and returns content plus transport diagnostics.
-pub async fn send_chat_completion_with_options_and_timeout_detailed(
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-    options: ChatCompletionOptions,
-    request_timeout: Duration,
-    timeout_message: &str,
-) -> Result<ChatCompletionResult, String> {
-    validate_profile(profile)?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(request_timeout)
-        .build()
-        .map_err(|error| error.to_string())?;
-    let mut diagnostics = Vec::new();
-    let mut active_options = options;
-    let body = chat_completion_request_body(profile, messages, active_options, true);
-    let (mut status, mut text) =
-        post_chat_completion_stream(&client, profile, &body, timeout_message).await?;
-    if !status.is_success()
-        && active_options.json_response
-        && profile.supports_json_response_format
-        && should_retry_without_response_format(status, &text)
+/// A destination appears in the preview and must never itself be a credential container.
+pub(super) fn validate_address(value: &str) -> Result<(), String> {
+    let address =
+        reqwest::Url::parse(value.trim()).map_err(|_| "Enter a valid service address.")?;
+    if !matches!(address.scheme(), "https" | "http")
+        || !address.username().is_empty()
+        || address.password().is_some()
+        || address.query().is_some()
+        || address.fragment().is_some()
     {
-        diagnostics.push(
-            "JSON response format was rejected; retried without response_format.".to_string(),
+        return Err(
+            "Use an HTTP or HTTPS address without a username, password, API key, query or fragment."
+                .into(),
         );
-        active_options = ChatCompletionOptions { json_response: false, ..active_options };
-        let fallback_body = chat_completion_request_body(profile, messages, active_options, true);
-        (status, text) =
-            post_chat_completion_stream(&client, profile, &fallback_body, timeout_message).await?;
     }
-    if status.is_success() {
-        return match parse_openai_chat_stream_content(&text) {
-            Ok(content) => Ok(ChatCompletionResult {
-                content,
-                transport: "streaming".to_string(),
-                diagnostics,
-            }),
-            Err(error) if should_retry_non_streaming_after_stream_parse_error(&error) => {
-                diagnostics.push(
-                    "Streaming response had no assistant content; retried without streaming."
-                        .to_string(),
-                );
-                send_non_streaming_chat_completion(
-                    &client,
-                    profile,
-                    messages,
-                    active_options,
-                    timeout_message,
-                    diagnostics,
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-    }
-
-    if status.as_u16() == 400 && active_options.seed.is_some() {
-        let fallback_options = ChatCompletionOptions { seed: None, ..active_options };
-        let fallback_body = chat_completion_request_body(profile, messages, fallback_options, true);
-        let (fallback_status, fallback_text) =
-            post_chat_completion_stream(&client, profile, &fallback_body, timeout_message).await?;
-        diagnostics.push("Seed was rejected; retried streaming without seed.".to_string());
-        if fallback_status.is_success() {
-            return match parse_openai_chat_stream_content(&fallback_text) {
-                Ok(content) => Ok(ChatCompletionResult {
-                    content,
-                    transport: "streaming".to_string(),
-                    diagnostics,
-                }),
-                Err(error) if should_retry_non_streaming_after_stream_parse_error(&error) => {
-                    diagnostics.push(
-                        "Streaming response had no assistant content; retried without streaming."
-                            .to_string(),
-                    );
-                    send_non_streaming_chat_completion(
-                        &client,
-                        profile,
-                        messages,
-                        fallback_options,
-                        timeout_message,
-                        diagnostics,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-        }
-        if should_retry_without_stream(fallback_status, &fallback_text) {
-            diagnostics
-                .push("Streaming request was rejected; retried without streaming.".to_string());
-            return send_non_streaming_chat_completion(
-                &client,
-                profile,
-                messages,
-                fallback_options,
-                timeout_message,
-                diagnostics,
-            )
-            .await;
-        }
-        return Err(model_status_error(fallback_status));
-    }
-
-    if should_retry_without_stream(status, &text) {
-        diagnostics.push("Streaming request was rejected; retried without streaming.".to_string());
-        return send_non_streaming_chat_completion(
-            &client,
-            profile,
-            messages,
-            active_options,
-            timeout_message,
-            diagnostics,
-        )
-        .await;
-    }
-
-    Err(model_status_error(status))
-}
-
-/// Implements the chat completion request body operation for Model connection profiles.
-fn chat_completion_request_body(
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-    options: ChatCompletionOptions,
-    stream: bool,
-) -> Value {
-    let mut body = serde_json::json!({
-        "model": profile.model_name,
-        "messages": messages.iter().map(|message| serde_json::json!({
-            "role": message.role,
-            "content": message.content,
-        })).collect::<Vec<_>>(),
-        "temperature": options.temperature,
-        "stream": stream,
-    });
-    if let Some(top_p) = options.top_p {
-        body["top_p"] = serde_json::json!(top_p);
-    }
-    if let Some(seed) = options.seed {
-        body["seed"] = serde_json::json!(seed);
-    }
-    if let Some(max_tokens) = options.max_tokens {
-        body["max_tokens"] = serde_json::json!(max_tokens);
-    }
-    if options.json_response && profile.supports_json_response_format {
-        body["response_format"] = serde_json::json!({ "type": "json_object" });
-    }
-    body
-}
-
-/// Sends a non-streaming chat completion request and extracts the final text.
-async fn send_non_streaming_chat_completion(
-    client: &reqwest::Client,
-    profile: &ModelProfile,
-    messages: &[AssistantModelMessage],
-    options: ChatCompletionOptions,
-    timeout_message: &str,
-    mut diagnostics: Vec<String>,
-) -> Result<ChatCompletionResult, String> {
-    let body = chat_completion_request_body(profile, messages, options, false);
-    let (status, text) = post_chat_completion(client, profile, &body, timeout_message).await?;
-    if status.is_success() {
-        let content = parse_openai_chat_content(&text)?;
-        diagnostics.push("Non-streaming response parsed.".to_string());
-        return Ok(ChatCompletionResult {
-            content,
-            transport: "non_streaming".to_string(),
-            diagnostics,
-        });
-    }
-    Err(model_status_error(status))
-}
-
-/// Posts a chat-completion request and returns status plus response text.
-async fn post_chat_completion(
-    client: &reqwest::Client,
-    profile: &ModelProfile,
-    body: &Value,
-    timeout_message: &str,
-) -> Result<(reqwest::StatusCode, String), String> {
-    let mut request = client.post(chat_completion_url(&profile.model_service_address)).json(body);
-    if let Some(api_key) = profile.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
-        request = request.bearer_auth(api_key);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| model_request_error("Model request failed", error, timeout_message))?;
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| model_request_error("Model response failed", error, timeout_message))?;
-    Ok((status, text))
-}
-
-/// Posts a streaming chat-completion request and accumulates response chunks.
-async fn post_chat_completion_stream(
-    client: &reqwest::Client,
-    profile: &ModelProfile,
-    body: &Value,
-    timeout_message: &str,
-) -> Result<(reqwest::StatusCode, String), String> {
-    let mut request = client.post(chat_completion_url(&profile.model_service_address)).json(body);
-    if let Some(api_key) = profile.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
-        request = request.bearer_auth(api_key);
-    }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|error| model_request_error("Model request failed", error, timeout_message))?;
-    let status = response.status();
-    let mut text = String::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        model_request_error("Model response stream failed", error, timeout_message)
-    })? {
-        text.push_str(&String::from_utf8_lossy(&chunk));
-    }
-    Ok((status, text))
-}
-
-/// Implements the parse openai model count operation for Model connection profiles.
-pub fn parse_openai_model_count(raw: &str) -> Result<usize, String> {
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|error| format!("Model endpoint returned invalid JSON: {error}"))?;
-    Ok(parsed.get("data").and_then(Value::as_array).map(|models| models.len()).unwrap_or(0))
-}
-
-/// Implements the parse openai chat content operation for Model connection profiles.
-pub fn parse_openai_chat_content(raw: &str) -> Result<String, String> {
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|error| format!("Model response was not valid JSON: {error}"))?;
-    let content = parsed
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| "Model response did not include assistant message content.".to_string())?;
-    Ok(content.to_string())
-}
-
-/// Implements the parse openai chat stream content operation for Model connection profiles.
-pub fn parse_openai_chat_stream_content(raw: &str) -> Result<String, String> {
-    if raw.trim_start().starts_with('{') {
-        return parse_openai_chat_content(raw);
-    }
-
-    let normalized = raw.replace("\r\n", "\n");
-    let mut content = String::new();
-    let mut saw_data = false;
-
-    for event in normalized.split("\n\n") {
-        let data_lines = event
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-            .collect::<Vec<_>>();
-        if data_lines.is_empty() {
-            continue;
-        }
-        saw_data = true;
-        let data = data_lines.join("\n");
-        if data.trim() == "[DONE]" {
-            break;
-        }
-        let parsed: Value = serde_json::from_str(data.trim())
-            .map_err(|error| format!("Model stream returned invalid JSON: {error}"))?;
-        if let Some(delta_content) = parsed
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("delta"))
-            .and_then(|delta| delta.get("content"))
-            .and_then(Value::as_str)
-        {
-            content.push_str(delta_content);
-        } else if let Some(message_content) = parsed
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("message"))
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-        {
-            content.push_str(message_content);
-        } else if let Some(text_content) = parsed
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("text"))
-            .and_then(Value::as_str)
-        {
-            content.push_str(text_content);
-        }
-    }
-
-    if !saw_data {
-        return parse_openai_chat_content(raw);
-    }
-
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Err("Model stream did not include assistant message content.".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-/// Implements the should retry without stream operation for Model connection profiles.
-fn should_retry_without_stream(status: reqwest::StatusCode, text: &str) -> bool {
-    if !matches!(status.as_u16(), 400 | 404 | 422 | 501) {
-        return false;
-    }
-    let normalized = text.to_lowercase();
-    normalized.contains("stream")
-        && (normalized.contains("unsupported")
-            || normalized.contains("not support")
-            || normalized.contains("unknown")
-            || normalized.contains("unrecognized")
-            || normalized.contains("invalid")
-            || normalized.contains("extra"))
-}
-
-/// Implements the should retry without response format operation for Model connection
-/// profiles.
-fn should_retry_without_response_format(status: reqwest::StatusCode, text: &str) -> bool {
-    if !matches!(status.as_u16(), 400 | 404 | 422 | 501) {
-        return false;
-    }
-    let normalized = text.to_lowercase();
-    (normalized.contains("response_format")
-        || normalized.contains("response format")
-        || normalized.contains("json_object")
-        || normalized.contains("json schema"))
-        && (normalized.contains("unsupported")
-            || normalized.contains("not support")
-            || normalized.contains("unknown")
-            || normalized.contains("unrecognized")
-            || normalized.contains("invalid")
-            || normalized.contains("extra"))
-}
-
-/// Implements the should retry non streaming after stream parse error operation for Model
-/// connection profiles.
-fn should_retry_non_streaming_after_stream_parse_error(error: &str) -> bool {
-    error.contains("Model stream did not include assistant message content")
-}
-
-/// Implements the model status error operation for Model connection profiles.
-fn model_status_error(status: reqwest::StatusCode) -> String {
-    if status.as_u16() == 524 {
-        return "Model request failed with status 524 (upstream proxy timeout). The proxy stopped waiting for the model before the app received a complete response.".to_string();
-    }
-    format!("Model request failed with status {status}.")
-}
-
-/// Implements the chat completion url operation for Model connection profiles.
-pub fn chat_completion_url(address: &str) -> String {
-    endpoint_url(address, "chat/completions")
-}
-
-/// Implements the models url operation for Model connection profiles.
-fn models_url(address: &str) -> String {
-    endpoint_url(address, "models")
-}
-
-/// Implements the endpoint url operation for Model connection profiles.
-fn endpoint_url(address: &str, leaf: &str) -> String {
-    let trimmed = address.trim().trim_end_matches('/');
-    if trimmed.ends_with(leaf) {
-        return trimmed.to_string();
-    }
-    if trimmed.ends_with("/v1") {
-        return format!("{trimmed}/{leaf}");
-    }
-    format!("{trimmed}/v1/{leaf}")
+    Ok(())
 }
 
 /// Implements the validate profile draft operation for Model connection profiles.
@@ -819,6 +648,7 @@ fn validate_profile_draft(draft: &ModelProfileDraft) -> Result<(), String> {
     if draft.model_service_address.trim().is_empty() {
         return Err("Model service address is required.".to_string());
     }
+    validate_address(&draft.model_service_address)?;
     if draft.model_name.trim().is_empty() {
         return Err("Model name is required.".to_string());
     }
@@ -910,91 +740,6 @@ fn round_temperature(value: f32) -> f32 {
     (value * 100.0).round() / 100.0
 }
 
-/// Implements the resolve test profile operation for Model connection profiles.
-fn resolve_test_profile(
-    store: &ModelProfilesFile,
-    draft: Option<ModelProfileDraft>,
-    profile_id: Option<String>,
-) -> Result<ModelProfile, String> {
-    if let Some(draft) = draft {
-        validate_profile_draft(&draft)?;
-        return Ok(profile_from_draft(draft, &now_rfc3339()));
-    }
-    let Some(profile_id) = profile_id else {
-        return Err("Select or provide a model profile before testing it.".to_string());
-    };
-    store
-        .profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-        .cloned()
-        .ok_or_else(|| "Model profile was not found.".to_string())
-}
-
-/// Fetches the OpenAI-compatible model list with the default timeout.
-pub async fn fetch_openai_models(profile: &ModelProfile) -> Result<String, String> {
-    fetch_openai_models_with_timeout(
-        profile,
-        Duration::from_secs(30),
-        "Model profile test timed out",
-    )
-    .await
-}
-
-/// Fetches the OpenAI-compatible model list with a caller-selected timeout.
-pub async fn fetch_openai_models_with_timeout(
-    profile: &ModelProfile,
-    request_timeout: Duration,
-    timeout_message: &str,
-) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(request_timeout)
-        .build()
-        .map_err(|error| error.to_string())?;
-    let mut request = client.get(models_url(&profile.model_service_address));
-    if let Some(api_key) = profile.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
-        request = request.bearer_auth(api_key);
-    }
-    let response = request.send().await.map_err(|error| {
-        model_request_error("Model profile test failed", error, timeout_message)
-    })?;
-    if !response.status().is_success() {
-        return Err(format!("Model profile test failed with status {}.", response.status()));
-    }
-    response.text().await.map_err(|error| {
-        model_request_error("Model profile response failed", error, timeout_message)
-    })
-}
-
-/// Implements the model request error operation for Model connection profiles.
-fn model_request_error(prefix: &str, error: reqwest::Error, timeout_message: &str) -> String {
-    if error.is_timeout() {
-        timeout_message.to_string()
-    } else {
-        format!("{prefix}: {error}")
-    }
-}
-
-/// Implements the result from store operation for Model connection profiles.
-fn result_from_store(
-    store: ModelProfilesFile,
-    test_result: Option<ModelProfileTestResult>,
-) -> ModelProfilesResult {
-    let active_profile = active_profile_from_store(&store);
-    ModelProfilesResult {
-        profiles: store.profiles,
-        active_profile_id: store.active_profile_id,
-        active_profile,
-        test_result,
-    }
-}
-
-/// Implements the active profile from store operation for Model connection profiles.
-fn active_profile_from_store(store: &ModelProfilesFile) -> Option<ModelProfile> {
-    let active_id = store.active_profile_id.as_deref()?;
-    store.profiles.iter().find(|profile| profile.id == active_id).cloned()
-}
-
 /// Implements the read profiles file operation for Model connection profiles.
 fn read_profiles_file(app_data_dir: impl AsRef<Path>) -> Result<ModelProfilesFile, String> {
     let path = profiles_path(app_data_dir.as_ref());
@@ -1012,8 +757,26 @@ fn read_profiles_file(app_data_dir: impl AsRef<Path>) -> Result<ModelProfilesFil
         StoredModelProfiles::Legacy(profiles) => ModelProfilesFile {
             active_profile_id: profiles.first().map(|profile| profile.id.clone()),
             profiles,
+            credentials: Default::default(),
         },
     };
+    let mut ids = std::collections::HashSet::new();
+    for profile in &file.profiles {
+        validate_address(&profile.model_service_address)?;
+        if profile.id.trim().is_empty() || !ids.insert(&profile.id) {
+            return Err(
+                "Invalid or duplicate profile identity. Repair the original settings file.".into(),
+            );
+        }
+        if profile.api_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && file.credentials.contains_key(&profile.id)
+        {
+            return Err(
+                "The saved and legacy API keys conflict. Review the original settings file."
+                    .into(),
+            );
+        }
+    }
     if !active_id_is_valid(&file) {
         file.active_profile_id = file.profiles.first().map(|profile| profile.id.clone());
     }
@@ -1025,6 +788,9 @@ fn write_profiles_file(
     app_data_dir: impl AsRef<Path>,
     store: &ModelProfilesFile,
 ) -> Result<(), String> {
+    if has_legacy(store) {
+        return Err("API key migration incomplete. No settings were rewritten.".into());
+    }
     write_json(profiles_path(app_data_dir.as_ref()), store)
 }
 

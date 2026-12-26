@@ -28,12 +28,17 @@ const mocks = vi.hoisted(() => ({
   saveModelProfile: vi.fn(),
   saveWorkspaceOpenTabs: vi.fn(),
   saveManuscriptText: vi.fn(),
+  readWorldEntry: vi.fn(),
+  updateWorldEntry: vi.fn(),
+  recoverEditorDraft: vi.fn(),
+  confirmRecovery: vi.fn(),
   removeRecentProject: vi.fn(),
   setActiveModelProfile: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   open: vi.fn(),
+  confirm: (...args: unknown[]) => mocks.confirmRecovery(...args),
 }));
 
 vi.mock('@tauri-apps/api/window', () => ({
@@ -74,6 +79,12 @@ vi.mock('./features/workspace/projectWorkspace.api', () => ({
 
 vi.mock('./features/editor/edit-manuscript-text.api', () => ({
   saveManuscriptText: (...args: unknown[]) => mocks.saveManuscriptText(...args),
+  recoverEditorDraft: (...args: unknown[]) => mocks.recoverEditorDraft(...args),
+}));
+
+vi.mock('./features/world/edit-world-entries.api', () => ({
+  readWorldEntry: (...args: unknown[]) => mocks.readWorldEntry(...args),
+  updateWorldEntry: (...args: unknown[]) => mocks.updateWorldEntry(...args),
 }));
 
 vi.mock('./features/ai/assistant-chat.api', () => ({
@@ -94,6 +105,10 @@ vi.mock('./features/ai/model-connection-profiles.api', () => ({
 vi.mock('./app/StoryWriterUI', () => ({
   StoryWriterWorkspace: (props: {
     documentContent: string;
+    dirtyDocumentCount: number;
+    onDocumentTitleChange: (title: string) => void;
+    onSaveDocument: () => Promise<boolean>;
+    onSaveAllDocuments: () => Promise<boolean>;
     documentTitle: string;
     openDocumentTabs: Array<{ id: string }>;
     onCloseProject: () => void;
@@ -111,6 +126,17 @@ vi.mock('./app/StoryWriterUI', () => ({
   }) => (
     <section>
       <h1>Workspace</h1>
+      <p>Draft: {props.documentContent}</p>
+      <p>Dirty tabs: {props.dirtyDocumentCount}</p>
+      <button type="button" onClick={() => props.onDocumentTitleChange('Newer title')}>
+        Rename draft
+      </button>
+      <button type="button" onClick={() => void props.onSaveDocument()}>
+        Save draft
+      </button>
+      <button type="button" onClick={() => void props.onSaveAllDocuments()}>
+        Save every draft
+      </button>
       <p>Active: {props.documentTitle}</p>
       <p>Open tabs: {props.openDocumentTabs.map((tab) => tab.id).join(', ')}</p>
       <button
@@ -323,6 +349,8 @@ beforeEach(() => {
     }),
   );
   mocks.askAssistantChat.mockResolvedValue({});
+  mocks.recoverEditorDraft.mockResolvedValue(null);
+  mocks.confirmRecovery.mockResolvedValue(false);
 });
 
 /**
@@ -633,3 +661,139 @@ it('surfaces native quit failures after the dirty close flow completes', async (
   await waitFor(() => expect(mocks.destroyWindow).toHaveBeenCalledTimes(1));
   expect(await screen.findByRole('alert')).toHaveTextContent('window destroy denied');
 });
+
+/** Leave the transport pending until the editor has received newer input. */
+function pendingSave() {
+  let finish!: (value: unknown) => void;
+  const promise = new Promise<unknown>((resolve) => {
+    finish = resolve;
+  });
+  return { promise, finish };
+}
+
+it.each(['Save draft', 'Save every draft'])(
+  'preserves newer typing and focus during %s',
+  async (button) => {
+    const pending = pendingSave();
+    mocks.saveManuscriptText.mockReturnValueOnce(pending.promise);
+    render(<App />);
+    fireEvent.click(screen.getByText('Open Project'));
+    await screen.findByText('Workspace');
+    fireEvent.click(screen.getByText('Dirty current'));
+    fireEvent.click(screen.getByText(button));
+    await waitFor(() => expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Dirty current'));
+    fireEvent.click(screen.getByText('Rename draft'));
+    fireEvent.click(screen.getByText('Open Chapter 2'));
+    await screen.findByText('Active: Chapter 2');
+    pending.finish({
+      activeDocument: { ...chapterOne, content: 'Chapter one changed', disk_version: 'saved-2' },
+    });
+    await waitFor(() =>
+      expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+        '/tmp/project',
+        'write',
+        expect.objectContaining({ content: 'Chapter one changed changed', title: 'Newer title' }),
+      ),
+    );
+    expect(screen.getByText('Active: Chapter 2')).toBeInTheDocument();
+    expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  },
+);
+
+it('retains a changed world draft when save on close acknowledges an older generation', async () => {
+  const pending = pendingSave();
+  const world = {
+    entry: { id: 'world-1', name: 'Harbor', aliases: [], category_id: 'places' },
+    notes: 'First',
+    facts: [],
+    workspace,
+    disk_version: 'world-1',
+  };
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    tabs_initialized: true,
+    open_tabs: [{ kind: 'world_entry', id: 'world-entry:world-1', entry_id: 'world-1' }],
+    active_tab_id: 'world-entry:world-1',
+  });
+  mocks.readWorldEntry.mockResolvedValue(world);
+  mocks.updateWorldEntry.mockReturnValueOnce(pending.promise);
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Active: Harbor');
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Close project'));
+  fireEvent.click(screen.getByText('Save and close'));
+  await waitFor(() => expect(mocks.updateWorldEntry).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText('Dirty current'));
+  pending.finish({ ...world, notes: 'First changed', disk_version: 'world-2' });
+  await screen.findByText('Draft: First changed changed');
+  await waitFor(() =>
+    expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+      '/tmp/project',
+      'write',
+      expect.objectContaining({ content: 'First changed changed' }),
+    ),
+  );
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  expect(screen.getByRole('dialog', { name: 'Close project?' })).toBeInTheDocument();
+});
+
+it('keeps a failed save visible and records the latest local draft for recovery', async () => {
+  mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Save draft'));
+  await waitFor(() =>
+    expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+      '/tmp/project',
+      'write',
+      expect.objectContaining({ content: 'Chapter one changed' }),
+    ),
+  );
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  expect(screen.getByText('Draft: Chapter one changed')).toBeInTheDocument();
+});
+
+// The saved file remains authoritative until a deliberate restore and a separate guarded save.
+it.each([true, false])(
+  'asks before reopening a recoverable draft (restore %s)',
+  async (restore) => {
+    mocks.readActiveDocument.mockResolvedValueOnce({
+      ...chapterOne,
+      disk_version: 'external-version',
+    });
+    mocks.recoverEditorDraft.mockResolvedValueOnce({
+      id: 'story-main:chapter-1',
+      title: 'Recovered',
+      content: 'Unsaved local text',
+      diskVersion: 'older-version',
+      revisionSource: 'ai_assisted',
+    });
+    mocks.confirmRecovery.mockResolvedValueOnce(restore);
+    render(<App />);
+    fireEvent.click(screen.getByText('Open Project'));
+    await waitFor(() =>
+      expect(mocks.confirmRecovery).toHaveBeenCalledWith(
+        expect.stringContaining('disk version changed'),
+        expect.anything(),
+      ),
+    );
+    await screen.findByText(restore ? 'Draft: Unsaved local text' : 'Draft: Chapter one');
+    expect(screen.getByText(restore ? 'Dirty tabs: 1' : 'Dirty tabs: 0')).toBeInTheDocument();
+    expect(mocks.saveManuscriptText).not.toHaveBeenCalled();
+    if (restore) {
+      mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
+      fireEvent.click(screen.getByText('Save draft'));
+      await waitFor(() =>
+        expect(mocks.saveManuscriptText).toHaveBeenCalledWith(
+          '/tmp/project',
+          expect.objectContaining({ diskVersion: 'older-version', revisionSource: 'ai_assisted' }),
+        ),
+      );
+      expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+    }
+  },
+);

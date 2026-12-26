@@ -30,6 +30,7 @@ use super::model_connection_profiles::{
 };
 use super::response_recovery::{interpret_structured_response, recovery_trace};
 use super::trace_writer::write_trace;
+use super::{model_client, operations};
 
 /// Defines the MAX SELECTION MODEL PASSES constant used by Selection edit.
 const MAX_SELECTION_MODEL_PASSES: usize = 5;
@@ -64,6 +65,15 @@ pub async fn run_selection_edit(
         return Err(format!("Selection edit workflow must be {workflow}."));
     }
 
+    if request.story_id.as_deref().is_some_and(|id| id != request.loaded_document.story_id)
+        || request
+            .document_id
+            .as_deref()
+            .is_some_and(|id| id != request.loaded_document.document_id)
+        || request.loaded_document.document_id.trim().is_empty()
+    {
+        return Err("stale_source: The selected document changed. Select the passage again.".into());
+    }
     validate_selection(&request.selection, &request.loaded_document.content)?;
     let project_path = request.project_path.clone();
     let root = Path::new(&project_path);
@@ -74,7 +84,12 @@ pub async fn run_selection_edit(
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| default_instruction_for_workflow(workflow))
         .to_string();
-    let model_profile = active_model_profile()?;
+    operations::checkpoint()?;
+    let model_profile = match model_client::pinned_profile() {
+        Some(profile) => Some(profile),
+        None if request.model_response.is_some() || !request.model_responses.is_empty() => None,
+        None => active_model_profile()?,
+    };
     let context_limit = model_profile
         .as_ref()
         .map(|profile| profile.context_limit)
@@ -90,6 +105,7 @@ pub async fn run_selection_edit(
     let mut repair_instruction: Option<String> = None;
 
     for pass_index in 0..MAX_SELECTION_MODEL_PASSES {
+        operations::checkpoint()?;
         let effective_instruction =
             selection_effective_instruction(&instruction, repair_instruction.as_deref());
         let assembly = assemble_assistant_context(
@@ -120,8 +136,11 @@ pub async fn run_selection_edit(
             &request.selection,
         )
         .await?;
-        let interpretation = interpret_selection_response(workflow, &raw_response)?;
-        write_selection_recovery_trace(root, workflow, &raw_response, &interpretation);
+        operations::checkpoint()?;
+        let mut interpretation = interpret_selection_response(workflow, &raw_response)?;
+        if let Err(reason) = write_selection_recovery_trace(root, &raw_response, &interpretation) {
+            interpretation.response.warnings.push(reason);
+        }
         let mut parsed_response = interpretation.response;
         let requested_documents =
             context_documents_requested_by_model(&parsed_response.proposed_actions);
@@ -166,6 +185,7 @@ pub async fn run_selection_edit(
                 ));
             }
         };
+        operations::checkpoint()?;
         return Ok(SelectionEditResponse {
             parsed_response,
             prepared_request,
@@ -227,27 +247,13 @@ fn build_prepared_request(
     active_document: AssistantActiveDocument,
     document_catalog: Vec<crate::models::ai_harness_assistant_chat::AssistantAvailableDocument>,
     mut context_plan: ContextAssemblyPlan,
-    context_candidates: Vec<ContextEntryCandidate>,
+    mut context_candidates: Vec<ContextEntryCandidate>,
     selection: &SelectionTextRange,
     instruction: &str,
     _context_limit: usize,
     model_profile: Option<&ModelProfile>,
 ) -> Result<AssistantPreparedRequest, String> {
     let instruction_pack = instruction_pack_for_workflow(workflow)?;
-    let context_block = context_candidates
-        .iter()
-        .map(|candidate| {
-            format!(
-                "- [{} / {}] {}: {} ({})",
-                candidate.source,
-                candidate.inclusion,
-                candidate.title,
-                candidate.content,
-                candidate.reason
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     let catalog_block = document_catalog
         .iter()
         .map(|document| {
@@ -266,23 +272,30 @@ fn build_prepared_request(
         .collect::<Vec<_>>()
         .join("\n");
     let constraints = workflow_constraints(workflow, selection);
-    let user_content = format!(
+    let render = |context_block: &str| {
+        format!(
         "Instruction:\n{instruction}\n\nWorkflow constraints:\n{constraints}\n\nSelected range:\n{}..{}\n\nSelected text:\n{}\n\nActive document:\n# {}\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}\n\nReturn a stage_manuscript_text action with replacement_text for exactly the selected range. Request extra project documents first if needed.",
         selection.start,
         selection.end,
         selection.text,
         active_document.title,
         active_document.excerpt,
-        if context_block.is_empty() { "None".to_string() } else { context_block },
-        if catalog_block.is_empty() { "None".to_string() } else { catalog_block }
-    );
+        context_block,
+        if catalog_block.is_empty() { "None" } else { &catalog_block }
+    )
+    };
     let mut messages = vec![AssistantModelMessage {
         role: "system".to_string(),
         content: instruction_pack.system_prompt,
     }];
-    messages.push(AssistantModelMessage { role: "user".to_string(), content: user_content });
-    context_plan.estimated_input_tokens =
-        messages.iter().map(|message| estimate_tokens(&message.content)).sum();
+    super::budget::fit_rendered(
+        &mut context_plan,
+        &mut messages,
+        &mut context_candidates,
+        crate::models::context::OutputClass::Selection,
+        model_profile.and_then(|p| ChatCompletionOptions::selection_edit(p).max_tokens),
+        render,
+    );
 
     Ok(AssistantPreparedRequest {
         workflow: workflow.to_string(),
@@ -336,16 +349,20 @@ async fn model_response_for_pass(
     workflow: &str,
     _selection: &SelectionTextRange,
 ) -> Result<String, String> {
-    if let Some(model_response) = mock_responses.get(pass_index) {
-        return Ok(model_response.clone());
+    if !mock_responses.is_empty() {
+        return mock_responses.get(pass_index).cloned().ok_or_else(|| "replay_exhausted".into());
     }
 
     match model_profile {
         Some(profile) => {
-            send_chat_completion_with_options(
-                profile,
-                &prepared_request.messages,
-                ChatCompletionOptions::selection_edit(profile),
+            model_client::phase(
+                workflow,
+                None,
+                send_chat_completion_with_options(
+                    profile,
+                    &prepared_request.messages,
+                    ChatCompletionOptions::selection_edit(profile),
+                ),
             )
             .await
         }
@@ -376,6 +393,9 @@ fn suggestion_from_response(
                 .to_string()
         })?;
     let replacement = replacement_scoped_to_selection(workflow, selection, &replacement)?;
+    if replacement.trim().is_empty() || replacement == selection.text {
+        return Err("invalid_edit: The replacement was empty or unchanged.".into());
+    }
     validate_workflow_replacement(workflow, selection, &replacement)?;
     let id = format!("selection_{}_{}_{}", workflow, selection.start, selection.end);
 
@@ -586,9 +606,14 @@ fn non_empty(value: impl Into<String>) -> Option<String> {
 }
 
 /// Implements the validate selection operation for Selection edit.
-fn validate_selection(selection: &SelectionTextRange, _content: &str) -> Result<(), String> {
+fn validate_selection(selection: &SelectionTextRange, content: &str) -> Result<(), String> {
     if selection.start >= selection.end {
         return Err("Select manuscript text before asking AI to revise it.".to_string());
+    }
+    if super::text_edit::slice_by_utf16_range(content, selection.start, selection.end)
+        != Some(selection.text.as_str())
+    {
+        return Err("stale_source: Select the passage again in the current draft.".into());
     }
     if selection.text.trim().is_empty() {
         return Err("Selected text is empty.".to_string());
@@ -621,20 +646,13 @@ fn title_for_workflow(workflow: &str) -> &'static str {
 /// Implements the write selection recovery trace operation for Selection edit.
 fn write_selection_recovery_trace(
     root: &Path,
-    workflow: &str,
     raw_response: &str,
     interpretation: &StructuredResponseInterpretResult,
-) {
+) -> Result<(), String> {
     if !interpretation.recovered && !interpretation.safe_failure {
-        return;
+        return Ok(());
     }
 
     let trace = recovery_trace(raw_response, interpretation);
-    let path = root.join("ai").join("traces").join(format!("{workflow}-response-recovery.jsonl"));
-    let _ = write_trace(path, &trace);
-}
-
-/// Implements the estimate tokens operation for Selection edit.
-fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() / 4).max(1)
+    write_trace(root, &trace, raw_response)
 }

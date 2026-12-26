@@ -22,6 +22,7 @@ export interface WorldEntryFactDraft {
  * Describes the World Entry Details shape used by the Edit world entries workflow.
  */
 export interface WorldEntryDetails {
+  disk_version?: string;
   entry: WorkspaceWorldEntry;
   notes: string;
   facts: WorldEntryFactDraft[];
@@ -46,12 +47,16 @@ export interface WorldEntryDraft {
  */
 export interface SaveWorldEntryInput extends WorldEntryDraft {
   entryId: string;
+  diskVersion?: string | null;
+  revisionSource?: string | null;
+  revisionSummary?: string | null;
 }
 
 /**
  * Describes the World Entry Edit Proposal shape used by the Edit world entries workflow.
  */
 export interface WorldEntryEditProposal {
+  expected_disk_version?: string | null;
   id: string;
   entry_id: string;
   instruction: string;

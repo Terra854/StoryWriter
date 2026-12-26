@@ -39,7 +39,6 @@ const modelProfile: ModelProfile = {
   model_name: 'local-model',
   request_mode: 'chat',
   context_limit: 32768,
-  api_key: null,
   temperature_defaults: { drafting: 0.8, editing: 0.45, analysis: 0.2 },
   structured_output_reliability: 'unknown',
   long_form_suitability: 'unknown',

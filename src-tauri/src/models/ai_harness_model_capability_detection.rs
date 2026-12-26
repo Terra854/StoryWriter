@@ -2,7 +2,7 @@
 // are part of the JSON boundary between TypeScript, project files, and backend services.
 use serde::{Deserialize, Serialize};
 
-use super::model_profile::ModelProfile;
+use super::model_profile::PublicModelProfile;
 
 /// Carries Detect Model Capabilities Request data across the Ai harness model capability
 /// detection backend boundary.
@@ -19,6 +19,9 @@ pub struct DetectModelCapabilitiesRequest {
 /// detection backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StructuredOutputProbeResult {
+    /// Syntactically readable JSON is distinct from the requested structure.
+    pub readable_trials: usize,
+    pub declared_support: Option<bool>,
     pub valid_trials: usize,
     pub total_trials: usize,
     pub recovery_required: usize,
@@ -30,7 +33,10 @@ pub struct StructuredOutputProbeResult {
 pub struct ModelCapabilityReport {
     pub model_profile_id: String,
     pub status: String,
-    pub context_limit_observed: usize,
+    pub configured_context_limit: usize,
+    pub context_limit_claimed: Option<usize>,
+    /// A self-report never measures usable capacity.
+    pub context_limit_observed: Option<usize>,
     pub structured_output: StructuredOutputProbeResult,
     pub structured_output_reliability: String,
     pub long_form_suitability: String,
@@ -43,10 +49,10 @@ pub struct ModelCapabilityReport {
 /// detection backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelCapabilityDetectionResult {
-    pub profiles: Vec<ModelProfile>,
+    pub profiles: Vec<PublicModelProfile>,
     #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
-    pub active_profile: Option<ModelProfile>,
+    pub active_profile: Option<PublicModelProfile>,
     pub capability_result: ModelCapabilityReport,
 }

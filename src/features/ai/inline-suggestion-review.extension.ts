@@ -172,6 +172,9 @@ class InlineSuggestionWidget extends WidgetType {
     button.type = 'button';
     button.className = `cm-ai-diff-${action}`;
     button.textContent = label;
+    // Keep Enter and Space on the native control. Letting them bubble into
+    // CodeMirror would edit the manuscript before the button can fire click.
+    button.addEventListener('keydown', (event) => event.stopPropagation());
     button.addEventListener('mousedown', (event) => {
       event.preventDefault();
     });

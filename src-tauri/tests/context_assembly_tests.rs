@@ -26,3 +26,7 @@ mod context_selection_transparency_parser;
 /// Includes performance guard tests for Context Assembly.
 #[path = "context/context_assembly_perf.rs"]
 mod context_assembly_perf;
+
+/// Budget class boundaries, pins and rendered conversation costs.
+#[path = "ai_harness/budget_boundaries.rs"]
+mod budget_boundaries;

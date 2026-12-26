@@ -4,16 +4,14 @@ use crate::models::ai_harness_assistant_chat::{AssistantChatRequest, AssistantCh
 use tauri::Emitter;
 use uuid::Uuid;
 
-/// Handles the ask assistant chat Tauri command by delegating to the service layer.
-#[tauri::command]
+/// Rust compatibility wrapper for the ask assistant chat workflow.
 pub async fn ask_assistant_chat(
     request: AssistantChatRequest,
 ) -> Result<AssistantChatResponse, String> {
     crate::services::ai_harness::assistant_chat::ask_assistant_chat(request).await
 }
 
-/// Handles the ask assistant chat with progress Tauri command by delegating to the service layer.
-#[tauri::command]
+/// Rust compatibility wrapper for the ask assistant chat with progress workflow.
 pub async fn ask_assistant_chat_with_progress(
     window: tauri::Window,
     request: AssistantChatRequest,
@@ -28,4 +26,44 @@ pub async fn ask_assistant_chat_with_progress(
     );
     crate::services::ai_harness::assistant_chat::ask_assistant_chat_with_progress(request, reporter)
         .await
+}
+
+/// Public desktop entry points require approval even for callers predating previews.
+pub mod ipc {
+    use super::*;
+    use crate::services::ai_harness::disclosure::Execution;
+
+    /// Revalidate the approved input before the first provider contact.
+    #[tauri::command]
+    pub async fn ask_assistant_chat(
+        window: tauri::Window,
+        request: AssistantChatRequest,
+        execution: Option<Execution>,
+    ) -> Result<AssistantChatResponse, String> {
+        crate::cmd::ai_operation::dispatch(
+            window,
+            "chat",
+            request,
+            execution,
+            super::ask_assistant_chat,
+        )
+        .await
+    }
+
+    /// Revalidate the approved input before the first provider contact.
+    #[tauri::command]
+    pub async fn ask_assistant_chat_with_progress(
+        window: tauri::Window,
+        request: AssistantChatRequest,
+        execution: Option<Execution>,
+    ) -> Result<AssistantChatResponse, String> {
+        crate::cmd::ai_operation::dispatch(
+            window.clone(),
+            "chat",
+            request,
+            execution,
+            move |request| super::ask_assistant_chat_with_progress(window, request),
+        )
+        .await
+    }
 }

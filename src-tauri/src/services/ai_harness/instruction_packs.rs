@@ -34,6 +34,17 @@ pub fn list_instruction_packs() -> InstructionPackListResult {
     }
 }
 
+/// The operator's chapter template is shared by replay, live dispatch and the revision reader.
+/// Keep test-only answers, withheld passages and scoring instructions outside this renderer.
+pub fn chapter_prompt(
+    chapter_number: usize,
+    title: &str,
+    target_words: usize,
+    premise: &str,
+) -> String {
+    format!("Draft chapter {chapter_number}, {title}, in about {target_words} words. Premise: {premise}. Return only a JSON object with one nonempty text field.")
+}
+
 /// Implements the get instruction pack operation for Instruction packs.
 pub fn get_instruction_pack(
     request: InstructionPackRequest,

@@ -32,6 +32,8 @@ fn service_compares_context_combinations_and_writes_report() {
     assert_eq!(result.completed_runs, 2);
     assert_eq!(result.total_combinations, 2);
     assert!(result.runs.iter().any(|run| run.context_mode == "pinned"));
-    assert!(!result.best_run_id.is_empty());
+    // Identical observations have no preferred retrieval strategy.
+    assert!(result.best_run_id.is_empty());
+    assert!(result.best_context_mode.is_empty());
     assert!(Path::new(&result.report_path).exists());
 }

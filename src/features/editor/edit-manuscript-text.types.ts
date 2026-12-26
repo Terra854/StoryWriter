@@ -12,6 +12,7 @@ export interface EditManuscriptTextInput {
   documentId: string;
   title?: string;
   content: string;
+  diskVersion?: string | null;
   revisionSource?: string | null;
   revisionSummary?: string | null;
 }

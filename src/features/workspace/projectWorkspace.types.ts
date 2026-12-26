@@ -139,6 +139,7 @@ export interface ProjectWorkspace {
  * Describes the Project Document Content shape used by the Project Workspace workflow.
  */
 export interface ProjectDocumentContent {
+  disk_version?: string | null;
   story_id: string;
   document_id: string;
   title: string;

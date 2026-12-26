@@ -1,6 +1,67 @@
 // Defines serialized Rust models for Stress runner long form generation. These serde types are
 // part of the JSON boundary between TypeScript, project files, and backend services.
+use crate::models::harness_execution::{ExecutionMode, TaskRecord, TokenUsage};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Explicit opt-in envelope, separate from legacy request literals and persisted evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerExecution {
+    pub schema_version: u32,
+    pub mode: ExecutionMode,
+    #[serde(default)]
+    pub fixture: Option<String>,
+    #[serde(default)]
+    pub interrupt_fixture: Option<String>,
+    #[serde(default)]
+    pub scenario_revision: String,
+    #[serde(default)]
+    pub scoring_revision: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub confirm_endpoint: Option<String>,
+    #[serde(default)]
+    pub runtime_manifest: Option<String>,
+    #[serde(default)]
+    pub model_file: Option<String>,
+}
+
+/// Each attempted structured task contributes to exactly one outcome bin.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StructuredRates {
+    pub attempted_tasks: usize,
+    pub strict: usize,
+    pub recovered: usize,
+    pub failed: usize,
+    pub first_pass_rate: Option<f32>,
+    pub recovered_rate: Option<f32>,
+    pub final_rate: Option<f32>,
+}
+
+/// Aggregate counts stay separate from per-mode rates and nullable measured usage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RunTotals {
+    pub requested_tasks: usize,
+    pub completed_tasks: usize,
+    pub failed_tasks: usize,
+    pub cancelled_tasks: usize,
+    pub skipped_tasks: usize,
+    pub live_calls: usize,
+    pub recorded_replies: usize,
+    pub retries: usize,
+    pub repair_requests: usize,
+    pub preflight_contacts: usize,
+    pub counting_contacts: usize,
+    pub elapsed_ms: u64,
+    pub usage: TokenUsage,
+    pub model_success_rate: Option<f32>,
+    pub replay_structured: Option<StructuredRates>,
+    pub live_structured: Option<StructuredRates>,
+}
 
 use crate::models::stress_runner_decomposition::{
     StressHarnessAggregationSummary, StressHarnessPhaseArtifact, StressHarnessPhaseTrace,
@@ -139,7 +200,7 @@ pub struct LongFormRunOutputs {
 pub struct LongFormRunSummary {
     pub word_count: usize,
     pub chapters: usize,
-    pub structured_response_success_rate: f32,
+    pub structured_response_success_rate: Option<f32>,
     pub quality_score: f32,
     pub continuity_issues_open: usize,
 }
@@ -181,6 +242,40 @@ pub struct LongFormRunStep {
 /// backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LongFormGenerationResult {
+    /// Sanitized service evidence. No profile secrets or operator-selected paths.
+    #[serde(default)]
+    pub runtime: serde_json::Value,
+    // A missing mode means the report predates evidence-based accounting.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, flatten)]
+    pub totals: RunTotals,
+    #[serde(default)]
+    pub tasks: Vec<TaskRecord>,
+    #[serde(default)]
+    pub synthetic_inputs: bool,
+    #[serde(default)]
+    pub scenario_revision: String,
+    #[serde(default)]
+    pub source_revision: String,
+    #[serde(default)]
+    pub evidence_revision: String,
+    #[serde(default)]
+    pub scoring_revision: String,
+    #[serde(default)]
+    pub prompt_revision: String,
+    #[serde(default)]
+    pub retrieval_policy: String,
+    #[serde(default)]
+    pub model_identity: String,
+    #[serde(default)]
+    pub settings_revision: String,
+    #[serde(default)]
+    pub case_outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub reason: Option<String>,
     pub run_id: String,
     pub status: String,
     #[serde(default)]

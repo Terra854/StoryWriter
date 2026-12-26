@@ -2,6 +2,9 @@
 // of the JSON boundary between TypeScript, project files, and backend services.
 use serde::{Deserialize, Serialize};
 
+use crate::models::harness_execution::ExecutionMode;
+use crate::models::stress_runner_long_form_generation::RunTotals;
+
 use crate::models::stress_runner_long_form_generation::LongFormGenerationScenario;
 
 /// Carries External Agent World Category Seed data across the Stress runner external agent
@@ -144,6 +147,13 @@ pub struct ExternalAgentWorkflowResult {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExternalAgentHarnessResult {
+    /// Legacy reports have no verified mode or accounting schema.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, flatten)]
+    pub totals: RunTotals,
     pub run_id: String,
     pub status: String,
     pub project_path: String,

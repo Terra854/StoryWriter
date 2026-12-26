@@ -128,3 +128,17 @@ it('renders an internal story-quality view and runs the injected evaluator', asy
     screen.getByText('/tmp/storywriter-us72/evaluations/quality-run.json'),
   ).toBeInTheDocument();
 });
+
+/** New structural reports must distinguish unavailable literary judgments from zero. */
+it('labels marker checks without ranking a document by style', () => {
+  expect(
+    summarizeStoryQualityResult({
+      ...result,
+      scores: { ...result.scores, prose_quality: null },
+      findings: [{ ...result.findings[0], kind: 'format_marker' }],
+    }),
+  ).toMatchObject({
+    scoreLabel: 'Format adherence 3.6 / 5.0',
+    findingsLabel: '1 document flagged',
+  });
+});

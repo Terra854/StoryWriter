@@ -42,6 +42,27 @@ Continuity audits inspect the active manuscript against requested worldbuilding 
 
 Audit suggestions are reviewable edits, not automatic rewrites.
 
+Use **Run audit** in the Continuity panel to highlight the passages behind a finding.
+When two passages conflict, use the numbered buttons to jump between them. An exact
+quote must identify a unique passage in the audited draft. If the app cannot verify
+a location, the finding stays in the panel without a highlight. After editing the
+draft, run the audit again to refresh the highlights.
+
+When the whole manuscript fits, StoryWriter can use spare context to show the
+model pairs of similar passages from different scenes. This helps it spot
+changes in recurring details even when they have no worldbuilding entry.
+When auditing by section, StoryWriter compares each scene with short excerpts
+from earlier scenes and the worldbuilding you included.
+The audit can recheck a section once when a completed reply is incomplete or
+doesn't identify a unique passage. Check the coverage notice for any remaining
+gaps. A completed review can still miss contradictions.
+
+If the model flags two conflicting worldbuilding records, look for a **Warning**
+without a proposed edit. StoryWriter checks the quoted values against the loaded
+records and the highlighted passage. When it can identify a match, the warning
+names the record the draft follows and the one that differs. Review both records
+and decide which is authoritative before changing the draft.
+
 ## Import And Export
 
 Import and export belong under File workflows, not settings. Export writes selected manuscript and world-entry content to a chosen folder. Import accepts clean Markdown or text files and creates editable project items.

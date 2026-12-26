@@ -29,3 +29,6 @@ pub struct SaveAllDocumentsResponse {
     pub saved_documents: Vec<ProjectDocumentContent>,
     pub saved_count: usize,
 }
+
+/// Save All uses positional preconditions in the same order as the submitted documents.
+pub type SaveAllGuards = Vec<super::document_store_edit_manuscript_text::SaveGuard>;

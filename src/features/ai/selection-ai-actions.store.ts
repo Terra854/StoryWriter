@@ -107,9 +107,11 @@ export function applyInlineSuggestion(content: string, suggestion: SelectionAiSu
   return [...hunks]
     .sort((left, right) => right.rangeStart - left.rangeStart)
     .reduce((nextContent, hunk) => {
-      const start = clampRangeEdge(hunk.rangeStart, nextContent.length);
-      const end = clampRangeEdge(hunk.rangeEnd, nextContent.length);
-      return `${nextContent.slice(0, start)}${hunk.replacementText}${nextContent.slice(end)}`;
+      return (
+        nextContent.slice(0, hunk.rangeStart) +
+        hunk.replacementText +
+        nextContent.slice(hunk.rangeEnd)
+      );
     }, content);
 }
 
@@ -121,26 +123,29 @@ export function resolveInlineSuggestionForContent(
   content: string,
   suggestion: SelectionAiSuggestion,
 ): SelectionAiSuggestion | null {
-  if (suggestion.hunks?.length > 1) {
-    return resolveMultiHunkSuggestionForContent(content, suggestion);
+  const hunks = suggestion.hunks?.length
+    ? suggestion.hunks
+    : [
+        {
+          id: suggestion.id,
+          originalText: suggestion.originalText,
+          replacementText: suggestion.replacementText,
+          rangeStart: suggestion.rangeStart,
+          rangeEnd: suggestion.rangeEnd,
+          status: 'pending' as const,
+        },
+      ];
+  if (hunks.length === 1) {
+    const only = hunks[0];
+    if (
+      only.originalText !== suggestion.originalText ||
+      only.replacementText !== suggestion.replacementText ||
+      only.rangeStart !== suggestion.rangeStart ||
+      only.rangeEnd !== suggestion.rangeEnd
+    )
+      return null;
   }
-
-  const start = clampRangeEdge(suggestion.rangeStart, content.length);
-  const end = clampRangeEdge(suggestion.rangeEnd, content.length);
-  if (end < start) return null;
-
-  if (content.slice(start, end) === suggestion.originalText) {
-    return suggestionWithRange(suggestion, start, end);
-  }
-
-  if (!suggestion.originalText) return null;
-
-  const firstMatch = content.indexOf(suggestion.originalText);
-  if (firstMatch < 0) return null;
-  const secondMatch = content.indexOf(suggestion.originalText, firstMatch + 1);
-  if (secondMatch >= 0) return null;
-
-  return suggestionWithRange(suggestion, firstMatch, firstMatch + suggestion.originalText.length);
+  return resolveMultiHunkSuggestionForContent(content, { ...suggestion, hunks });
 }
 
 /**
@@ -153,7 +158,10 @@ function resolveMultiHunkSuggestionForContent(
 ): SelectionAiSuggestion | null {
   const resolvedHunks: SelectionAiSuggestion['hunks'] = [];
 
+  const seen = new Set<string>();
   for (const hunk of suggestion.hunks) {
+    if (!hunk.id || seen.has(hunk.id) || hunk.status !== 'pending') return null;
+    seen.add(hunk.id);
     const resolved = resolveHunkForContent(content, hunk);
     if (!resolved) return null;
     if (
@@ -193,9 +201,22 @@ function resolveHunkForContent(
   content: string,
   hunk: SelectionAiSuggestion['hunks'][number],
 ): SelectionAiSuggestion['hunks'][number] | null {
-  const start = clampRangeEdge(hunk.rangeStart, content.length);
-  const end = clampRangeEdge(hunk.rangeEnd, content.length);
-  if (end < start) return null;
+  const { rangeStart: start, rangeEnd: end } = hunk;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    end < start ||
+    end - start !== hunk.originalText.length ||
+    !hunk.replacementText.trim() ||
+    hunk.originalText === hunk.replacementText
+  )
+    return null;
+  const splitsSurrogate = (position: number) =>
+    /[\uD800-\uDBFF]/.test(content.charAt(position - 1)) &&
+    /[\uDC00-\uDFFF]/.test(content.charAt(position));
+  if (splitsSurrogate(start) || splitsSurrogate(end)) return null;
+  if (!hunk.originalText && (content.length !== 0 || start !== 0)) return null;
 
   if (content.slice(start, end) === hunk.originalText) {
     return { ...hunk, rangeStart: start, rangeEnd: end };
@@ -241,9 +262,7 @@ export function suggestionFromResponse(
   }
 
   const replacementText =
-    replacementTextFromActions(response.parsed_response?.proposed_actions) ||
-    response.parsed_response?.user_visible_text ||
-    fallbackSelection.text;
+    replacementTextFromActions(response.parsed_response?.proposed_actions) || '';
   const explanation = response.parsed_response?.user_visible_text || WORKFLOW_LABELS[workflow];
 
   return normalizeSuggestion(
@@ -331,33 +350,5 @@ function normalizeSuggestion(
             status: 'pending',
           },
         ],
-  };
-}
-
-/**
- * Performs the clamp Range Edge operation used by the Selection ai actions workflow.
- */
-function clampRangeEdge(edge: number, length: number): number {
-  if (!Number.isFinite(edge)) return 0;
-  return Math.min(Math.max(0, edge), length);
-}
-
-/**
- * Performs the suggestion With Range operation used by the Selection ai actions workflow.
- */
-function suggestionWithRange(
-  suggestion: SelectionAiSuggestion,
-  rangeStart: number,
-  rangeEnd: number,
-): SelectionAiSuggestion {
-  return {
-    ...suggestion,
-    rangeStart,
-    rangeEnd,
-    hunks: suggestion.hunks.map((hunk) => ({
-      ...hunk,
-      rangeStart,
-      rangeEnd,
-    })),
   };
 }

@@ -12,6 +12,9 @@ export interface SaveAllDocumentInput {
   documentId: string;
   title: string;
   content: string;
+  diskVersion?: string | null;
+  revisionSource?: string | null;
+  revisionSummary?: string | null;
 }
 
 /**
@@ -19,6 +22,15 @@ export interface SaveAllDocumentInput {
  */
 export function saveAllDocuments(projectPath: string, documents: SaveAllDocumentInput[]) {
   return invokeCommand('save_all_documents', {
+    ...(documents.some((doc) => doc.diskVersion || doc.revisionSource || doc.revisionSummary)
+      ? {
+          guards: documents.map((doc) => ({
+            expected_disk_version: doc.diskVersion ?? null,
+            revision_source: doc.revisionSource ?? null,
+            revision_summary: doc.revisionSummary ?? null,
+          })),
+        }
+      : {}),
     request: {
       project_path: projectPath,
       documents: documents.map((document) => ({

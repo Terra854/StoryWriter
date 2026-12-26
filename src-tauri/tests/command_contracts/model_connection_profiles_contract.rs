@@ -32,17 +32,23 @@ fn model_profile_commands_save_select_and_test_profiles() {
     let app_data = tempfile::tempdir().expect("app data");
     std::env::set_var("STORYWRITER_APP_DATA_DIR", app_data.path());
 
-    let saved =
-        save_model_profile(SaveModelProfileRequest { profile: draft("Local"), make_active: true })
-            .expect("save");
+    let saved = tauri::async_runtime::block_on(save_model_profile(
+        SaveModelProfileRequest { profile: draft("Local"), make_active: true },
+        None,
+        None,
+    ))
+    .expect("save");
     let profile_id = saved.active_profile_id.expect("active profile");
 
-    let listed = list_model_profiles(ListModelProfilesRequest {}).expect("list");
+    let listed = tauri::async_runtime::block_on(list_model_profiles(ListModelProfilesRequest {}))
+        .expect("list");
     assert_eq!(listed.active_profile_id.as_deref(), Some(profile_id.as_str()));
 
     let selected =
-        set_active_model_profile(SetActiveModelProfileRequest { profile_id: profile_id.clone() })
-            .expect("select");
+        tauri::async_runtime::block_on(set_active_model_profile(SetActiveModelProfileRequest {
+            profile_id: profile_id.clone(),
+        }))
+        .expect("select");
     assert_eq!(
         selected.active_profile.as_ref().map(|profile| profile.name.as_str()),
         Some("Local")
@@ -56,7 +62,10 @@ fn model_profile_commands_save_select_and_test_profiles() {
     .expect("test");
     assert_eq!(tested.test_result.expect("test result").status, "passed");
 
-    let deleted = delete_model_profile(DeleteModelProfileRequest { profile_id }).expect("delete");
+    let deleted = tauri::async_runtime::block_on(delete_model_profile(DeleteModelProfileRequest {
+        profile_id,
+    }))
+    .expect("delete");
     assert!(deleted.profiles.is_empty());
     assert!(deleted.active_profile_id.is_none());
 }

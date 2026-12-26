@@ -56,6 +56,9 @@ export function summarizeStoryQualityResult(
     };
   }
 
+  // Legacy scorecards retain their numeric dimensions and strength labels.
+  const formatOnly = result.scores.prose_quality === null;
+  const flagged = result.findings.filter((finding) => finding.kind === 'format_marker').length;
   const strengths = result.findings.filter((finding) => finding.kind === 'strength').length;
   const weaknesses = result.findings.filter((finding) => finding.kind === 'weakness').length;
   const phases = result.phase_trace ?? [];
@@ -66,8 +69,10 @@ export function summarizeStoryQualityResult(
   return {
     title: 'Story quality evaluation',
     statusLabel: `${result.status} · ${result.rubric_version}`,
-    scoreLabel: `${result.overall_score.toFixed(1)} / 5.0`,
-    findingsLabel: `${strengths} strengths · ${weaknesses} weaknesses`,
+    scoreLabel: `${formatOnly ? 'Format adherence ' : ''}${result.overall_score.toFixed(1)} / 5.0`,
+    findingsLabel: formatOnly
+      ? `${flagged} ${flagged === 1 ? 'document' : 'documents'} flagged`
+      : `${strengths} strengths · ${weaknesses} weaknesses`,
     reportLabel: result.report_path ?? 'Report not written',
     routeLabel: `${result.route_mode ?? 'direct'} route`,
     currentPhaseLabel: currentPhase

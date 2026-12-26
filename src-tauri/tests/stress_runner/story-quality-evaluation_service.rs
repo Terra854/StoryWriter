@@ -40,9 +40,9 @@ fn service_scores_documents_and_writes_durable_evaluation_report() {
 
     assert_eq!(result.status, "completed");
     assert_eq!(result.metrics.len(), 2);
-    assert!(result.scores.scene_craft < 5.0);
+    assert!(result.scores.scene_craft.is_none());
     assert!(result.scores.response_format_adherence < 5.0);
-    assert!(result.summary.contains("Story quality score"));
+    assert!(result.summary.contains("Format adherence"));
     assert!(result.findings.iter().any(|finding| finding.document_id == "chapter-thin"));
     assert!(result.report_path.as_ref().is_some_and(|path| Path::new(path).exists()));
 }
@@ -64,4 +64,18 @@ fn service_rejects_empty_document_sets() {
     .expect_err("empty docs should fail");
 
     assert!(error.contains("requires at least one document"));
+}
+
+/// Descriptive style signals do not influence structural results or rank creative prose.
+#[test]
+fn dialogue_and_keyword_counts_are_descriptive_only() {
+    let mut data = request(String::new());
+    data.documents.truncate(1);
+    let first = evaluate_story_quality(data.clone()).unwrap();
+    data.documents[0].content = "No one spoke.".into();
+    let second = evaluate_story_quality(data).unwrap();
+    assert_ne!(first.metrics[0].dialogue_count, second.metrics[0].dialogue_count);
+    assert_eq!(first.scores, second.scores);
+    assert_eq!(first.overall_score, second.overall_score);
+    assert_eq!(first.scores.voice, None);
 }

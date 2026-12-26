@@ -21,9 +21,13 @@ export function saveModelProfile(
   profile: ModelProfileDraft,
   makeActive = false,
 ): Promise<ModelProfilesResult> {
+  // Keep UI-only instructions separate from the profile data and drop stale input.
+  const { api_key, credentialAction = 'keep', sessionOnly = false, ...fields } = profile;
   return invokeCommand<ModelProfilesResult>('save_model_profile', {
+    credentialAction,
+    sessionOnly: credentialAction === 'replace' && sessionOnly,
     request: {
-      profile,
+      profile: credentialAction === 'replace' ? { ...fields, api_key } : fields,
       make_active: makeActive,
     },
   });

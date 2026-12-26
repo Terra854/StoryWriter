@@ -2,7 +2,7 @@
 // keep generated projects separate from normal author workflows.
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -11,35 +11,52 @@ use crate::models::stress_runner_context_refinement::{
     MultiPassRefinementPass, MultiPassRefinementRequest, MultiPassRefinementResult,
     RefinementAdjustment, ScoredLongFormRun,
 };
+use crate::models::stress_runner_long_form_generation::RunnerExecution;
 use crate::models::stress_runner_long_form_generation::{
     LongFormContextCombination, LongFormGenerationRequest, LongFormGenerationResult,
     LongFormGenerationScenario,
 };
-use crate::services::stress_runner::long_form_generation::run_long_form_generation_harness;
+use crate::services::stress_runner::long_form_generation::run_with_execution;
+use crate::services::stress_runner::{accounting, coordinator};
 
 /// Implements the run context combination testing operation for Context refinement.
 pub fn run_context_combination_testing(
     request: ContextCombinationTestingRequest,
 ) -> Result<ContextCombinationTestingResult, String> {
+    run_context_combination_testing_with_execution(request, None)
+}
+
+/// Authorize the parent once and pass that same execution envelope to every child.
+pub fn run_context_combination_testing_with_execution(
+    request: ContextCombinationTestingRequest,
+    execution: Option<RunnerExecution>,
+) -> Result<ContextCombinationTestingResult, String> {
+    let mode = coordinator::validate(execution.as_ref())?;
     let scenario = load_scenario(request.scenario_path.as_deref(), request.scenario)?;
     validate_scenario_and_output(&scenario, &request.output_dir)?;
-    let output_root = PathBuf::from(request.output_dir.trim());
+    let output_root = coordinator::output_root(&request.output_dir)?;
     let combinations = context_combinations(&scenario, &request.combinations);
     let mut runs = Vec::new();
     let mut warnings = Vec::new();
 
     for combination in &combinations {
         let routed_scenario = scenario_with_combinations(&scenario, vec![combination.clone()]);
-        let run = run_long_form_generation_harness(LongFormGenerationRequest {
-            scenario_path: None,
-            scenario: Some(routed_scenario),
-            output_dir: request.output_dir.clone(),
-            model_service_address: request.model_service_address.clone(),
-            model_profile: request.model_profile.clone(),
-            resume: false,
-            max_chapters: request.max_chapters,
-            max_words: request.max_words,
-        })?;
+        let run = run_with_execution(
+            LongFormGenerationRequest {
+                scenario_path: None,
+                scenario: Some(routed_scenario),
+                output_dir: request.output_dir.clone(),
+                model_service_address: request.model_service_address.clone(),
+                model_profile: request.model_profile.clone(),
+                resume: false,
+                max_chapters: request.max_chapters,
+                max_words: request.max_words,
+            },
+            execution.clone(),
+        )?;
+        if run.mode != Some(mode) {
+            return Err("Unverified workflow mode.".into());
+        }
         warnings.extend(run.warnings.clone());
         runs.push(context_run_summary(combination, run));
     }
@@ -57,6 +74,12 @@ pub fn run_context_combination_testing(
         .join("reports")
         .join(format!("{}-context-combinations.json", slugify(&scenario.id)));
     let result = ContextCombinationTestingResult {
+        schema_version: 1,
+        mode: Some(mode),
+        totals: accounting::aggregate(
+            mode,
+            &runs.iter().map(|run| run.totals.clone()).collect::<Vec<_>>(),
+        ),
         scenario_id: scenario.id,
         status,
         total_combinations: runs.len(),
@@ -76,41 +99,59 @@ pub fn run_context_combination_testing(
 pub fn run_multi_pass_refinement(
     request: MultiPassRefinementRequest,
 ) -> Result<MultiPassRefinementResult, String> {
+    run_multi_pass_refinement_with_execution(request, None)
+}
+
+/// Authorize the parent once and pass that same execution envelope to every child.
+pub fn run_multi_pass_refinement_with_execution(
+    request: MultiPassRefinementRequest,
+    execution: Option<RunnerExecution>,
+) -> Result<MultiPassRefinementResult, String> {
+    let mode = coordinator::validate(execution.as_ref())?;
     let scenario = load_scenario(request.scenario_path.as_deref(), request.scenario)?;
     validate_scenario_and_output(&scenario, &request.output_dir)?;
-    let output_root = PathBuf::from(request.output_dir.trim());
+    let output_root = coordinator::output_root(&request.output_dir)?;
+    if request.max_passes == Some(0) {
+        return Err("Refinement requires at least one pass.".into());
+    }
     let max_passes = request.max_passes.unwrap_or(2).clamp(1, 5);
     let min_quality_delta = request.min_quality_delta.unwrap_or(0.2).max(0.0);
     let mut passes = Vec::new();
     let mut all_adjustments = Vec::new();
     let mut warnings = Vec::new();
     let mut current_scenario = scenario.clone();
-    let mut previous_score = 0.0;
+    let policies = context_combinations(&scenario, &[]);
 
     for pass_number in 1..=max_passes {
         let adjustments = if pass_number == 1 {
             Vec::new()
         } else {
-            refinement_adjustments(pass_number, previous_score, &current_scenario)
+            let selected = &policies[(pass_number - 1) % policies.len()];
+            let changes = refinement_adjustments(pass_number, &current_scenario, selected);
+            current_scenario = scenario_with_combinations(&scenario, vec![selected.clone()]);
+            changes
         };
-        if !adjustments.is_empty() {
-            current_scenario = apply_refinement_adjustments(&current_scenario, &adjustments);
-        }
         let route_label =
             if pass_number == 1 { "baseline".to_string() } else { "refined".to_string() };
-        let run = run_long_form_generation_harness(LongFormGenerationRequest {
-            scenario_path: None,
-            scenario: Some(current_scenario.clone()),
-            output_dir: request.output_dir.clone(),
-            model_service_address: request.model_service_address.clone(),
-            model_profile: request.model_profile.clone(),
-            resume: false,
-            max_chapters: request.max_chapters,
-            max_words: request.max_words,
-        })?;
+        let run = run_with_execution(
+            LongFormGenerationRequest {
+                scenario_path: None,
+                scenario: Some(current_scenario.clone()),
+                output_dir: request.output_dir.clone(),
+                model_service_address: request.model_service_address.clone(),
+                model_profile: request.model_profile.clone(),
+                resume: false,
+                max_chapters: request.max_chapters,
+                max_words: request.max_words,
+            },
+            execution.clone(),
+        )?;
+        if run.mode != Some(mode) {
+            return Err("Unverified workflow mode.".into());
+        }
         warnings.extend(run.warnings.clone());
         let scored = score_refinement_run(run, route_label, adjustments.clone());
-        previous_score = scored.adjusted_quality_score;
+        let previous_score = scored.adjusted_quality_score;
         all_adjustments.extend(adjustments);
         passes.push(refinement_pass_summary(pass_number, scored));
 
@@ -135,6 +176,12 @@ pub fn run_multi_pass_refinement(
         .join("reports")
         .join(format!("{}-multi-pass-refinement.json", slugify(&scenario.id)));
     let result = MultiPassRefinementResult {
+        schema_version: 1,
+        mode: Some(mode),
+        totals: accounting::aggregate(
+            mode,
+            &passes.iter().map(|pass| pass.totals.clone()).collect::<Vec<_>>(),
+        ),
         scenario_id: scenario.id,
         status,
         total_passes: passes.len(),
@@ -158,6 +205,9 @@ fn load_scenario(
     scenario_path: Option<&str>,
     scenario: Option<LongFormGenerationScenario>,
 ) -> Result<LongFormGenerationScenario, String> {
+    if scenario_path.is_some() && scenario.is_some() {
+        return Err("Supply only one scenario or scenario path.".into());
+    }
     if let Some(scenario) = scenario {
         return Ok(scenario);
     }
@@ -235,6 +285,9 @@ fn context_run_summary(
         .into_iter()
         .collect();
     ContextCombinationRun {
+        schema_version: run.schema_version,
+        mode: run.mode,
+        totals: run.totals,
         combination_name: combination.name.clone(),
         context_mode: combination.mode.clone(),
         run_id: run.run_id,
@@ -251,111 +304,49 @@ fn context_run_summary(
     }
 }
 
-/// Implements the best context run operation for Context refinement.
+/// An incomplete experiment or tied format results cannot single out a preferred policy.
 fn best_context_run(runs: &[ContextCombinationRun]) -> Option<&ContextCombinationRun> {
-    runs.iter().max_by(|left, right| {
-        left.quality_score
-            .total_cmp(&right.quality_score)
-            .then_with(|| right.continuity_issues_open.cmp(&left.continuity_issues_open))
-    })
+    if runs.len() < 2 || runs.iter().any(|r| r.status != "completed") {
+        return None;
+    }
+    let best = runs.iter().max_by(|a, b| a.quality_score.total_cmp(&b.quality_score))?;
+    (runs.iter().filter(|run| run.quality_score == best.quality_score).count() == 1).then_some(best)
 }
 
-/// Implements the refinement adjustments operation for Context refinement.
+/// Select only an existing retrieval policy. Every pass is rebuilt from the original
+/// scenario, so the premise, withheld cases and planted contradictions stay frozen.
 fn refinement_adjustments(
     pass_number: usize,
-    previous_score: f32,
     scenario: &LongFormGenerationScenario,
+    selected: &LongFormContextCombination,
 ) -> Vec<RefinementAdjustment> {
-    let mut adjustments = Vec::new();
-    if previous_score < 4.0 {
-        adjustments.push(RefinementAdjustment {
-            pass_number,
-            changed_dimension: "prose_quality".to_string(),
-            previous_strategy: "baseline premise".to_string(),
-            new_strategy: "concrete action, sensory detail, emotional consequence".to_string(),
-            reason: format!(
-                "Previous pass scored {previous_score:.1}; add generic craft anchors without story-specific assumptions."
-            ),
-        });
+    if scenario.context_combinations.as_slice() == std::slice::from_ref(selected) {
+        return Vec::new();
     }
-    if scenario.fixture.intentional_contradictions > 0 {
-        adjustments.push(RefinementAdjustment {
-            pass_number,
-            changed_dimension: "continuity".to_string(),
-            previous_strategy: format!(
-                "{} intentional contradiction(s)",
-                scenario.fixture.intentional_contradictions
-            ),
-            new_strategy: "reduce unresolved contradiction load".to_string(),
-            reason:
-                "Previous pass retained continuity calibration issues; reduce fixture contradiction pressure."
-                    .to_string(),
-        });
-    }
-    if scenario.context_combinations.len() <= 1 {
-        adjustments.push(RefinementAdjustment {
-            pass_number,
-            changed_dimension: "context_strategy".to_string(),
-            previous_strategy: "single context mode".to_string(),
-            new_strategy: "focused revision context".to_string(),
-            reason: "Use a focused context mode for the next pass to make route changes explicit."
-                .to_string(),
-        });
-    }
-    adjustments
+    let previous = scenario
+        .context_combinations
+        .iter()
+        .map(|c| c.mode.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![RefinementAdjustment {
+        pass_number,
+        changed_dimension: "retrieval_policy".to_string(),
+        previous_strategy: if previous.is_empty() { "default".to_string() } else { previous },
+        new_strategy: selected.mode.clone(),
+        reason: "Measure a single context policy against the unchanged source and rubric."
+            .to_string(),
+    }]
 }
 
-/// Implements the apply refinement adjustments operation for Context refinement.
-fn apply_refinement_adjustments(
-    scenario: &LongFormGenerationScenario,
-    adjustments: &[RefinementAdjustment],
-) -> LongFormGenerationScenario {
-    let mut next = scenario.clone();
-    for adjustment in adjustments {
-        match adjustment.changed_dimension.as_str() {
-            "prose_quality" => {
-                let mut story_plan = next.story_plan.clone().unwrap_or_else(|| {
-                    crate::models::stress_runner_long_form_generation::LongFormStoryPlan {
-                        title: next.name.clone(),
-                        premise: "Synthetic refinement scenario".to_string(),
-                        chapter_titles: Vec::new(),
-                    }
-                });
-                story_plan.premise = format!(
-                    "{} Include concrete action, sensory detail, emotional stakes, visible consequence, and clear transition logic.",
-                    story_plan.premise.trim()
-                )
-                .trim()
-                .to_string();
-                next.story_plan = Some(story_plan);
-            }
-            "continuity" => {
-                next.fixture.intentional_contradictions =
-                    next.fixture.intentional_contradictions.saturating_sub(1);
-            }
-            "context_strategy" => {
-                next.context_combinations = vec![LongFormContextCombination {
-                    name: "Focused revision".to_string(),
-                    mode: "focused".to_string(),
-                }];
-            }
-            _ => {}
-        }
-    }
-    next
-}
-
-/// Implements the score refinement run operation for Context refinement.
+/// The compatibility field retains the observed score exactly, regardless of the number
+/// of proposed or applied adjustments. Retrieval changes never earn points.
 fn score_refinement_run(
     run: LongFormGenerationResult,
     route_label: String,
     adjustments_applied: Vec<RefinementAdjustment>,
 ) -> ScoredLongFormRun {
-    let continuity_bonus = if run.summary.continuity_issues_open == 0 { 0.1 } else { 0.0 };
-    let adjusted_quality_score = round_tenth(
-        (run.summary.quality_score + continuity_bonus + adjustments_applied.len() as f32 * 0.05)
-            .min(5.0),
-    );
+    let adjusted_quality_score = run.summary.quality_score;
     ScoredLongFormRun { run, route_label, adjusted_quality_score, adjustments_applied }
 }
 
@@ -365,6 +356,9 @@ fn refinement_pass_summary(
     scored: ScoredLongFormRun,
 ) -> MultiPassRefinementPass {
     MultiPassRefinementPass {
+        schema_version: scored.run.schema_version,
+        mode: scored.run.mode,
+        totals: scored.run.totals,
         pass_number,
         run_id: scored.run.run_id,
         status: scored.run.status,

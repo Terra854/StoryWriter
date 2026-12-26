@@ -12,6 +12,8 @@ import { expect, it, vi } from 'vitest';
 import { inlineSuggestionReviewExtension } from './inline-suggestion-review.extension';
 import {
   applyInlineSuggestionReview,
+  reviewInlineAcceptance,
+  stageInlineReview,
   buildInlineSuggestionReviewState,
 } from './inline-suggestion-review.store';
 import type { SelectionAiSuggestion } from './selection-ai-actions.types';
@@ -155,3 +157,51 @@ function mountInlineSuggestionPreview({
 
   return view;
 }
+
+// Identical prose in a different project or document never authorizes acceptance there.
+it('binds review to the original tab and requires another click after a unique move', () => {
+  const staged = stageInlineReview('The rang bell.', suggestion, 'session:chapter-1')!;
+  expect(reviewInlineAcceptance('The rang bell.', staged, 'session:chapter-2').status).toBe(
+    'invalid',
+  );
+  expect(reviewInlineAcceptance('rang and rang', staged, 'session:chapter-1').status).toBe(
+    'invalid',
+  );
+  const moved = reviewInlineAcceptance('🌔 The rang bell.', staged, 'session:chapter-1');
+  expect(moved.status).toBe('relocated');
+  if (moved.status !== 'relocated') throw new Error('fresh review required');
+  expect(moved.suggestion.rangeStart).toBe(7);
+  expect(
+    reviewInlineAcceptance('🌔 The rang bell.', moved.suggestion, 'session:chapter-1'),
+  ).toEqual({
+    status: 'accepted',
+    content: '🌔 The tolled bell.',
+  });
+  expect(staged.rangeStart).toBe(4);
+});
+
+it('rejects the entire proposal when one hunk is stale, empty, unchanged, rejected or overlapping', () => {
+  const first = suggestion.hunks[0];
+  const second = {
+    ...first,
+    id: 'second',
+    rangeStart: 9,
+    rangeEnd: 13,
+    originalText: 'bell',
+    replacementText: 'chime',
+  };
+  const body = 'The rang bell.';
+  const valid = { ...suggestion, hunks: [second, first] };
+  expect(applyInlineSuggestionReview(body, valid)).toBe('The tolled chime.');
+  for (const broken of [
+    { ...second, originalText: 'gone' },
+    { ...second, replacementText: ' ' },
+    { ...second, replacementText: 'bell' },
+    { ...second, status: 'rejected' as const },
+    { ...first, id: 'other' },
+  ]) {
+    const invalid = { ...suggestion, hunks: [first, broken] };
+    expect(stageInlineReview(body, invalid, 'a')).toBeNull();
+    expect(applyInlineSuggestionReview(body, invalid)).toBe(body);
+  }
+});

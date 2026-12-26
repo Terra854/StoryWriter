@@ -71,6 +71,22 @@ pub struct ContinuityPreparedRequest {
     pub messages: Vec<AssistantModelMessage>,
 }
 
+/// One quote verified against the authorized source snapshot. UI offsets use UTF-16 code units.
+#[derive(Debug, Clone, PartialOrd, Ord, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditCitation {
+    pub section_id: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Record every section outcome to distinguish unexamined sources from a clean audit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AuditCoverage {
+    pub completed: Vec<String>,
+    pub missing: Vec<String>,
+    pub evidence: std::collections::BTreeMap<String, Vec<AuditCitation>>,
+}
+
 /// Carries Continuity Audit Response data across the Continuity audit backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContinuityAuditResponse {
@@ -82,6 +98,8 @@ pub struct ContinuityAuditResponse {
     pub route_mode: String,
     #[serde(default)]
     pub route_reason: String,
+    #[serde(default)]
+    pub coverage: Option<AuditCoverage>,
     #[serde(default)]
     pub phase_trace: Vec<ContinuityAuditPhaseTrace>,
     pub workspace: ProjectWorkspace,

@@ -15,6 +15,12 @@ export interface OpenDocumentTab {
   entryId: string | null;
   title: string;
   content: string;
+  /** Monotonic across author edits. Save acknowledgements update only their own baseline. */
+  generation: number;
+  submittedGeneration: number | null;
+  revisionGeneration: number;
+  pendingClose: boolean;
+  diskVersion: string | null;
   savedTitle: string;
   savedContent: string;
   wordCount: number;
@@ -33,6 +39,7 @@ export interface OpenDocumentTab {
  */
 export interface OpenDocumentTabInput {
   kind?: OpenDocumentTabKind;
+  diskVersion?: string | null;
   storyId?: string | null;
   documentId?: string | null;
   entryId?: string | null;

@@ -51,6 +51,9 @@ pub struct ProjectWorkspace {
 /// Carries Project Document Content data across the Project workspace backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectDocumentContent {
+    /// Only disk-backed documents carry a save precondition. AI projections omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_version: Option<String>,
     pub story_id: String,
     pub document_id: String,
     pub title: String,

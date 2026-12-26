@@ -10,3 +10,7 @@ mod story_quality_evaluation_service;
 /// Includes CLI entrypoint tests for Story Quality Evaluation.
 #[path = "stress_runner/story-quality-evaluation_cli.rs"]
 mod story_quality_evaluation_cli;
+
+/// Exercises withheld evidence counts, sealed ballots and redacted reviewer packets.
+#[path = "stress_runner/blind_reviews.rs"]
+mod blind_reviews;

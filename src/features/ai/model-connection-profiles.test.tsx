@@ -306,3 +306,77 @@ it('shows capability warning reasons on the profile card', () => {
   expect(screen.getByText('1 capability warning')).toBeInTheDocument();
   expect(screen.getByText('Recovered capability JSON from extra model text.')).toBeInTheDocument();
 });
+
+/** An existing secret must stay write-only through edit, host change and session replacement. */
+it('requires a fresh API key choice for a changed endpoint and never redisplays a key', () => {
+  const onSave = vi.fn();
+  // Even a response from the older bridge must never populate the password input.
+  const existing = {
+    ...profile,
+    has_credential: true,
+    credential_storage: 'native' as const,
+    api_key: 'secret-marker',
+  };
+  render(
+    <ModelConnectionProfilesView
+      profiles={[existing]}
+      onSave={onSave}
+      onDelete={vi.fn()}
+      onTest={vi.fn()}
+    />,
+  );
+  expect(screen.getByText(/API key saved securely on this device/i)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Local' }));
+  expect(screen.queryByDisplayValue('secret-marker')).not.toBeInTheDocument();
+  for (const name of ['Keep saved API key', 'Enter a new API key', 'Remove saved API key']) {
+    expect(screen.getByRole('option', { name })).toBeInTheDocument();
+  }
+  fireEvent.change(screen.getByLabelText('Endpoint URL'), {
+    target: { value: 'https://other.test/v1' },
+  });
+  const save = screen.getByRole('button', { name: 'Save profile' });
+  expect(save).toBeDisabled();
+  fireEvent.change(screen.getByRole('combobox', { name: 'API key' }), { target: { value: 'replace' } });
+  expect(save).toBeDisabled();
+  fireEvent.change(screen.getByLabelText('New API key'), { target: { value: 'fresh-secret' } });
+  fireEvent.click(screen.getByLabelText('Use for this session only'));
+  fireEvent.click(save);
+  expect(onSave).toHaveBeenCalledWith(
+    expect.objectContaining({
+      credentialAction: 'replace',
+      sessionOnly: true,
+      api_key: 'fresh-secret',
+    }),
+  );
+});
+
+/** Prevent credential migration failures from masquerading as successful persistence. */
+it('explains a pending migration and offers a session-only fallback', () => {
+  const onSave = vi.fn();
+  render(
+    <ModelConnectionProfilesView
+      profiles={[
+        {
+          ...profile,
+          has_credential: true,
+          credential_storage: 'migration_pending',
+          capability_notes: ['1 readable reply from 2 trials'],
+        },
+      ]}
+      onSave={onSave}
+      onDelete={vi.fn()}
+      onTest={vi.fn()}
+    />,
+  );
+  expect(screen.getByText(/API key migration incomplete/i)).toBeInTheDocument();
+  expect(screen.getByText('1 readable reply from 2 trials')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Local' }));
+  expect(screen.queryByRole('option', { name: 'Remove saved API key' })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByRole('combobox', { name: 'API key' }), { target: { value: 'replace' } });
+  expect(screen.getByLabelText('Use for this session only')).toBeChecked();
+  fireEvent.change(screen.getByLabelText('New API key'), { target: { value: 'session-replacement' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Use API key for this session' }));
+  expect(onSave).toHaveBeenCalledWith(
+    expect.objectContaining({ credentialAction: 'replace', sessionOnly: true }),
+  );
+});

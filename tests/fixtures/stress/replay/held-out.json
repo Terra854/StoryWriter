@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "source": "North lock opened in May. North lock never opened. Preserve the red door.",
+  "cases": [
+    {
+      "id": "chapter-1",
+      "expected": [
+        {
+          "key": "lock_open",
+          "spans": [
+            [
+              "scene",
+              0,
+              25
+            ],
+            [
+              "scene",
+              26,
+              50
+            ]
+          ]
+        }
+      ],
+      "protected": [
+        "Preserve the red door."
+      ],
+      "baseline": "unsupported",
+      "candidate": "supported",
+      "outcome": "gain"
+    },
+    {
+      "id": "chapter-2",
+      "expected": [
+        {
+          "key": "lock_open",
+          "spans": [
+            [
+              "scene",
+              0,
+              25
+            ],
+            [
+              "scene",
+              26,
+              50
+            ]
+          ]
+        }
+      ],
+      "protected": [
+        "Preserve the red door."
+      ],
+      "baseline": "supported",
+      "candidate": "unsupported",
+      "outcome": "regression"
+    },
+    {
+      "id": "chapter-3",
+      "expected": [
+        {
+          "key": "lock_open",
+          "spans": [
+            [
+              "scene",
+              0,
+              25
+            ],
+            [
+              "scene",
+              26,
+              50
+            ]
+          ]
+        }
+      ],
+      "protected": [
+        "Preserve the red door."
+      ],
+      "baseline": "supported",
+      "candidate": "supported",
+      "outcome": "tie"
+    }
+  ]
+}

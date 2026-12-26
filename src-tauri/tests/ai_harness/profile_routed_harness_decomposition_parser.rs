@@ -53,6 +53,7 @@ fn decomposed_quality_evaluation_collapses_duplicate_findings_before_aggregation
         evaluation_goals: vec![
             "same diagnostic goal".to_string(),
             "same diagnostic goal".to_string(),
+            "a distinct private goal".to_string(),
         ],
         model_profile: Some(LongFormModelProfileInput {
             name: "Parser sparse profile".to_string(),
@@ -72,6 +73,12 @@ fn decomposed_quality_evaluation_collapses_duplicate_findings_before_aggregation
     .expect("quality evaluation");
 
     assert_eq!(result.route_mode, "decomposed");
-    assert!(result.aggregation_summary.duplicate_findings_removed >= 1);
+    let goals: Vec<_> =
+        result.findings.iter().filter(|f| f.dimension == "evaluation_goals").collect();
+    assert_eq!(goals.len(), 2);
+    assert_eq!(result.aggregation_summary.duplicate_findings_removed, 1);
+    assert!(goals
+        .iter()
+        .all(|g| !g.message.contains("private") && !g.message.contains("diagnostic")));
     assert!(result.phase_trace.iter().any(|phase| phase.phase_id == "deduplication"));
 }

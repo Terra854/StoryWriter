@@ -13,9 +13,19 @@ pub mod long_form_generation;
 pub mod model_neutral_output_contracts;
 /// Groups prompt library backend code under the Mod module.
 pub mod prompt_library;
+/// Explicit manual reference checks, separate from offline fixtures.
+pub mod reference_runtime;
+/// Verified loopback inference for explicit operator runs.
+pub mod live;
 /// Groups step store backend code under the Mod module.
 pub mod step_store;
 /// Groups story quality backend code under the Mod module.
 pub mod story_quality;
 /// Groups tool action parsing backend code under the Mod module.
 pub mod tool_action_parsing;
+/// Validates mode and coordinates diagnostic attempts.
+pub mod coordinator;
+/// Supplies ordered artificial replies at the shared provider boundary.
+pub mod replay;
+/// Computes evidence-based single-run and batch totals.
+pub mod accounting;

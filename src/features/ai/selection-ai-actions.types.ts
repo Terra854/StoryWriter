@@ -2,6 +2,7 @@
  * Defines TypeScript contracts for Selection ai actions. These shapes mirror backend
  * responses, project files, or shared UI state used by the ai code.
  */
+import type { AiApproval } from './ai-operation';
 import type {
   AssistantContextDocumentInput,
   AssistantLoadedDocumentInput,
@@ -32,6 +33,7 @@ export interface SelectionTextRange {
  * Describes the Selection Ai Action Input shape used by the Selection ai actions workflow.
  */
 export interface SelectionAiActionInput {
+  aiOperation?: AiApproval;
   storyId: string;
   documentId: string;
   workflow: SelectionAiWorkflow;
@@ -60,6 +62,8 @@ export interface SelectionAiSuggestionHunk {
  * Describes the Selection Ai Suggestion shape used by the Selection ai actions workflow.
  */
 export interface SelectionAiSuggestion {
+  /** Local session and tab identity attached before a proposal becomes actionable. */
+  targetId?: string;
   id: string;
   workflow: StagedAiEditWorkflow;
   title: string;

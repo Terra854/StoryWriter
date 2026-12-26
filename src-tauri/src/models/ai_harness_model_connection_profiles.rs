@@ -2,7 +2,7 @@
 // are part of the JSON boundary between TypeScript, project files, and backend services.
 use serde::{Deserialize, Serialize};
 
-use super::model_profile::{ModelProfile, TemperatureDefaults};
+use super::model_profile::{PublicModelProfile, TemperatureDefaults};
 
 /// Carries List Model Profiles Request data across the Ai harness model connection profiles
 /// backend boundary.
@@ -96,11 +96,11 @@ pub struct ModelProfileTestResult {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelProfilesResult {
-    pub profiles: Vec<ModelProfile>,
+    pub profiles: Vec<PublicModelProfile>,
     #[serde(default)]
     pub active_profile_id: Option<String>,
     #[serde(default)]
-    pub active_profile: Option<ModelProfile>,
+    pub active_profile: Option<PublicModelProfile>,
     #[serde(default)]
     pub test_result: Option<ModelProfileTestResult>,
 }

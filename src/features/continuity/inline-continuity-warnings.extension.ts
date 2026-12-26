@@ -21,7 +21,7 @@ import type { InlineContinuityWarning } from './inline-continuity-warnings.types
 export function inlineContinuityWarningsExtension(
   warnings: InlineContinuityWarning[],
   selectedIssueId: string | null | undefined,
-  onSelectIssue?: (issueId: string) => void,
+  onSelectIssue?: (issueId: string, start?: number) => void,
 ): Extension[] {
   const plugin = ViewPlugin.fromClass(
     class {
@@ -50,7 +50,7 @@ export function inlineContinuityWarningsExtension(
           : null;
       if (!target?.dataset.continuityIssueId) return false;
       event.preventDefault();
-      onSelectIssue?.(target.dataset.continuityIssueId);
+      onSelectIssue?.(target.dataset.continuityIssueId, Number(target.dataset.passageStart));
       return true;
     },
     keydown(event) {
@@ -61,7 +61,7 @@ export function inlineContinuityWarningsExtension(
           : null;
       if (!target?.dataset.continuityIssueId) return false;
       event.preventDefault();
-      onSelectIssue?.(target.dataset.continuityIssueId);
+      onSelectIssue?.(target.dataset.continuityIssueId, Number(target.dataset.passageStart));
       return true;
     },
   });
@@ -92,6 +92,7 @@ function buildWarningDecorations(
           .join(' '),
         attributes: {
           'data-continuity-issue-id': warning.issueId,
+          'data-passage-start': String(warning.range.start),
           role: 'button',
           tabindex: '0',
           title: warning.message,

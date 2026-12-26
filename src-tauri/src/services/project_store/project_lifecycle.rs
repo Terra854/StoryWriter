@@ -7,6 +7,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::atomic_write::{check_version, disk_version, recover_editor_save, SaveTransaction};
 use crate::models::manuscript_document::ManuscriptDocument;
 use crate::models::project::Project;
 use crate::models::project_manifest::ProjectManifest;
@@ -15,7 +16,7 @@ use crate::models::project_workspace::{
 };
 use crate::models::story::Story;
 use crate::models::world_entry::WorldEntry;
-use crate::services::revisions::revision_history::{manuscript_target, record_revision};
+use crate::services::revisions::revision_history::{manuscript_target, stage_revision};
 use crate::services::world_store::create_world_categories::read_world_categories;
 use crate::services::world_store::create_world_entries::read_world_entries;
 
@@ -78,6 +79,13 @@ pub fn open_project(root: impl AsRef<Path>) -> Result<Project, String> {
     }
 
     ensure_project_layout(root)?;
+    recover_editor_save(root)?;
+
+    // Older recovery logs contained provider text without an expiry. Cleanup failure must
+    // never prevent access to the manuscript. Capture management also reports it on access.
+    if let Err(reason) = crate::services::ai_harness::trace_writer::purge_legacy(root) {
+        tracing::warn!("{reason}");
+    }
 
     let project_id = Uuid::parse_str(&manifest.id)
         .map_err(|_| "Project manifest has an invalid project id.".to_string())?;
@@ -163,11 +171,14 @@ pub fn read_document(
     document_id: &str,
 ) -> Result<ProjectDocumentContent, String> {
     let root = root.as_ref();
-    let metadata = read_document_metadata(root, story_id, document_id)?;
+    let raw = fs::read_to_string(manuscript_metadata_path(root, story_id, document_id)?)
+        .map_err(|e| e.to_string())?;
+    let metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let content_path = join_project_path(root, &metadata.content_path)?;
     let content = fs::read_to_string(content_path).map_err(|error| error.to_string())?;
 
     Ok(ProjectDocumentContent {
+        disk_version: Some(disk_version(&[Some(&raw), Some(&content)])),
         story_id: story_id.to_string(),
         document_id: document_id.to_string(),
         title: metadata.title,
@@ -413,6 +424,30 @@ pub fn save_document_with_title_and_revision_source(
     revision_source: &str,
     revision_summary: &str,
 ) -> Result<ProjectDocumentContent, String> {
+    save_versioned_document(
+        root,
+        story_id,
+        document_id,
+        content,
+        title,
+        revision_source,
+        revision_summary,
+        None,
+    )
+}
+
+/// Guard both metadata and body against the editor's immutable open or last-save snapshot.
+#[allow(clippy::too_many_arguments)]
+pub fn save_versioned_document(
+    root: impl AsRef<Path>,
+    story_id: &str,
+    document_id: &str,
+    content: &str,
+    title: Option<&str>,
+    revision_source: &str,
+    revision_summary: &str,
+    expected: Option<&str>,
+) -> Result<ProjectDocumentContent, String> {
     save_document_internal(
         root,
         story_id,
@@ -420,7 +455,9 @@ pub fn save_document_with_title_and_revision_source(
         content,
         title,
         Some((revision_source, revision_summary)),
+        expected,
     )
+    .map(|(saved, _)| saved)
 }
 
 /// Implements the save document with title without revision operation for Project lifecycle.
@@ -431,20 +468,28 @@ pub fn save_document_with_title_without_revision(
     content: &str,
     title: Option<&str>,
 ) -> Result<ProjectDocumentContent, String> {
-    save_document_internal(root, story_id, document_id, content, title, None)
+    save_document_internal(root, story_id, document_id, content, title, None, None)
+        .map(|(saved, _)| saved)
 }
 
-/// Implements the save document internal operation for Project lifecycle.
-fn save_document_internal(
+/// Restores need the precise revision committed with the body, even if another save follows.
+pub(crate) fn save_document_internal(
     root: impl AsRef<Path>,
     story_id: &str,
     document_id: &str,
     content: &str,
     title: Option<&str>,
     revision_context: Option<(&str, &str)>,
-) -> Result<ProjectDocumentContent, String> {
+    expected: Option<&str>,
+) -> Result<(ProjectDocumentContent, Option<crate::models::revision::Revision>), String> {
     let root = root.as_ref();
-    let mut metadata = read_document_metadata(root, story_id, document_id)?;
+    let mut tx = SaveTransaction::begin(root)?;
+    let metadata_path = manuscript_metadata_path(root, story_id, document_id)?;
+    let raw = fs::read_to_string(&metadata_path).map_err(|e| e.to_string())?;
+    let mut metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if metadata.id != document_id || metadata.story_id != story_id {
+        return Err("Document identity mismatch.".into());
+    }
     let previous_title = metadata.title.clone();
     let now = now_rfc3339();
 
@@ -457,36 +502,48 @@ fn save_document_internal(
     }
 
     let content_path = join_project_path(root, &metadata.content_path)?;
-    let previous_content = fs::read_to_string(&content_path).unwrap_or_default();
-    if let Some((revision_source, revision_summary)) = revision_context {
-        if previous_content != content {
-            record_revision(
-                root,
-                manuscript_target(story_id, document_id, &previous_title),
-                revision_source,
-                revision_summary,
-                &previous_content,
-            )?;
-        }
+    if content_path != metadata_path.with_extension("md") {
+        return Err("Document body path mismatch.".into());
     }
-    fs::write(&content_path, content).map_err(|error| error.to_string())?;
-
+    let previous_content = fs::read_to_string(&content_path).map_err(|e| e.to_string())?;
+    check_version(expected, &disk_version(&[Some(&raw), Some(&previous_content)]))?;
     metadata.word_count = word_count(content);
     metadata.scene_count = scene_count(content);
     metadata.updated_at = now.clone();
     metadata.last_saved_at = Some(now);
-    write_document_metadata(root, story_id, document_id, &metadata)?;
-
-    Ok(ProjectDocumentContent {
-        story_id: story_id.to_string(),
-        document_id: document_id.to_string(),
-        title: metadata.title,
-        content: content.to_string(),
-        word_count: metadata.word_count,
-        scene_count: metadata.scene_count,
-        entity_links: metadata.entity_links,
-        last_saved_at: metadata.last_saved_at,
-    })
+    let updated =
+        format!("{}\n", serde_json::to_string_pretty(&metadata).map_err(|e| e.to_string())?);
+    let version = disk_version(&[Some(&updated), Some(content)]);
+    tx.stage(&content_path, Some(previous_content.clone()), content.to_owned())?;
+    tx.stage(&metadata_path, Some(raw), updated)?;
+    let mut revision = None;
+    if let Some((source, summary)) = revision_context {
+        if previous_content != content || previous_title != metadata.title {
+            revision = Some(stage_revision(
+                &mut tx,
+                root,
+                manuscript_target(story_id, document_id, &previous_title),
+                source,
+                summary,
+                &previous_content,
+            )?);
+        }
+    }
+    tx.commit()?;
+    Ok((
+        ProjectDocumentContent {
+            disk_version: Some(version),
+            story_id: story_id.to_string(),
+            document_id: document_id.to_string(),
+            title: metadata.title,
+            content: content.to_string(),
+            word_count: metadata.word_count,
+            scene_count: metadata.scene_count,
+            entity_links: metadata.entity_links,
+            last_saved_at: metadata.last_saved_at,
+        },
+        revision,
+    ))
 }
 
 /// Implements the project from manifest operation for Project lifecycle.
@@ -618,17 +675,18 @@ fn read_document_metadata(
     serde_json::from_str(&content).map_err(|error| error.to_string())
 }
 
-/// Implements the write document metadata operation for Project lifecycle.
-fn write_document_metadata(
+/// Project IDs are path components, never absolute paths or relative traversal.
+fn manuscript_metadata_path(
     root: &Path,
     story_id: &str,
     document_id: &str,
-    metadata: &ManuscriptDocument,
-) -> Result<(), String> {
-    write_json_file(
-        root.join("stories").join(story_id).join("manuscript").join(format!("{document_id}.json")),
-        metadata,
-    )
+) -> Result<PathBuf, String> {
+    for id in [story_id, document_id] {
+        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', ':']) {
+            return Err("Invalid manuscript identity.".into());
+        }
+    }
+    Ok(root.join("stories").join(story_id).join("manuscript").join(format!("{document_id}.json")))
 }
 
 /// Implements the write json file operation for Project lifecycle.

@@ -17,7 +17,6 @@ pub fn read_world_entry(
 
 /// Handles the update world entry Tauri command by validating inputs and delegating to backend
 /// services.
-#[tauri::command]
 pub fn update_world_entry(
     request: UpdateWorldEntryRequest,
 ) -> Result<WorldEntryDetailsResponse, String> {
@@ -35,7 +34,6 @@ pub fn propose_world_entry_edit(
 
 /// Handles the accept world entry edit proposal Tauri command by validating inputs and
 /// delegating to backend services.
-#[tauri::command]
 pub fn accept_world_entry_edit_proposal(
     request: ApplyWorldEntryEditProposalRequest,
 ) -> Result<WorldEntryDetailsResponse, String> {
@@ -49,4 +47,31 @@ pub fn reject_world_entry_edit_proposal(
     request: RejectWorldEntryEditProposalRequest,
 ) -> Result<WorldEntryEditProposalResponse, String> {
     crate::services::world_store::edit_world_entries::reject_world_entry_edit_proposal(request)
+}
+
+/// Versioned editor saves retain the attribution captured at the review boundary.
+#[tauri::command(rename = "update_world_entry")]
+pub fn update_world_entry_checked(
+    request: UpdateWorldEntryRequest,
+    guard: Option<crate::models::document_store_edit_manuscript_text::SaveGuard>,
+) -> Result<WorldEntryDetailsResponse, String> {
+    let guard = guard.unwrap_or_default();
+    crate::services::world_store::edit_world_entries::update_world_entry_with_revision(
+        request,
+        guard.revision_source.as_deref().unwrap_or("manual"),
+        guard.revision_summary.as_deref().unwrap_or("Saved world entry"),
+        guard.expected_disk_version.as_deref(),
+    )
+}
+
+/// A direct write requires explicit review of this specific, still-current proposal.
+#[tauri::command(rename = "accept_world_entry_edit_proposal")]
+pub fn accept_world_entry_edit_proposal_checked(
+    request: ApplyWorldEntryEditProposalRequest,
+    reviewed_id: Option<String>,
+) -> Result<WorldEntryDetailsResponse, String> {
+    if reviewed_id.as_deref() != Some(request.proposal.id.as_str()) {
+        return Err("Review and confirm this world entry change first.".into());
+    }
+    accept_world_entry_edit_proposal(request)
 }

@@ -13,6 +13,7 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/setupTests.ts'],
     globals: true,
-    exclude: ['**/node_modules/**', '**/dist/**', '**/tests/e2e/**'],
+    // The harness selection guard runs under node:test in the release and harness scripts.
+    exclude: ['**/node_modules/**', '**/dist/**', '**/tests/e2e/**', 'scripts/test-harness.test.mjs'],
   },
 });

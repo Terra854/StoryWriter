@@ -23,6 +23,7 @@ export async function saveManuscriptText(
   input: EditManuscriptTextInput,
 ): Promise<EditManuscriptTextResult> {
   const response = await invokeCommand<EditManuscriptTextResponse>('edit_manuscript_text', {
+    ...(input.diskVersion ? { guard: { expected_disk_version: input.diskVersion } } : {}),
     request: {
       project_path: projectPath,
       story_id: input.storyId,
@@ -37,4 +38,28 @@ export async function saveManuscriptText(
   return {
     activeDocument: response.active_document,
   };
+}
+
+/** Recovery is separate from the canonical save, revision log, model context and diagnostic traces. */
+export interface EditorDraft {
+  id: string;
+  title: string;
+  content: string;
+  diskVersion: string | null;
+  revisionSource?: string | null;
+  revisionSummary?: string | null;
+}
+
+/** Read or update only one project-scoped recovery record in private application storage. */
+export function recoverEditorDraft(
+  projectPath: string,
+  action: 'read' | 'write' | 'clear',
+  tab: EditorDraft,
+) {
+  const { id, title, content, diskVersion, revisionSource, revisionSummary } = tab;
+  return invokeCommand<EditorDraft | null>('recover_editor_draft', {
+    projectPath,
+    action,
+    draft: { id, title, content, diskVersion, revisionSource, revisionSummary },
+  });
 }

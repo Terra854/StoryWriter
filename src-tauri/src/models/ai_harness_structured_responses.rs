@@ -50,6 +50,6 @@ pub struct ResponseRecoveryTrace {
     pub workflow: String,
     pub recovered: bool,
     pub safe_failure: bool,
-    pub recovery_notes: Vec<String>,
-    pub raw_response: String,
+    pub note_count: usize,
+    pub response_bytes: usize,
 }

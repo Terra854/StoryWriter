@@ -265,3 +265,55 @@ it('does not attach the latest staged edit to earlier assistant messages with du
   expect(within(stagedMessage as HTMLElement).getByText('Changes ready')).toBeInTheDocument();
   expect(screen.getAllByText('Changes ready')).toHaveLength(1);
 });
+/** Partial responses may carry draft hunks but must never offer a review action. */
+it('withholds incomplete and truncated edit proposals', () => {
+  for (const status of [
+    'partial',
+    'truncated',
+    'interrupted',
+    'unknown',
+    'cancelled',
+    'failed',
+    'refused',
+  ]) {
+    expect(
+      assistantStagedEditFromResponse({
+        ...response,
+        parsed_response: { ...response.parsed_response, status },
+      }),
+    ).toBeNull();
+  }
+});
+/** Dismissing literary guidance preserves the proposal. Only an explicit action asks again. */
+it('separates optional advice from rejection and manual regeneration', async () => {
+  const onAsk = vi.fn().mockResolvedValue({
+    ...response,
+    parsed_response: {
+      ...response.parsed_response,
+      metadata: { validation_concerns: ['Check the tone.'] },
+      warnings: ['provider-marker'],
+    },
+  });
+  render(
+    <AssistantChatView
+      activeDocument={activeDocument}
+      contextCandidates={[]}
+      messages={[]}
+      onAsk={onAsk}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText('Ask assistant'), {
+    target: { value: 'Review this sentence.' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
+  expect(await screen.findByText('Check the tone.')).toBeInTheDocument();
+  expect(screen.queryByText('provider-marker')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Dismiss advice' }));
+  expect(screen.queryByText('Check the tone.')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Review changes' })).toBeEnabled();
+  expect(onAsk).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Regenerate' }));
+  await waitFor(() => expect(onAsk).toHaveBeenCalledTimes(2));
+  expect(onAsk.mock.calls[1][0]).toBe('Review this sentence.');
+  expect(onAsk.mock.calls[1][1]).toEqual([]);
+});

@@ -86,7 +86,7 @@ export interface LongFormRunOutputs {
 export interface LongFormRunSummary {
   word_count: number;
   chapters: number;
-  structured_response_success_rate: number;
+  structured_response_success_rate: number | null;
   quality_score: number;
   continuity_issues_open: number;
 }
@@ -189,6 +189,11 @@ export interface LongFormQualityFinding {
  * Describes the Long Form Generation Result shape used by the Long form generation workflow.
  */
 export interface LongFormGenerationResult {
+  /** Missing provenance denotes an unverified legacy report. */
+  schema_version?: number;
+  mode?: 'synthetic' | 'replay' | 'live' | null;
+  live_calls?: number;
+  recorded_replies?: number;
   run_id: string;
   status: string;
   route_mode?: string;

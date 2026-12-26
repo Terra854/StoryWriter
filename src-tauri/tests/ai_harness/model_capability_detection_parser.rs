@@ -13,11 +13,12 @@ fn capability_parser_reads_structured_probe_json() {
         32768,
     );
 
-    assert_eq!(report.context_limit_observed, 65536);
+    assert_eq!(report.context_limit_claimed, Some(65536));
+    assert_eq!(report.context_limit_observed, None);
     assert_eq!(report.structured_output.valid_trials, 1);
     assert_eq!(report.structured_output.recovery_required, 0);
-    assert_eq!(report.structured_output_reliability, "high");
-    assert_eq!(report.long_form_suitability, "good");
+    assert_eq!(report.structured_output_reliability, "single_trial");
+    assert_eq!(report.long_form_suitability, "unknown");
 }
 
 /// Checks that capability parser recovers json from extra model text.
@@ -30,21 +31,23 @@ fn capability_parser_recovers_json_from_extra_model_text() {
         32768,
     );
 
-    assert_eq!(report.context_limit_observed, 8192);
+    assert_eq!(report.context_limit_claimed, Some(8192));
+    assert_eq!(report.context_limit_observed, None);
     assert_eq!(report.structured_output.valid_trials, 1);
     assert_eq!(report.structured_output.recovery_required, 1);
-    assert_eq!(report.structured_output_reliability, "medium");
+    assert_eq!(report.structured_output_reliability, "recovered_trial");
     assert!(report.warnings.iter().any(|warning| warning.contains("Recovered capability JSON")));
 }
 
 /// Checks that capability parser records unparseable output as low reliability.
 #[test]
-fn capability_parser_records_unparseable_output_as_low_reliability() {
+fn capability_parser_distinguishes_unparseable_output_from_a_claim() {
     let report = parse_capability_probe("not json", 4096);
 
-    assert_eq!(report.context_limit_observed, 4096);
+    assert_eq!(report.context_limit_observed, None);
+    assert_eq!(report.configured_context_limit, 4096);
     assert_eq!(report.structured_output.valid_trials, 0);
-    assert_eq!(report.structured_output_reliability, "low");
-    assert_eq!(report.long_form_suitability, "poor");
+    assert_eq!(report.structured_output_reliability, "not_demonstrated");
+    assert_eq!(report.long_form_suitability, "unknown");
     assert!(report.warnings.iter().any(|warning| warning.contains("parseable capability JSON")));
 }

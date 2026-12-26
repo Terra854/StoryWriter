@@ -31,12 +31,12 @@ fn story_quality_command_returns_structured_rubric_report() {
     assert_eq!(result.status, "completed");
     assert_eq!(result.rubric_version, "story-quality-v1");
     assert!(result.overall_score >= 1.0 && result.overall_score <= 5.0);
-    assert!(result.findings.iter().any(|finding| finding.kind == "strength"));
-    assert!(result.findings.iter().any(|finding| finding.kind == "weakness"));
+    assert!(result.findings.iter().any(|finding| finding.kind == "observation"));
+    assert!(result.findings.iter().any(|finding| finding.kind == "format_marker"));
     assert!(result.report_path.as_ref().is_some_and(|path| Path::new(path).exists()));
 
     let envelope = serde_json::to_value(&result).expect("json contract");
-    assert!(envelope["scores"]["scene_craft"].as_f64().is_some());
+    assert!(envelope["scores"]["scene_craft"].is_null());
     assert!(envelope["findings"].as_array().is_some());
     assert!(envelope["metrics"].as_array().is_some());
 }

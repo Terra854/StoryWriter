@@ -5,6 +5,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use super::{
+    accounting::{account, record_attempts},
+    coordinator::{output_root, Coordinator},
+};
+use crate::models::harness_execution::ExecutionMode;
+use crate::models::stress_runner_long_form_generation::RunnerExecution;
+use crate::services::ai_harness::request_identity::fingerprint;
 use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -59,47 +66,206 @@ const WORKFLOW_COMPATIBILITY_REPORT: &str = "compatibility_report";
 pub fn run_long_form_generation_harness(
     request: LongFormGenerationRequest,
 ) -> Result<LongFormGenerationResult, String> {
-    let overall_started = Instant::now();
+    run_with_execution(request, None)
+}
+
+/// Run one scenario with explicit provenance. Legacy calls remain offline regardless of address.
+pub fn run_with_execution(
+    request: LongFormGenerationRequest,
+    execution: Option<RunnerExecution>,
+) -> Result<LongFormGenerationResult, String> {
+    if request.scenario.is_some() == request.scenario_path.is_some() || request.resume {
+        return Err("choose_one_scenario_or_explicit_continuation".into());
+    }
+    if request.max_chapters == Some(0)
+        || request.max_words == Some(0)
+        || request.max_chapters.is_some_and(|count| count > 10_000)
+    {
+        return Err("invalid_scenario_limits".into());
+    }
     let scenario = load_scenario(&request)?;
     validate_scenario(&scenario)?;
-    let route_selection = select_large_task_route_for_profile(
+    let chapter_titles = chapter_titles(&scenario, request.max_chapters);
+    super::coordinator::validate(execution.as_ref())?;
+    let output_root = output_root(&request.output_dir)?;
+    let coordinator = Coordinator::new(execution.as_ref(), chapter_titles.len())?;
+    let run_id = Uuid::new_v4().to_string();
+    execute_run(
+        request,
+        scenario,
+        chapter_titles,
+        coordinator,
+        execution.is_none(),
+        output_root,
+        run_id.clone(),
+    )
+    .map_err(|_| format!("run_failed:{run_id}"))
+}
+
+/// Reopen only operator-generated paths and the frozen fixture. Never execute a legacy report.
+pub fn continue_saved(
+    input: crate::models::stress_runner_batch::ContinueRun,
+) -> Result<LongFormGenerationResult, String> {
+    use super::step_store::{confined, RunStore};
+    let report = std::path::absolute(&input.report).map_err(|_| "invalid_report_path")?;
+    let root = report
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "reports"))
+        .and_then(Path::parent)
+        .ok_or("invalid_report_path")?;
+    let id = report
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix("-run.json"))
+        .ok_or("invalid_report_path")?;
+    let run_id = Uuid::parse_str(id).map_err(|_| "invalid_report_id")?.to_string();
+    if run_id != id {
+        return Err("invalid_report_id".into());
+    }
+    let run_root = confined(root, &format!("runs/{run_id}"))?;
+    let mut store = RunStore::open(&run_root, &run_id)?;
+    let path = confined(root, &format!("reports/{run_id}-run.json"))?;
+    let prior = super::batch::read_run_report(path.to_str().ok_or("invalid_path")?)?;
+    if prior.run_id != run_id
+        || prior.run_status.run_id != run_id
+        || prior.schema_version != 1
+        || prior.mode != Some(store.state.execution.mode)
+        || !prior.run_status.can_resume
+        || !matches!(prior.status.as_str(), "partial" | "running" | "uncertain")
+        || prior.project_path != store.state.project_path
+        || prior.outputs.run_report_path != path_string(&report)
+    {
+        return Err("incompatible_report".into());
+    }
+    let project = Path::new(&store.state.project_path);
+    if project.parent() != Some(root.join("fixtures").as_path())
+        || !read_manifest(project)?.is_test_artifact
+        || confined(
+            root,
+            &format!(
+                "fixtures/{}",
+                project.file_name().and_then(|s| s.to_str()).ok_or("invalid_project")?
+            ),
+        )? != project
+    {
+        return Err("incompatible_fixture".into());
+    }
+    let request = store.state.request.clone();
+    if std::path::absolute(&request.output_dir).map_err(|_| "invalid_output")? != root {
+        return Err("output_path_changed".into());
+    }
+    let scenario = load_scenario(&request)?;
+    let titles = chapter_titles(&scenario, request.max_chapters);
+    store.check_inputs(&scenario, titles.len())?;
+    let options = &store.state.execution;
+    if options.mode == ExecutionMode::Live {
+        if options.confirm_endpoint != input.confirm_endpoint
+            || options.runtime_manifest.as_deref().map(Path::new)
+                != input.runtime_manifest.as_deref()
+            || options.model_file.as_deref().map(Path::new) != input.model_file.as_deref()
+        {
+            return Err("runtime_mismatch".into());
+        }
+    } else if input.confirm_endpoint.is_some()
+        || input.model_file.is_some()
+        || input.runtime_manifest.is_some()
+    {
+        return Err("unexpected_live_options".into());
+    }
+    // Check the operator's local evidence before contacting even the metadata endpoints.
+    store.verify_runtime(&prior.runtime)?;
+    store.reconcile()?;
+    if prior.totals.completed_tasks > store.state.completed.len()
+        || prior.run_status.total_steps != titles.len()
+    {
+        return Err("checkpoint_report_mismatch".into());
+    }
+    store.check_retry(input.retry_uncertain.as_deref())?;
+    let mut coordinator = Coordinator::new(Some(&store.state.execution), titles.len())?;
+    store.verify_runtime(&coordinator.runtime())?;
+    coordinator.restore(store, input.retry_uncertain.as_deref())?;
+    execute_run(request, scenario, titles, coordinator, false, root.into(), run_id.clone())
+        .map_err(|_| format!("run_failed:{run_id}"))
+}
+
+/// Once a run ID is allocated, report that ID on failure without forwarding raw I/O errors or paths.
+fn execute_run(
+    request: LongFormGenerationRequest,
+    scenario: LongFormGenerationScenario,
+    chapter_titles: Vec<String>,
+    mut coordinator: Coordinator,
+    legacy: bool,
+    output_root: PathBuf,
+    run_id: String,
+) -> Result<LongFormGenerationResult, String> {
+    let overall_started = Instant::now();
+    let mode = coordinator.mode;
+    let mut route_selection = select_large_task_route_for_profile(
         LargeTaskWorkflow::LongFormGeneration,
         profile_route_input(request.model_profile.as_ref()),
         estimated_generation_chars(&scenario, request.max_words),
         estimated_context_tokens(&scenario),
         Some("long_form_generation"),
     );
+    // The default simulated profile uses section processing for the three-target exercise.
+    if mode == ExecutionMode::Replay && request.model_profile.is_none() && chapter_titles.len() > 2
+    {
+        route_selection.route_mode = "decomposed".into();
+        route_selection.reason = "Simulated profile processing planned sections.".into();
+    }
     let route_mode = route_selection.route_mode.clone();
-    let output_root = output_root(&request)?;
-    let run_id = format!("{}-{}", slugify(&scenario.id), short_run_suffix());
     let run_root = output_root.join("runs").join(&run_id);
     let fixtures_root = output_root.join("fixtures");
     let evaluations_root = output_root.join("evaluations");
     let reports_root = output_root.join("reports");
-    fs::create_dir_all(&run_root).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&fixtures_root).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&evaluations_root).map_err(|error| error.to_string())?;
-    fs::create_dir_all(&reports_root).map_err(|error| error.to_string())?;
-
+    let resuming = coordinator.store.is_some();
+    if !resuming {
+        fs::create_dir(&run_root).map_err(|error| error.to_string())?;
+    }
     let trace_path = run_root.join("trace.jsonl");
-    let project_name =
-        format!("{} Stress {}", scenario.name, &run_id[run_id.len().saturating_sub(8)..]);
-    let project = create_project(&fixtures_root, &project_name)?;
-    mark_project_as_test_artifact(&project.path)?;
+    let run_report_path = reports_root.join(format!("{run_id}-run.json"));
+    let project_path = if let Some(store) = coordinator.store.as_ref() {
+        store.state.project_path.clone()
+    } else {
+        let project_name = format!("{} Stress {}", scenario.name, &run_id[run_id.len() - 8..]);
+        let project = create_project(&fixtures_root, &project_name)?;
+        mark_project_as_test_artifact(&project.path)?;
+        if mode != ExecutionMode::Synthetic {
+            let mut store = super::step_store::RunStore::start(
+                &run_root,
+                &run_id,
+                &project.path,
+                &request,
+                &scenario,
+                coordinator.options.as_ref().ok_or("missing_execution")?,
+                chapter_titles.len(),
+            )?;
+            store.pin_runtime(&coordinator.runtime())?;
+            coordinator.store = Some(store);
+        }
+        project.path
+    };
 
     let mut steps = Vec::new();
     let mut context_choices = Vec::new();
     let mut warnings = Vec::new();
+    if legacy {
+        warnings.push("Legacy call without mode. Using synthetic execution.".into());
+    }
+    if mode == ExecutionMode::Synthetic {
+        warnings.push("Synthetic run. Only deterministic harness prose was used. Model compatibility is unverified.".into());
+    }
     let mut manuscript_paths = Vec::new();
     let mut evaluation_documents = Vec::new();
     let mut generated_word_count = 0;
     let mut phase_trace = Vec::new();
     let mut phase_artifacts = Vec::new();
 
-    seed_worldbuilding(&project.path, &scenario, &trace_path, &mut steps)?;
-    write_outline(&project.path, &scenario, &trace_path, &mut steps)?;
-    if route_mode == "decomposed" {
-        record_phase(
+    if !resuming {
+        seed_worldbuilding(&project_path, &scenario, &trace_path, &mut steps)?;
+        write_outline(&project_path, &scenario, &trace_path, &mut steps)?;
+        if route_mode == "decomposed" {
+            record_phase(
             &run_root,
             &trace_path,
             &mut phase_trace,
@@ -119,80 +285,185 @@ pub fn run_long_form_generation_harness(
                 }),
             },
         )?;
-    }
+        }
 
-    let chapter_titles = chapter_titles(&scenario, request.max_chapters);
-    append_trace(
-        &trace_path,
-        &json!({
-            "step": WORKFLOW_CHAPTER_PLAN,
-            "status": "completed",
-            "chapter_count": chapter_titles.len(),
-            "target_words": capped_target_words(&scenario, request.max_words),
-        }),
-    )?;
-    steps.push(completed_step(WORKFLOW_CHAPTER_PLAN, "Planned chapter sequence", None));
-    if route_mode == "decomposed" {
-        record_phase(
-            &run_root,
+        append_trace(
             &trace_path,
-            &mut phase_trace,
-            &mut phase_artifacts,
-            &route_mode,
-            overall_started,
-            PhaseRecord {
-                id: "chapter_plan",
-                label: "Chapter Plan",
-                summary: "Chapter count and target budget were split before prose drafting.",
-                changed_dimension: Some("route_selection"),
-                payload: json!({
-                    "chapter_titles": &chapter_titles,
-                    "target_words": capped_target_words(&scenario, request.max_words),
-                    "route_reason": &route_selection.reason,
-                }),
-            },
+            &json!({
+                "step": WORKFLOW_CHAPTER_PLAN,
+                "status": "completed",
+                "chapter_count": chapter_titles.len(),
+                "target_words": capped_target_words(&scenario, request.max_words),
+            }),
         )?;
-        record_phase(
-            &run_root,
-            &trace_path,
-            &mut phase_trace,
-            &mut phase_artifacts,
-            &route_mode,
-            overall_started,
-            PhaseRecord {
-                id: "scene_plan",
-                label: "Scene Plan",
-                summary: "Scene-level drafting context was assigned for each chapter.",
-                changed_dimension: Some("context_strategy"),
-                payload: json!({
-                    "chapters": chapter_titles
-                        .iter()
-                        .enumerate()
-                        .map(|(index, title)| {
-                            let document_id = format!("chapter-{}", index + 1);
-                            let choice = context_choice_for_chapter(&scenario, index + 1, &document_id);
-                            json!({
-                                "chapter_number": index + 1,
-                                "title": title,
-                                "context_mode": choice.context_mode,
-                                "included": choice.included,
+        steps.push(completed_step(WORKFLOW_CHAPTER_PLAN, "Planned chapter sequence", None));
+        if route_mode == "decomposed" {
+            record_phase(
+                &run_root,
+                &trace_path,
+                &mut phase_trace,
+                &mut phase_artifacts,
+                &route_mode,
+                overall_started,
+                PhaseRecord {
+                    id: "chapter_plan",
+                    label: "Chapter Plan",
+                    summary: "Chapter count and target budget were split before prose drafting.",
+                    changed_dimension: Some("route_selection"),
+                    payload: json!({
+                        "chapter_titles": &chapter_titles,
+                        "target_words": capped_target_words(&scenario, request.max_words),
+                        "route_reason": &route_selection.reason,
+                    }),
+                },
+            )?;
+            record_phase(
+                &run_root,
+                &trace_path,
+                &mut phase_trace,
+                &mut phase_artifacts,
+                &route_mode,
+                overall_started,
+                PhaseRecord {
+                    id: "scene_plan",
+                    label: "Scene Plan",
+                    summary: "Scene-level drafting context was assigned for each chapter.",
+                    changed_dimension: Some("context_strategy"),
+                    payload: json!({
+                        "chapters": chapter_titles
+                            .iter()
+                            .enumerate()
+                            .map(|(index, title)| {
+                                let document_id = format!("chapter-{}", index + 1);
+                                let choice = context_choice_for_chapter(&scenario, index + 1, &document_id);
+                                json!({
+                                    "chapter_number": index + 1,
+                                    "title": title,
+                                    "context_mode": choice.context_mode,
+                                    "included": choice.included,
+                                })
                             })
-                        })
-                        .collect::<Vec<_>>(),
-                }),
-            },
-        )?;
+                            .collect::<Vec<_>>(),
+                    }),
+                },
+            )?;
+        }
+    } else {
+        let prior =
+            super::batch::read_run_report(run_report_path.to_str().ok_or("invalid_report_path")?)?;
+        steps = prior.steps.into_iter().filter(|s| !s.id.starts_with("draft_chapter_")).collect();
+        phase_trace = prior.phase_trace;
+        phase_artifacts = prior.phase_artifacts;
     }
-
+    // The report exists before the first intent so a crash during a send remains inspectable.
+    if !resuming && coordinator.store.is_some() {
+        let pending = LongFormGenerationResult {
+            schema_version: 1,
+            runtime: coordinator.runtime(),
+            mode: Some(mode),
+            status: "running".into(),
+            run_id: run_id.clone(),
+            route_mode: route_mode.clone(),
+            route_reason: route_selection.reason.clone(),
+            project_path: project_path.clone(),
+            steps: steps.clone(),
+            phase_trace: phase_trace.clone(),
+            phase_artifacts: phase_artifacts.clone(),
+            totals: account(mode, chapter_titles.len(), &[]),
+            tasks: vec![],
+            run_status: LongFormRunStatus {
+                run_id: run_id.clone(),
+                status: "running".into(),
+                current_step: "draft_chapters".into(),
+                completed_steps: 0,
+                total_steps: chapter_titles.len(),
+                current_document_id: None,
+                word_count_generated: 0,
+                last_trace_id: None,
+                can_resume: true,
+            },
+            outputs: LongFormRunOutputs {
+                manuscript_paths: vec![],
+                trace_path: path_string(&trace_path),
+                evaluation_path: String::new(),
+                compatibility_report_path: String::new(),
+                run_report_path: path_string(&run_report_path),
+            },
+            summary: LongFormRunSummary {
+                word_count: 0,
+                chapters: 0,
+                structured_response_success_rate: None,
+                quality_score: 0.0,
+                continuity_issues_open: 0,
+            },
+            synthetic_inputs: false,
+            scenario_revision: String::new(),
+            source_revision: String::new(),
+            evidence_revision: String::new(),
+            scoring_revision: String::new(),
+            prompt_revision: String::new(),
+            retrieval_policy: String::new(),
+            model_identity: String::new(),
+            settings_revision: String::new(),
+            case_outputs: Default::default(),
+            reason: None,
+            aggregation_summary: Default::default(),
+            safe_resume_point: None,
+            context_choices: vec![],
+            quality_findings: vec![],
+            warnings: vec![],
+        };
+        super::step_store::publish(&run_report_path, &pending)?;
+    }
     let per_chapter_target =
         per_chapter_target_words(&scenario, request.max_words, chapter_titles.len());
     for (index, title) in chapter_titles.iter().enumerate() {
         let chapter_number = index + 1;
+        if let Some(done) = coordinator.store.as_ref().and_then(|s| s.state.completed.get(index)) {
+            // Restore committed sections without calling the provider or writing the document again.
+            let path = super::step_store::confined(Path::new(&project_path), &done.relative_path)?;
+            let content = fs::read_to_string(path).map_err(|_| "missing_output")?;
+            if fingerprint(&content)? != done.digest {
+                return Err("changed_output".into());
+            }
+            generated_word_count += done.word_count;
+            manuscript_paths.push(done.relative_path.clone());
+            evaluation_documents.push(StoryQualityDocumentInput {
+                document_id: done.document_id.clone(),
+                title: title.clone(),
+                content,
+            });
+            context_choices.push(context_choice_for_chapter(
+                &scenario,
+                chapter_number,
+                &done.document_id,
+            ));
+            steps.push(completed_step(
+                &done.task.task_id,
+                &format!("Drafted {title}"),
+                Some(done.relative_path.clone()),
+            ));
+            continue;
+        }
+        let premise = scenario.story_plan.as_ref().map_or("", |plan| plan.premise.as_str());
+        let prompt = crate::services::ai_harness::instruction_packs::chapter_prompt(
+            chapter_number,
+            title,
+            per_chapter_target,
+            premise,
+        );
+        let content =
+            coordinator.draft(&request, &scenario, &route_mode, chapter_number, &prompt, || {
+                generated_chapter_text(&scenario, title, chapter_number, per_chapter_target)
+            })?;
+        let Some(content) = content else {
+            break;
+        };
         let document_id = if chapter_number == 1 {
             "chapter-1".to_string()
         } else {
             create_chapter(CreateChapterRequest {
-                project_path: project.path.clone(),
+                project_path: project_path.clone(),
                 story_id: Some("story-main".to_string()),
                 title: title.clone(),
                 kind: "chapter".to_string(),
@@ -201,8 +472,7 @@ pub fn run_long_form_generation_harness(
             .document
             .id
         };
-        let content = generated_chapter_text(&scenario, title, chapter_number, per_chapter_target);
-        let saved = save_document(&project.path, "story-main", &document_id, &content)?;
+        let saved = save_document(&project_path, "story-main", &document_id, &content)?;
         generated_word_count += saved.word_count;
         let relative_path = format!("stories/story-main/manuscript/{document_id}.md");
         manuscript_paths.push(relative_path.clone());
@@ -223,15 +493,143 @@ pub fn run_long_form_generation_harness(
                 "chapter_number": chapter_number,
                 "word_count": saved.word_count,
                 "context_choice": context_choice,
-                "model_service_address": request.model_service_address,
-                "model_profile": request.model_profile,
+                "prompt": super::prompt_library::chapter_provenance(
+                    &prompt, &scenario, &context_choice, &request, mode, &route_mode,
+                )?,
+                "mode":mode,
             }),
         )?;
         steps.push(completed_step(
             &format!("draft_chapter_{chapter_number:02}"),
             &format!("Drafted {title}"),
-            Some(relative_path),
+            Some(relative_path.clone()),
         ));
+        if coordinator.commit(&document_id, &relative_path, saved.word_count)? {
+            break;
+        }
+    }
+    coordinator.finish();
+    let runtime = coordinator.runtime();
+    let mut totals = account(mode, chapter_titles.len(), &coordinator.tasks);
+    totals.preflight_contacts = runtime["preflight_contacts"].as_u64().unwrap_or(0) as usize;
+    totals.counting_contacts = runtime["counting_contacts"].as_u64().unwrap_or(0) as usize;
+    let status = match coordinator.reason.as_deref() {
+        None => "completed",
+        Some("cancelled") => "cancelled",
+        Some(_) if manuscript_paths.is_empty() => "failed",
+        Some(_) => "partial",
+    };
+    let compatibility_report_path = reports_root.join(format!("{run_id}-compatibility.json"));
+    let mut known: LongFormGenerationScenario = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/stress/long-form-generation-harness.scenario.json"
+    ))
+    .map_err(|_| "invalid_builtin_scenario")?;
+    let case_outputs = manuscript_paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (format!("chapter-{}", i + 1), path.clone()))
+        .collect();
+    let mut revision_source = scenario.clone();
+    revision_source.context_combinations.clear();
+    let safe_context =
+        scenario.context_combinations.iter().all(|c| known.context_combinations.contains(c));
+    known.context_combinations.clear();
+    let identity = (
+        revision_source == known && safe_context,
+        fingerprint(&revision_source)?,
+        fingerprint(&(
+            &revision_source.story_plan,
+            &revision_source.fixture,
+            request.max_chapters,
+            request.max_words,
+        ))?,
+        fingerprint(&(&scenario.evaluation_goals, scenario.fixture.intentional_contradictions))?,
+        "evidence-1".to_string(),
+        super::prompt_library::chapter_revision()?,
+        fingerprint(&scenario.context_combinations)?,
+        runtime["model_alias"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| request.model_profile.as_ref().map(|p| p.model_name.clone()))
+            .unwrap_or_else(|| {
+                if mode == ExecutionMode::Replay {
+                    "artificial-replay".into()
+                } else {
+                    "synthetic".into()
+                }
+            }),
+        fingerprint(&(
+            request
+                .model_profile
+                .as_ref()
+                .map(|p| (&p.broad_rewrite_strategy, p.context_limit, p.decomposition_enabled)),
+            &route_mode,
+            &runtime["effective_window"],
+            &runtime["settings"],
+        ))?,
+    );
+    if let Some(reason) = coordinator.reason.as_ref() {
+        warnings.push(reason.clone());
+        // Never score incomplete text, invent missing sections or issue a compatibility verdict.
+        let result = LongFormGenerationResult {
+            schema_version: 1,
+            runtime: coordinator.runtime(),
+            mode: Some(mode),
+            synthetic_inputs: identity.0,
+            scenario_revision: identity.1,
+            source_revision: identity.2,
+            evidence_revision: identity.3,
+            scoring_revision: identity.4,
+            prompt_revision: identity.5,
+            retrieval_policy: identity.6,
+            model_identity: identity.7,
+            settings_revision: identity.8,
+            case_outputs,
+            reason: coordinator.reason.clone(),
+            status: status.into(),
+            run_id: run_id.clone(),
+            route_mode,
+            route_reason: route_selection.reason,
+            project_path: project_path,
+            run_status: LongFormRunStatus {
+                run_id: run_id.clone(),
+                status: status.into(),
+                current_step: "draft_chapters".into(),
+                completed_steps: manuscript_paths.len(),
+                total_steps: chapter_titles.len(),
+                current_document_id: None,
+                word_count_generated: generated_word_count,
+                last_trace_id: None,
+                can_resume: reason == "replay_interrupted",
+            },
+            summary: LongFormRunSummary {
+                word_count: generated_word_count,
+                chapters: manuscript_paths.len(),
+                structured_response_success_rate: totals.model_success_rate,
+                quality_score: 0.0,
+                continuity_issues_open: 0,
+            },
+            outputs: LongFormRunOutputs {
+                manuscript_paths,
+                trace_path: path_string(&trace_path),
+                evaluation_path: String::new(),
+                compatibility_report_path: String::new(),
+                run_report_path: path_string(&run_report_path),
+            },
+            totals,
+            tasks: coordinator.tasks,
+            steps,
+            phase_trace,
+            phase_artifacts,
+            aggregation_summary: Default::default(),
+            safe_resume_point: None,
+            context_choices,
+            quality_findings: vec![],
+            warnings,
+        };
+        record_attempts(&trace_path, &result)?;
+        super::step_store::publish(&run_report_path, &result)?;
+        return Ok(result);
     }
     if route_mode == "decomposed" {
         record_phase(
@@ -256,11 +654,6 @@ pub fn run_long_form_generation_harness(
     }
 
     let mut quality_findings = quality_findings(&scenario, &chapter_titles);
-    if request.model_service_address.trim().is_empty() {
-        warnings.push(
-            "No model service address supplied; deterministic harness prose was used.".to_string(),
-        );
-    }
     let continuity_issues_open = quality_findings
         .iter()
         .filter(|finding| finding.category == "continuity" && finding.severity != "Info")
@@ -349,7 +742,7 @@ pub fn run_long_form_generation_harness(
     let summary = LongFormRunSummary {
         word_count: generated_word_count,
         chapters: chapter_titles.len(),
-        structured_response_success_rate: 1.0,
+        structured_response_success_rate: totals.model_success_rate,
         quality_score: quality_evaluation.overall_score,
         continuity_issues_open,
     };
@@ -374,20 +767,18 @@ pub fn run_long_form_generation_harness(
         Some(path_string(&evaluation_path)),
     ));
 
-    let compatibility_report_path = reports_root.join(format!("{run_id}-compatibility.json"));
     let aggregation_summary = aggregation_summary(&quality_findings);
     write_json_file(
         &compatibility_report_path,
         &json!({
             "run_id": run_id,
             "scenario_id": scenario.id,
-            "model_service_address": request.model_service_address,
-            "model_profile": request.model_profile,
+            "schema_version":1, "mode":mode, "totals":totals, "runtime":runtime,
             "route_mode": &route_selection.route_mode,
             "route_reason": &route_selection.reason,
             "aggregation_summary": &aggregation_summary,
             "structured_response_success_rate": summary.structured_response_success_rate,
-            "long_form_stability": "completed",
+            "long_form_stability": if mode==ExecutionMode::Live {"completed"}else{"unverified"},
             "known_limitations": warnings,
         }),
     )?;
@@ -405,7 +796,6 @@ pub fn run_long_form_generation_harness(
         Some(path_string(&compatibility_report_path)),
     ));
 
-    let run_report_path = reports_root.join(format!("{run_id}-run.json"));
     if route_mode == "decomposed" {
         record_phase(
             &run_root,
@@ -463,7 +853,7 @@ pub fn run_long_form_generation_harness(
         ),
         word_count_generated: generated_word_count,
         last_trace_id: Some(WORKFLOW_COMPATIBILITY_REPORT.to_string()),
-        can_resume: true,
+        can_resume: false,
     };
     let outputs = LongFormRunOutputs {
         manuscript_paths,
@@ -473,11 +863,27 @@ pub fn run_long_form_generation_harness(
         run_report_path: path_string(&run_report_path),
     };
     let result = LongFormGenerationResult {
+        schema_version: 1,
+        runtime: runtime.clone(),
+        mode: Some(mode),
+        synthetic_inputs: identity.0,
+        scenario_revision: identity.1,
+        source_revision: identity.2,
+        evidence_revision: identity.3,
+        scoring_revision: identity.4,
+        prompt_revision: identity.5,
+        retrieval_policy: identity.6,
+        model_identity: identity.7,
+        settings_revision: identity.8,
+        case_outputs,
+        totals,
+        tasks: coordinator.tasks,
+        reason: None,
         run_id,
         status: "completed".to_string(),
         route_mode,
         route_reason: route_selection.reason,
-        project_path: project.path,
+        project_path: project_path,
         outputs,
         summary,
         run_status,
@@ -490,7 +896,8 @@ pub fn run_long_form_generation_harness(
         quality_findings,
         warnings,
     };
-    write_json_file(&run_report_path, &result)?;
+    record_attempts(&trace_path, &result)?;
+    super::step_store::publish(&run_report_path, &result)?;
     Ok(result)
 }
 
@@ -651,15 +1058,6 @@ fn validate_scenario(scenario: &LongFormGenerationScenario) -> Result<(), String
     Ok(())
 }
 
-/// Implements the output root operation for Long form generation.
-fn output_root(request: &LongFormGenerationRequest) -> Result<PathBuf, String> {
-    let output_dir = request.output_dir.trim();
-    if output_dir.is_empty() {
-        return Err("Long-form generation requires an output directory.".to_string());
-    }
-    Ok(PathBuf::from(output_dir))
-}
-
 /// Implements the seed worldbuilding operation for Long form generation.
 fn seed_worldbuilding(
     project_path: &str,
@@ -751,7 +1149,12 @@ fn chapter_titles(
     max_chapters: Option<usize>,
 ) -> Vec<String> {
     let requested = max_chapters.unwrap_or_else(|| {
-        let estimated = (scenario.target_length_words + 2_499) / 2_500;
+        if let Some(plan) = &scenario.story_plan {
+            if !plan.chapter_titles.is_empty() {
+                return plan.chapter_titles.len();
+            }
+        }
+        let estimated = scenario.target_length_words.div_ceil(2_500);
         estimated.clamp(1, 20)
     });
     let count = requested.max(1);
@@ -963,30 +1366,4 @@ fn empty_fallback<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     } else {
         trimmed
     }
-}
-
-/// Implements the slugify operation for Long form generation.
-fn slugify(value: &str) -> String {
-    let mut output = String::new();
-    let mut last_dash = false;
-    for character in value.chars().flat_map(|character| character.to_lowercase()) {
-        if character.is_ascii_alphanumeric() {
-            output.push(character);
-            last_dash = false;
-        } else if !last_dash {
-            output.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = output.trim_matches('-');
-    if trimmed.is_empty() {
-        "long-form".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// Implements the short run suffix operation for Long form generation.
-fn short_run_suffix() -> String {
-    Uuid::new_v4().to_string().chars().take(8).collect()
 }

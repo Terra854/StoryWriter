@@ -2,6 +2,7 @@
  * Defines TypeScript contracts for Assistant chat. These shapes mirror backend responses,
  * project files, or shared UI state used by the ai code.
  */
+import type { AiApproval } from './ai-operation';
 import type { ProjectWorkspace, ProjectDocumentContent } from '../workspace/projectWorkspace.types';
 import type { PinContextCandidate } from '../context/pin-context-entries.types';
 import type { ContextAssemblyPlan } from './context-assembly-from-worldbuilding.types';
@@ -11,6 +12,7 @@ import type { AssistantChatStagedEdit } from './assistant-chat-staged-edits.type
  * Describes the Assistant Chat Input shape used by the Assistant chat workflow.
  */
 export interface AssistantChatInput {
+  aiOperation?: AiApproval;
   storyId: string;
   documentId: string;
   question: string;
@@ -78,6 +80,8 @@ export interface AssistantContextDocumentInput {
  * Describes the Assistant Chat Message shape used by the Assistant chat workflow.
  */
 export interface AssistantChatMessage {
+  /** Local validation guidance is never attached to subsequent prompt messages. */
+  reviewAdvice?: string[];
   id: string;
   role: 'user' | 'assistant' | string;
   text: string;

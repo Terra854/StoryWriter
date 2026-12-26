@@ -2,6 +2,7 @@
  * Defines TypeScript contracts for Continuity audit. These shapes mirror backend responses,
  * project files, or shared UI state used by the continuity code.
  */
+import type { AiApproval } from '../ai/ai-operation';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
 import type {
   AssistantActiveDocument,
@@ -17,6 +18,7 @@ import type { PinContextCandidate } from '../context/pin-context-entries.types';
  * Describes the Continuity Audit Input shape used by the Continuity audit workflow.
  */
 export interface ContinuityAuditInput {
+  aiOperation?: AiApproval;
   storyId: string;
   documentId: string;
   loadedDocument: AssistantLoadedDocumentInput;
@@ -98,6 +100,12 @@ export interface ContinuityIssueSuggestedEdit {
  * Describes the Continuity Audit Response shape used by the Continuity audit workflow.
  */
 export interface ContinuityAuditResponse {
+  /** Per-target coverage and exact UTF-16 locations keyed by stable issue identity. */
+  coverage?: {
+    completed: string[];
+    missing: string[];
+    evidence: Record<string, AuditCitation[]>;
+  } | null;
   parsed_response: StructuredAssistantResponse;
   prepared_request: ContinuityPreparedRequest;
   retrieval_steps: AssistantRetrievalStep[];
@@ -139,4 +147,11 @@ export interface ContinuityIssueStateResponse {
   state: ContinuityIssueState;
   states: ContinuityIssueState[];
   workspace: ProjectWorkspace;
+}
+
+/** Identifies a verified excerpt inside the original authorized manuscript. */
+export interface AuditCitation {
+  section_id: string;
+  start: number;
+  end: number;
 }

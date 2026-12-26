@@ -49,3 +49,36 @@ export function buildInlineSuggestionReviewState(
     stale: Boolean(suggestion && !resolvedSuggestion),
   };
 }
+
+/** Bind a displayed diff to the session and tab that initiated the operation. */
+export function stageInlineReview(
+  content: string,
+  suggestion: InlineSuggestionReviewSuggestion,
+  targetId: string,
+) {
+  if (!targetId || !suggestion || (suggestion.targetId && suggestion.targetId !== targetId))
+    return null;
+  return resolveInlineSuggestionReview(content, { ...suggestion, targetId });
+}
+
+/** Reject stale sets atomically. A unique move is a new diff and still needs approval. */
+export function reviewInlineAcceptance(
+  content: string,
+  suggestion: InlineSuggestionReviewSuggestion,
+  targetId: string,
+) {
+  if (!targetId || suggestion?.targetId !== targetId) return { status: 'invalid' as const };
+  const current = stageInlineReview(content, suggestion, targetId);
+  if (!current) return { status: 'invalid' as const };
+  const relocated = current.hunks.some((hunk, index) => {
+    const previous = suggestion.hunks[index];
+    return (
+      !previous ||
+      previous.id !== hunk.id ||
+      previous.rangeStart !== hunk.rangeStart ||
+      previous.rangeEnd !== hunk.rangeEnd
+    );
+  });
+  if (relocated) return { status: 'relocated' as const, suggestion: current };
+  return { status: 'accepted' as const, content: applyInlineSuggestionReview(content, current) };
+}

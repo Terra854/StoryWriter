@@ -23,3 +23,11 @@ pub struct EditManuscriptTextRequest {
 pub struct EditManuscriptTextResponse {
     pub active_document: ProjectDocumentContent,
 }
+
+/// Sibling command argument keeps older Rust request literals and offline fixtures readable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaveGuard {
+    pub expected_disk_version: Option<String>,
+    pub revision_source: Option<String>,
+    pub revision_summary: Option<String>,
+}

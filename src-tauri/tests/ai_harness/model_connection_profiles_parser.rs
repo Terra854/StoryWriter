@@ -19,14 +19,14 @@ fn model_profile_parser_reads_openai_compatible_probe_responses() {
     let models = r#"{"object":"list","data":[{"id":"local-model"},{"id":"other-model"}]}"#;
     assert_eq!(parse_openai_model_count(models).expect("model count"), 2);
 
-    let chat = r#"{"choices":[{"message":{"content":"pong"}}]}"#;
+    let chat = r#"{"choices":[{"finish_reason":"stop","message":{"content":"pong"}}]}"#;
     assert_eq!(parse_openai_chat_content(chat).expect("content"), "pong");
 
     let stream = concat!(
         "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"po\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"ng\"}}]}\n\n",
-        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
     );
     assert_eq!(parse_openai_chat_stream_content(stream).expect("stream content"), "pong");
 }
@@ -123,7 +123,7 @@ fn chat_completion_options_override_default_sampling() {
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).expect("read body");
         body_tx.send(String::from_utf8(body).expect("utf8 body")).expect("send body");
-        let response = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+        let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"#;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -201,7 +201,7 @@ fn chat_completion_omits_response_format_when_profile_disables_it() {
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).expect("read body");
         body_tx.send(String::from_utf8(body).expect("utf8 body")).expect("send body");
-        let response = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+        let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"#;
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -279,7 +279,7 @@ fn chat_completion_uses_streaming_response_chunks() {
         for chunk in [
             "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
-            "data: [DONE]\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
         ] {
             write!(stream, "{:x}\r\n{}\r\n", chunk.len(), chunk).expect("write chunk");
         }
@@ -363,7 +363,7 @@ fn chat_completion_retries_non_streaming_when_stream_has_no_content() {
                 }
                 stream.write_all(b"0\r\n\r\n").expect("finish chunks");
             } else {
-                let response = r#"{"choices":[{"message":{"content":"ok after empty stream"}}]}"#;
+                let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok after empty stream"}}]}"#;
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -449,9 +449,10 @@ fn chat_completion_reports_streaming_transport_diagnostics() {
         reader.read_exact(&mut body).expect("read body");
         let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
         stream.write_all(header.as_bytes()).expect("write header");
-        for chunk in
-            ["data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}\n\n", "data: [DONE]\n\n"]
-        {
+        for chunk in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ] {
             write!(stream, "{:x}\r\n{}\r\n", chunk.len(), chunk).expect("write chunk");
         }
         stream.write_all(b"0\r\n\r\n").expect("finish chunks");
@@ -526,13 +527,13 @@ fn chat_completion_retries_non_streaming_when_stream_has_no_content_old_wrapper(
                 stream.write_all(header.as_bytes()).expect("write header");
                 for chunk in [
                     "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-                    "data: [DONE]\n\n",
+                    "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 ] {
                     write!(stream, "{:x}\r\n{}\r\n", chunk.len(), chunk).expect("write chunk");
                 }
                 stream.write_all(b"0\r\n\r\n").expect("finish chunks");
             } else {
-                let response = r#"{"choices":[{"message":{"content":"ok after empty stream"}}]}"#;
+                let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok after empty stream"}}]}"#;
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -615,7 +616,7 @@ fn chat_completion_falls_back_when_streaming_is_rejected() {
                 )
                 .expect("write bad request");
             } else {
-                let response = r#"{"choices":[{"message":{"content":"ok without stream"}}]}"#;
+                let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok without stream"}}]}"#;
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -705,7 +706,7 @@ fn chat_completion_falls_back_when_json_response_format_is_rejected() {
                 .expect("write bad request");
             } else {
                 let response =
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"json fallback ok\"}}]}\n\ndata: [DONE]\n\n";
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"json fallback ok\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
@@ -802,7 +803,7 @@ fn chat_completion_seed_falls_back_when_provider_rejects_it() {
                 )
                 .expect("write bad request");
             } else {
-                let response = r#"{"choices":[{"message":{"content":"ok after fallback"}}]}"#;
+                let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok after fallback"}}]}"#;
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",

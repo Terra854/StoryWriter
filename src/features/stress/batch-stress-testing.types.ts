@@ -37,10 +37,19 @@ export interface BatchStressTestingRequest {
   model_service_address?: string;
 }
 
+/** Older reports predate explicit modes. Missing counts carry no inference evidence. */
+interface BatchExecutionEvidence {
+  schema_version?: number;
+  mode?: 'synthetic' | 'replay' | 'live' | null;
+  live_calls?: number;
+  recorded_replies?: number;
+  model_success_rate?: number | null;
+}
+
 /**
  * Describes the Batch Stress Run Summary shape used by the Batch stress testing workflow.
  */
-export interface BatchStressRunSummary {
+export interface BatchStressRunSummary extends BatchExecutionEvidence {
   run_id: string;
   scenario_id: string;
   model_profile: string;
@@ -50,7 +59,7 @@ export interface BatchStressRunSummary {
   status: string;
   quality_score: number;
   word_count: number;
-  structured_response_success_rate: number;
+  structured_response_success_rate: number | null;
   continuity_issues_open: number;
   run_report_path: string;
   warnings: string[];
@@ -59,13 +68,13 @@ export interface BatchStressRunSummary {
 /**
  * Describes the Batch Stress Testing Result shape used by the Batch stress testing workflow.
  */
-export interface BatchStressTestingResult {
+export interface BatchStressTestingResult extends BatchExecutionEvidence {
   suite_id: string;
   status: string;
   total_runs: number;
   completed_runs: number;
   aggregate_quality_score: number;
-  structured_response_success_rate: number;
+  structured_response_success_rate: number | null;
   runs: BatchStressRunSummary[];
   report_path: string;
   warnings: string[];

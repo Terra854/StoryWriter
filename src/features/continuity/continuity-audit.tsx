@@ -15,7 +15,11 @@ import {
   continuityAuditIssueSeverityLabel,
   requestedContinuityDocumentCount,
 } from './continuity-audit.store';
-import type { ContinuityAuditResponse, ContinuityIssue } from './continuity-audit.types';
+import type {
+  AuditCitation,
+  ContinuityAuditResponse,
+  ContinuityIssue,
+} from './continuity-audit.types';
 
 /**
  * Describes the Continuity Audit View Props shape used by the Continuity audit workflow.
@@ -29,7 +33,7 @@ interface ContinuityAuditViewProps {
   onStageIssueEdit?: (issue: ContinuityIssue) => void;
   onStageAllIssueEdits?: (issues: ContinuityIssue[]) => void;
   selectedIssueId?: string | null;
-  onSelectIssue?: (issueId: string) => void;
+  onSelectIssue?: (issueId: string, passageStart?: number) => void;
   onUpdateIssueState?: (
     issue: ContinuityIssue,
     status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
@@ -51,7 +55,10 @@ export function ContinuityAuditView({
   onSelectIssue,
   onUpdateIssueState,
 }: ContinuityAuditViewProps) {
-  const allIssues = result?.issues ?? [];
+  const unavailable = result?.parsed_response.status === 'not_run';
+  const missing = result?.coverage?.missing ?? [];
+  const partial = missing.length > 0 || result?.parsed_response.status === 'partial';
+  const allIssues = unavailable ? [] : (result?.issues ?? []);
   const issues = activeContinuityIssues(allIssues);
   const hiddenIssueCount = allIssues.length - issues.length;
   const counts = continuityAuditIssueCounts(allIssues);
@@ -113,11 +120,24 @@ export function ContinuityAuditView({
 
         {result && (
           <>
-            <div className="audit-summary" aria-label="Continuity audit summary">
-              <AuditStat className="sev-high" value={counts.high} label="High" />
-              <AuditStat className="sev-warning" value={counts.warning} label="Warnings" />
-              <AuditStat className="sev-info" value={counts.info} label="Info" />
-            </div>
+            {unavailable && (
+              <p className="audit-note" role="status">
+                Audit did not run. {summaryText}
+              </p>
+            )}
+            {partial && (
+              <p className="audit-note" role="status">
+                Incomplete audit. {result.coverage?.completed.length ?? 0} sections reviewed.
+                {missing.length > 0 && ' Missing ' + missing.join(', ') + '.'}
+              </p>
+            )}
+            {!unavailable && (
+              <div className="audit-summary" aria-label="Continuity audit summary">
+                <AuditStat className="sev-high" value={counts.high} label="High" />
+                <AuditStat className="sev-warning" value={counts.warning} label="Warnings" />
+                <AuditStat className="sev-info" value={counts.info} label="Info" />
+              </div>
+            )}
             <AuditRouteTrace result={result} />
             <AuditRetrievalTrace steps={result.retrieval_steps} />
             {hiddenIssueCount > 0 && (
@@ -135,23 +155,25 @@ export function ContinuityAuditView({
               </div>
             )}
             <div className="audit-list" aria-label="Continuity issues">
-              {issues.length === 0 ? (
-                <AuditEmptyResult
-                  summary={summaryText}
-                  requestedSourceCount={requestedSourceCount}
-                />
-              ) : (
-                issues.map((issue) => (
-                  <ContinuityIssueCard
-                    key={issue.id}
-                    issue={issue}
-                    onStageIssueEdit={onStageIssueEdit}
-                    selected={issue.id === selectedIssueId}
-                    onSelectIssue={onSelectIssue}
-                    onUpdateIssueState={onUpdateIssueState}
-                  />
-                ))
-              )}
+              {issues.length === 0
+                ? !partial &&
+                  !unavailable && (
+                    <AuditEmptyResult
+                      summary={summaryText}
+                      requestedSourceCount={requestedSourceCount}
+                    />
+                  )
+                : issues.map((issue) => (
+                    <ContinuityIssueCard
+                      key={issue.id}
+                      issue={issue}
+                      citations={result.coverage?.evidence[issue.id]}
+                      onStageIssueEdit={onStageIssueEdit}
+                      selected={issue.id === selectedIssueId}
+                      onSelectIssue={onSelectIssue}
+                      onUpdateIssueState={onUpdateIssueState}
+                    />
+                  ))}
             </div>
           </>
         )}
@@ -213,15 +235,17 @@ function AuditStat({
  */
 function ContinuityIssueCard({
   issue,
+  citations,
   onStageIssueEdit,
   selected = false,
   onSelectIssue,
   onUpdateIssueState,
 }: {
   issue: ContinuityIssue;
+  citations?: AuditCitation[];
   onStageIssueEdit?: (issue: ContinuityIssue) => void;
   selected?: boolean;
-  onSelectIssue?: (issueId: string) => void;
+  onSelectIssue?: (issueId: string, passageStart?: number) => void;
   onUpdateIssueState?: (
     issue: ContinuityIssue,
     status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
@@ -243,6 +267,18 @@ function ContinuityIssueCard({
           <strong>Issue</strong>
           <span>{issue.message}</span>
         </div>
+        {citations && (
+          <div className="aud-line">
+            <strong>Sources</strong>
+            <span>
+              {citations.length > 0
+                ? citations
+                    .map((entry) => entry.section_id + ' (' + entry.start + '–' + entry.end + ')')
+                    .join(', ')
+                : 'Unverified finding'}
+            </span>
+          </div>
+        )}
         {issue.suggested_action && (
           <div className="aud-line audit-suggestion">
             <strong>Suggestion</strong>
@@ -259,16 +295,28 @@ function ContinuityIssueCard({
             View diff in manuscript
           </button>
         )}
-        {issue.range && (
-          <button
-            type="button"
-            className="audit-diff-toggle audit-locate-toggle"
-            onClick={() => onSelectIssue?.(issue.id)}
-            disabled={!onSelectIssue}
-          >
-            Show in manuscript
-          </button>
-        )}
+        {citations && citations.length > 1
+          ? citations.map((citation, index) => (
+              <button
+                key={`${citation.start}-${citation.end}`}
+                type="button"
+                className="audit-diff-toggle audit-locate-toggle"
+                onClick={() => onSelectIssue?.(issue.id, citation.start)}
+                disabled={!onSelectIssue}
+              >
+                Show passage {index + 1} in manuscript
+              </button>
+            ))
+          : issue.range && (
+              <button
+                type="button"
+                className="audit-diff-toggle audit-locate-toggle"
+                onClick={() => onSelectIssue?.(issue.id)}
+                disabled={!onSelectIssue}
+              >
+                Show in manuscript
+              </button>
+            )}
         {onUpdateIssueState && (
           <div className="audit-state-actions" aria-label="Continuity issue state actions">
             <button type="button" onClick={() => onUpdateIssueState(issue, 'resolved')}>

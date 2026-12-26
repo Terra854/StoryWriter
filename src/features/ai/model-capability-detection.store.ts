@@ -53,7 +53,7 @@ export function modelCapabilityWarnings(profile: ModelProfile): string[] {
     return ['The model did not return parseable capability JSON.'];
   }
   if (profile.context_limit < 8192) {
-    return ['Observed context is small for long-form writing workflows.'];
+    return ['Configured context is small for long-form writing workflows.'];
   }
   return ['Run the capability check again to refresh warning details.'];
 }

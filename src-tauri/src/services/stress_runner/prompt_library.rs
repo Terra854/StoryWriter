@@ -226,3 +226,43 @@ fn write_json_file(path: impl AsRef<Path>, value: &impl Serialize) -> Result<(),
 fn path_string(path: impl AsRef<Path>) -> String {
     path.as_ref().to_string_lossy().to_string()
 }
+
+/// Bind the revision to the real template and repair policy. Fixed substitutions separate a
+/// change in the instructions from a change in the author-supplied scenario or chapter.
+pub fn chapter_revision() -> Result<String, String> {
+    let template = crate::services::ai_harness::instruction_packs::chapter_prompt(
+        1,
+        "{title}",
+        100,
+        "{premise}",
+    );
+    crate::services::ai_harness::request_identity::fingerprint(&(
+        "draft_chapters",
+        template,
+        "repair-structure-v1",
+    ))
+}
+
+/// Record the effective composition and ordered reference identities without copying text,
+/// addresses or credential material into the default diagnostic stream.
+pub fn chapter_provenance(
+    prompt: &str,
+    scenario: &crate::models::stress_runner_long_form_generation::LongFormGenerationScenario,
+    context: &crate::models::stress_runner_long_form_generation::LongFormContextChoice,
+    request: &crate::models::stress_runner_long_form_generation::LongFormGenerationRequest,
+    mode: crate::models::harness_execution::ExecutionMode,
+    route: &str,
+) -> Result<serde_json::Value, String> {
+    use crate::services::ai_harness::request_identity::fingerprint;
+    let references = context.included.iter().map(fingerprint).collect::<Result<Vec<_>, _>>()?;
+    Ok(serde_json::json!({
+        "revision":chapter_revision()?,
+        "composed_digest":fingerprint(prompt)?,
+        "inputs_digest":fingerprint(&(&scenario.story_plan,&scenario.fixture,request.max_chapters,request.max_words))?,
+        "references":references,
+        "runtime":mode,
+        "settings_digest":fingerprint(&request.model_profile)?,
+        "phase":"draft_chapters",
+        "route":route,
+    }))
+}

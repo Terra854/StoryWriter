@@ -242,8 +242,8 @@ fn context_assembly_keeps_included_documents_complete_even_when_over_budget() {
     .expect("assemble context");
 
     assert!(response.context_plan.included.iter().any(|item| item.title == "Home"));
-    assert!(response.context_plan.included.iter().any(|item| item.title == "Citadel"));
-    assert!(response.context_plan.excluded.is_empty());
+    assert!(response.context_plan.excluded.iter().any(|item| item.title == "Citadel"));
+    assert!(response.context_plan.budget.as_ref().unwrap().shortfall > 0);
     assert!(response.context_plan.truncated.is_empty());
     assert!(response.context_plan.estimated_input_tokens > response.context_plan.limit);
 }

@@ -31,6 +31,22 @@ time = "0.3.47"
 tracing = "0.1.44"
 schemars = "1.2.1"
 clap = { version = "4.6.1", features = ["derive"] }
+sha2 = "0.10.9"
+tokio = { version = "1.52.3", features = ["time", "macros", "rt", "sync"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+
+# The manual operator verifies multi-gigabyte local weights even in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 assert_fs = "1.1.3"

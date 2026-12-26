@@ -30,3 +30,11 @@ mod assistant_chat_staged_edits_parser;
 /// Includes service-level tests for Assistant Chat Staged Edits.
 #[path = "ai_harness/assistant_chat_staged_edits_service.rs"]
 mod assistant_chat_staged_edits_service;
+
+/// Test-only provider with explicit routing independent of future replies.
+#[path = "support/chat_provider.rs"]
+mod chat_provider;
+
+/// Bounded section targeting and gaps in rewrite coverage.
+#[path = "ai_harness/bounded_sections.rs"]
+mod bounded_sections;

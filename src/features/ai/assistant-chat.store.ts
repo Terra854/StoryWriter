@@ -149,7 +149,13 @@ export function assistantMessagesWithAssistant(
   currentMessages: AssistantChatMessage[],
   response: AssistantChatResponse,
 ): AssistantChatMessage[] {
-  return [...currentMessages, response.assistant_message];
+  // Only the locally classified list can become dismissible editorial advice.
+  const concerns = response.parsed_response?.metadata?.validation_concerns;
+  const reviewAdvice = Array.isArray(concerns)
+    ? concerns.filter((item): item is string => typeof item === 'string' && !!item.trim())
+    : [];
+  const message = response.assistant_message;
+  return [...currentMessages, reviewAdvice.length ? { ...message, reviewAdvice } : message];
 }
 
 /**
@@ -188,7 +194,8 @@ export function assistantErrorMessage(
 export function assistantStagedEditFromResponse(
   response: AssistantChatResponse | null | undefined,
 ): AssistantChatStagedEdit | null {
-  return response?.staged_edit ?? null;
+  // A plausible hunk from an incomplete stream must never reach editor decorations.
+  return response?.parsed_response?.status === 'success' ? (response.staged_edit ?? null) : null;
 }
 
 /**

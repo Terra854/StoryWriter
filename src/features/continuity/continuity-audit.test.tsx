@@ -329,3 +329,61 @@ it('does not display raw recovered tool-call markup as audit prose', () => {
     ),
   ).toBeInTheDocument();
 });
+
+/** A writer can jump to a later citation without creating another finding. */
+it('navigates to either cited passage of the same contradiction', () => {
+  const onSelectIssue = vi.fn();
+  const evidence = {
+    issue_lyra: [
+      { section_id: 'manuscript', start: 0, end: 4 },
+      { section_id: 'manuscript', start: 16, end: 23 },
+    ],
+  };
+  render(
+    <ContinuityAuditView
+      activeDocument={activeDocument}
+      result={{ ...auditResponse, coverage: { completed: ['manuscript'], missing: [], evidence } }}
+      onRun={vi.fn()}
+      onSelectIssue={onSelectIssue}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Show passage 2 in manuscript' }));
+  expect(onSelectIssue).toHaveBeenCalledWith('issue_lyra', 16);
+});
+
+/** Missing sections must remain visible even if the provider claimed a clean result. */
+it('announces incomplete coverage and suppresses a clean summary', () => {
+  const partial = {
+    ...auditResponse,
+    issues: [],
+    retrieval_steps: [],
+    parsed_response: {
+      ...auditResponse.parsed_response,
+      status: 'partial',
+      user_visible_text: 'No issues found.',
+    },
+    coverage: { completed: ['section-1'], missing: ['section-2', 'section-3'], evidence: {} },
+  };
+  render(<ContinuityAuditView activeDocument={activeDocument} result={partial} onRun={vi.fn()} />);
+  expect(screen.getByRole('status')).toHaveTextContent(/incomplete.*section-2.*section-3/i);
+  expect(screen.queryByText(/no (continuity )?issues found/i)).not.toBeInTheDocument();
+});
+
+/** An unavailable audit is not a completed review of the manuscript. */
+it('announces an audit that could not start', () => {
+  const unavailable = {
+    ...auditResponse,
+    issues: [],
+    retrieval_steps: [],
+    parsed_response: {
+      ...auditResponse.parsed_response,
+      status: 'not_run',
+      user_visible_text: 'No model configured.',
+    },
+  };
+  render(
+    <ContinuityAuditView activeDocument={activeDocument} result={unavailable} onRun={vi.fn()} />,
+  );
+  expect(screen.getByRole('status')).toHaveTextContent(/audit did not run/i);
+  expect(screen.queryByText(/no (continuity )?issues found/i)).not.toBeInTheDocument();
+});

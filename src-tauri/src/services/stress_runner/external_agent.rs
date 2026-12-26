@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::json;
@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::models::document_store_create_chapters::CreateChapterRequest;
 use crate::models::document_store_create_stories::CreateStoryRequest;
+use crate::models::harness_execution::ExecutionMode;
 use crate::models::stress_runner_external_agent::{
     ExternalAgentChapterSeed, ExternalAgentCreatedArtifacts, ExternalAgentHarnessRequest,
     ExternalAgentHarnessResult, ExternalAgentModelProfileInput, ExternalAgentScenario,
@@ -20,6 +21,7 @@ use crate::models::stress_runner_long_form_generation::{
     LongFormContextCombination, LongFormGenerationRequest, LongFormGenerationScenario,
     LongFormModelProfileInput, LongFormScenarioFixture, LongFormStoryPlan,
 };
+use crate::models::stress_runner_long_form_generation::{RunTotals, RunnerExecution};
 use crate::models::world_store_create_world_categories::CreateWorldCategoryRequest;
 use crate::models::world_store_create_world_entries::CreateWorldEntryRequest;
 use crate::services::document_store::create_chapters::create_chapter;
@@ -28,7 +30,8 @@ use crate::services::project_store::manifest_repository::{read_manifest, write_m
 use crate::services::project_store::project_lifecycle::{
     create_project, now_rfc3339, read_workspace, save_document_with_title,
 };
-use crate::services::stress_runner::long_form_generation::run_long_form_generation_harness;
+use crate::services::stress_runner::long_form_generation::run_with_execution;
+use crate::services::stress_runner::{accounting, coordinator};
 use crate::services::world_store::create_world_categories::create_world_category;
 use crate::services::world_store::create_world_entries::create_world_entry;
 
@@ -41,9 +44,24 @@ const WORKFLOW_COLLECT_RESULTS: &str = "collect_results";
 pub fn run_external_agent_harness(
     request: ExternalAgentHarnessRequest,
 ) -> Result<ExternalAgentHarnessResult, String> {
+    run_external_agent_harness_with_execution(request, None)
+}
+
+/// Authorize the parent once and pass that same execution envelope to every child.
+pub fn run_external_agent_harness_with_execution(
+    request: ExternalAgentHarnessRequest,
+    execution: Option<RunnerExecution>,
+) -> Result<ExternalAgentHarnessResult, String> {
+    let mode = coordinator::validate(execution.as_ref())?;
     let scenario = load_scenario(&request)?;
     validate_scenario(&scenario)?;
-    let output_root = output_root(&request)?;
+    if mode != ExecutionMode::Synthetic
+        && !scenario.workflows.is_empty()
+        && !scenario.workflows.iter().any(|item| normalize_workflow(item) == WORKFLOW_LONG_FORM)
+    {
+        return Err("Explicit replay or live execution requires a generation workflow.".into());
+    }
+    let output_root = coordinator::output_root(&request.output_dir)?;
     let run_id = format!("{}-{}", slugify(&scenario.id), short_run_suffix());
     let run_root = output_root.join("runs").join(&run_id);
     let fixtures_root = output_root.join("fixtures");
@@ -58,8 +76,7 @@ pub fn run_external_agent_harness(
         &json!({
             "step": "load_scenario",
             "status": "completed",
-            "scenario_id": scenario.id,
-            "scenario_path": request.scenario_path,
+            "mode": mode,
             "resume": request.resume,
         }),
     )?;
@@ -76,7 +93,6 @@ pub fn run_external_agent_harness(
         &json!({
             "step": "create_project",
             "status": "completed",
-            "project_path": project.path,
             "is_test_artifact": true,
         }),
     )?;
@@ -86,13 +102,30 @@ pub fn run_external_agent_harness(
     seed_worldbuilding(&project.path, &scenario, &trace_path, &mut created)?;
     seed_stories(&project.path, &scenario, &trace_path, &mut created)?;
 
-    let workflow_results =
-        run_workflows(&request, &scenario, &output_root, &trace_path, &mut warnings)?;
+    let (workflow_results, child_totals) = run_workflows(
+        &request,
+        &scenario,
+        &output_root,
+        &trace_path,
+        &mut warnings,
+        &project.path,
+        execution.as_ref(),
+    )?;
+    if execution.is_none() && child_totals.is_empty() {
+        warnings.push(
+            "Legacy external request has no mode. Only synthetic fixture work was permitted."
+                .into(),
+        );
+    }
+    let complete = workflow_results.iter().all(|result| result.status == "completed");
 
     let report_path = reports_root.join(format!("{run_id}-external-agent.json"));
     let result = ExternalAgentHarnessResult {
+        schema_version: 1,
+        mode: Some(mode),
+        totals: accounting::aggregate(mode, &child_totals),
         run_id: run_id.clone(),
-        status: "completed".to_string(),
+        status: if complete { "completed" } else { "partial" }.into(),
         project_path: project.path,
         trace_path: path_string(&trace_path),
         report_path: path_string(&report_path),
@@ -106,7 +139,6 @@ pub fn run_external_agent_harness(
         &json!({
             "step": "write_report",
             "status": "completed",
-            "report_path": result.report_path,
         }),
     )?;
     Ok(result)
@@ -114,6 +146,9 @@ pub fn run_external_agent_harness(
 
 /// Implements the load scenario operation for External agent.
 fn load_scenario(request: &ExternalAgentHarnessRequest) -> Result<ExternalAgentScenario, String> {
+    if request.scenario_path.is_some() && request.scenario.is_some() {
+        return Err("Supply only one external scenario or scenario path.".into());
+    }
     if let Some(scenario) = request.scenario.clone() {
         return Ok(scenario);
     }
@@ -140,15 +175,6 @@ fn validate_scenario(scenario: &ExternalAgentScenario) -> Result<(), String> {
     Ok(())
 }
 
-/// Implements the output root operation for External agent.
-fn output_root(request: &ExternalAgentHarnessRequest) -> Result<PathBuf, String> {
-    let output_dir = request.output_dir.trim();
-    if output_dir.is_empty() {
-        return Err("External agent harness requires an output directory.".to_string());
-    }
-    Ok(PathBuf::from(output_dir))
-}
-
 /// Implements the seed worldbuilding operation for External agent.
 fn seed_worldbuilding(
     project_path: &str,
@@ -172,7 +198,6 @@ fn seed_worldbuilding(
             &json!({
                 "step": "seed_world_category",
                 "status": "completed",
-                "name": category.name,
                 "category_id": response.category.id,
             }),
         )?;
@@ -203,7 +228,6 @@ fn seed_worldbuilding(
             &json!({
                 "step": "seed_world_entry",
                 "status": "completed",
-                "name": entry.name,
                 "entry_id": response.entry.id,
             }),
         )?;
@@ -234,7 +258,6 @@ fn seed_stories(
                 "step": "create_story",
                 "status": "completed",
                 "story_id": response.story.id,
-                "name": story.name,
             }),
         )?;
 
@@ -258,7 +281,6 @@ fn seed_stories(
                 "status": "completed",
                 "story_id": response.story.id,
                 "document_id": saved.document_id,
-                "title": saved.title,
                 "word_count": saved.word_count,
             }),
         )?;
@@ -285,7 +307,6 @@ fn seed_stories(
                     "status": "completed",
                     "story_id": response.story.id,
                     "document_id": saved.document_id,
-                    "title": saved.title,
                     "word_count": saved.word_count,
                 }),
             )?;
@@ -317,7 +338,10 @@ fn run_workflows(
     output_root: &Path,
     trace_path: &Path,
     warnings: &mut Vec<String>,
-) -> Result<Vec<ExternalAgentWorkflowResult>, String> {
+    project_path: &str,
+    execution: Option<&RunnerExecution>,
+) -> Result<(Vec<ExternalAgentWorkflowResult>, Vec<RunTotals>), String> {
+    let mut child_totals = Vec::new();
     let workflows = if scenario.workflows.is_empty() {
         vec![WORKFLOW_LONG_FORM.to_string()]
     } else {
@@ -335,8 +359,8 @@ fn run_workflows(
                         "workflow": WORKFLOW_LONG_FORM,
                     }),
                 )?;
-                let long_form_result =
-                    run_long_form_generation_harness(LongFormGenerationRequest {
+                let long_form_result = run_with_execution(
+                    LongFormGenerationRequest {
                         scenario_path: None,
                         scenario: Some(long_form_scenario(scenario, request.max_words)),
                         output_dir: path_string(output_root.join("long-form")),
@@ -345,14 +369,22 @@ fn run_workflows(
                         resume: request.resume,
                         max_chapters: request.max_chapters,
                         max_words: request.max_words,
-                    })?;
+                    },
+                    execution.cloned(),
+                )?;
+                if long_form_result.mode
+                    != Some(execution.map_or(ExecutionMode::Synthetic, |options| options.mode))
+                {
+                    return Err("External generation returned an unverified execution mode.".into());
+                }
+                child_totals.push(long_form_result.totals);
+                warnings.extend(long_form_result.warnings);
                 append_trace(
                     trace_path,
                     &json!({
                         "step": "invoke_workflow",
-                        "status": "completed",
+                        "status": long_form_result.status,
                         "workflow": WORKFLOW_LONG_FORM,
-                        "artifact_path": long_form_result.outputs.run_report_path,
                     }),
                 )?;
                 results.push(ExternalAgentWorkflowResult {
@@ -368,7 +400,7 @@ fn run_workflows(
                 });
             }
             WORKFLOW_COLLECT_RESULTS => {
-                let workspace = read_workspace_from_trace_context(output_root)?;
+                let workspace = summarize_fixture(project_path)?;
                 results.push(ExternalAgentWorkflowResult {
                     workflow: WORKFLOW_COLLECT_RESULTS.to_string(),
                     status: "completed".to_string(),
@@ -393,7 +425,6 @@ fn run_workflows(
                         "step": "invoke_workflow",
                         "status": "skipped",
                         "workflow": other,
-                        "warning": warning,
                     }),
                 )?;
                 results.push(ExternalAgentWorkflowResult {
@@ -405,7 +436,7 @@ fn run_workflows(
             }
         }
     }
-    Ok(results)
+    Ok((results, child_totals))
 }
 
 /// Implements the long form scenario operation for External agent.
@@ -471,12 +502,8 @@ fn long_form_scenario(
     }
 }
 
-/// Implements the read workspace from trace context operation for External agent.
-fn read_workspace_from_trace_context(output_root: &Path) -> Result<String, String> {
-    let fixtures_root = output_root.join("fixtures");
-    let Some(project_path) = newest_project_dir(&fixtures_root)? else {
-        return Ok("No fixture project was available to summarize.".to_string());
-    };
+/// Summarize only the project created for this run, even if other agents share an output root.
+fn summarize_fixture(project_path: &str) -> Result<String, String> {
     let workspace = read_workspace(project_path)?;
     Ok(format!(
         "{} stories, {} documents, {} world entries",
@@ -484,22 +511,6 @@ fn read_workspace_from_trace_context(output_root: &Path) -> Result<String, Strin
         workspace.documents.len(),
         workspace.world_entries.len()
     ))
-}
-
-/// Implements the newest project dir operation for External agent.
-fn newest_project_dir(root: &Path) -> Result<Option<PathBuf>, String> {
-    if !root.exists() {
-        return Ok(None);
-    }
-    let mut dirs = Vec::new();
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entry.path().is_dir() {
-            dirs.push(entry.path());
-        }
-    }
-    dirs.sort();
-    Ok(dirs.pop())
 }
 
 /// Implements the normalize workflow operation for External agent.

@@ -8,7 +8,7 @@ use crate::models::ai_harness_assistant_chat::{
     AssistantLoadedDocument,
 };
 use crate::models::ai_harness_context_assembly::{ContextAssemblyRequest, ContextAssemblyResponse};
-use crate::models::context::{ContextAssemblyPlan, ContextItem};
+use crate::models::context::{ContextAssemblyPlan, OutputClass};
 use crate::models::context_pin_context_entries::ContextEntryCandidate;
 use crate::models::project_workspace::{ProjectDocumentContent, ProjectWorkspace};
 use crate::models::world_entry::WorldEntry;
@@ -83,7 +83,12 @@ pub fn assemble_assistant_context(
     workflow: &str,
 ) -> Result<AssistantContextAssembly, String> {
     let document = read_target_document(root, request)?;
-    let entries = read_world_entries(root)?;
+    let mut entries = match super::disclosure::pinned_world() {
+        Some(entries) => entries,
+        None => read_world_entries(root)?,
+    };
+    // Filter before relevance ranking so excluded sources cannot affect the prompt.
+    entries.retain(|entry| super::disclosure::permits("world-entry", &entry.id));
     let context_candidates =
         resolve_context_candidates(root, request, &entries, &document.content, question)?;
     let (context_plan, context_candidates) =
@@ -170,6 +175,7 @@ fn project_document_content_from_loaded(
     loaded_document: &AssistantLoadedDocument,
 ) -> ProjectDocumentContent {
     ProjectDocumentContent {
+        disk_version: None,
         story_id: loaded_document.story_id.clone(),
         document_id: loaded_document.document_id.clone(),
         title: loaded_document.title.clone(),
@@ -195,13 +201,17 @@ fn loaded_document_for_reference<'a>(
 }
 
 /// Implements the read target world entry operation for Context assembly.
-fn read_target_world_entry(root: &Path, entry_id: &str) -> Result<ProjectDocumentContent, String> {
+pub(crate) fn read_target_world_entry(
+    root: &Path,
+    entry_id: &str,
+) -> Result<ProjectDocumentContent, String> {
     let details = read_world_entry(ReadWorldEntryRequest {
         project_path: root.to_string_lossy().to_string(),
         entry_id: entry_id.to_string(),
     })?;
 
     Ok(ProjectDocumentContent {
+        disk_version: None,
         story_id: "world-entry".to_string(),
         document_id: details.entry.id,
         title: details.entry.name,
@@ -248,6 +258,9 @@ fn resolve_context_candidates(
     )?;
 
     for context_document in &request.context_documents {
+        if !super::disclosure::permits(&context_document.story_id, &context_document.document_id) {
+            return Err("scope_changed".into());
+        }
         let candidate = read_context_document_candidate(root, request, context_document)?;
         upsert_context_candidate(&mut candidates, candidate);
     }
@@ -366,7 +379,10 @@ fn upsert_context_candidate(
         .iter_mut()
         .find(|existing| existing.item_type == candidate.item_type && existing.id == candidate.id)
     {
-        *existing = candidate;
+        // A weaker duplicate may not demote a pin into an optional suggestion.
+        if !super::budget::required(existing) || super::budget::required(&candidate) {
+            *existing = candidate;
+        }
         return;
     }
 
@@ -380,45 +396,16 @@ fn build_context_plan(
     context_limit: usize,
     workflow: &str,
 ) -> (ContextAssemblyPlan, Vec<ContextEntryCandidate>) {
-    let mut included = Vec::new();
-    let mut prompt_candidates = Vec::new();
-    let mut used_tokens = estimate_tokens(&document.content);
-
-    for candidate in candidates {
-        used_tokens += estimate_tokens(&candidate.content);
-        included.push(context_item_from_candidate(candidate));
-        prompt_candidates.push(candidate.clone());
-    }
-
-    (
-        ContextAssemblyPlan {
-            id: format!("context_plan_{}_{}", document.document_id, workflow),
-            workflow: workflow.to_string(),
-            included,
-            excluded: Vec::new(),
-            truncated: Vec::new(),
-            estimated_input_tokens: used_tokens,
-            limit: context_limit,
-        },
-        prompt_candidates,
+    let class =
+        if workflow == "continuity_audit" { OutputClass::Analysis } else { OutputClass::Chat };
+    super::budget::pack_candidates(
+        &document.document_id,
+        workflow,
+        document.content.len(),
+        candidates,
+        context_limit,
+        class,
     )
-}
-
-/// Implements the context item from candidate operation for Context assembly.
-fn context_item_from_candidate(candidate: &ContextEntryCandidate) -> ContextItem {
-    ContextItem {
-        item_type: candidate.item_type.clone(),
-        id: candidate.id.clone(),
-        title: candidate.title.clone(),
-        content: candidate.content.clone(),
-        reason: candidate.reason.clone(),
-        priority: candidate.priority,
-    }
-}
-
-/// Implements the estimate tokens operation for Context assembly.
-fn estimate_tokens(content: &str) -> usize {
-    content.len() / 4 + 1
 }
 
 /// Implements the prompt document text operation for Context assembly.

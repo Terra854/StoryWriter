@@ -42,5 +42,6 @@ fn cli_entrypoint_compares_quality_regression_reports() {
     })
     .expect("compare");
 
+    assert_eq!(result.status,"incompatible");
     assert!(result.continuity_delta > 0);
 }

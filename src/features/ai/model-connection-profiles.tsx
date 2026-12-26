@@ -48,6 +48,22 @@ interface ModelConnectionProfilesViewProps {
  */
 type ProfileFormMode = 'new' | 'edit';
 
+/** Show migration failures alongside connection status, even when a test succeeded. */
+function credentialStatus(profile: ModelProfile): string {
+  switch (profile.credential_storage) {
+    case 'native':
+      return 'API key saved securely on this device';
+    case 'session':
+      return 'API key available for this session only';
+    case 'migration_pending':
+      return 'API key migration incomplete. Unlock secure storage or enter an API key for this session.';
+    case 'unavailable':
+      return 'API key storage unavailable. Unlock secure storage or enter an API key for this session.';
+    default:
+      return profile.has_credential ? 'API key configured' : 'No API key configured';
+  }
+}
+
 /**
  * Renders or coordinates Model Connection Profiles View for the Model connection profiles UI
  * flow.
@@ -70,7 +86,23 @@ export function ModelConnectionProfilesView({
   const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
   const [pendingDeleteProfile, setPendingDeleteProfile] = useState<ModelProfile | null>(null);
   const formOpen = formMode !== null;
-  const canSave = modelProfileCanBeSaved(draft) && !loading;
+  const edited = profiles.find((profile) => profile.id === draft.id);
+  const pendingMigration = edited?.credential_storage === 'migration_pending';
+  const changedTarget =
+    edited &&
+    (normalizeModelProfileDraft(draft).model_service_address !==
+      edited.model_service_address.replace(/\/+$/, '') ||
+      draft.model_name.trim() !== edited.model_name);
+  const requiresNewKeyChoice =
+    (edited?.has_credential || edited?.credential_storage === 'unavailable') &&
+    draft.credentialAction === 'keep' &&
+    changedTarget;
+  const canSave =
+    modelProfileCanBeSaved(draft) &&
+    !loading &&
+    !requiresNewKeyChoice &&
+    (!pendingMigration ||
+      (draft.credentialAction === 'replace' && draft.sessionOnly && !changedTarget));
   const feedbackMessage = error?.trim() || status?.trim() || testResult?.message?.trim() || null;
   const feedbackClassName = error ? 'world-entry-error' : 'model-profile-status';
   const pendingDeleteProfileConfirmation = pendingDeleteProfile
@@ -138,7 +170,19 @@ export function ModelConnectionProfilesView({
     if (!canSave || saving) return;
     setSaving(true);
     try {
-      await onSave(normalizeModelProfileDraft(draft));
+      const submission = normalizeModelProfileDraft(
+        pendingMigration && edited
+          ? {
+              ...draftFromProfile(edited),
+              credentialAction: 'replace',
+              sessionOnly: true,
+              api_key: draft.api_key,
+            }
+          : draft,
+      );
+      // Never retain the password across a failed save or a later endpoint change.
+      updateDraft({ api_key: null });
+      await onSave(submission);
       closeProfileForm();
     } catch {
       // Parent state owns the visible save error; keep the editor open for correction.
@@ -186,6 +230,17 @@ export function ModelConnectionProfilesView({
                   <span className="model-profile-capabilities">
                     {modelCapabilitySummary(profile)}
                   </span>
+                  <span>{credentialStatus(profile)}</span>
+                  {profile.capability_notes?.length > 0 && (
+                    <details className="model-profile-warning-details">
+                      <summary>Capability evidence</summary>
+                      <ul>
+                        {profile.capability_notes.map((note, index) => (
+                          <li key={index}>{note}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
                   {warningReasons.length > 0 && (
                     <details className="model-profile-warning-details">
                       <summary>
@@ -264,6 +319,10 @@ export function ModelConnectionProfilesView({
             </header>
 
             <div className="modal-body model-profile-form">
+              {error && <p role="alert">{error}</p>}
+              {pendingMigration && (
+                <p>Until you unlock secure storage, you can only change the API key for this session.</p>
+              )}
               <section className="model-profile-form-section">
                 <header>
                   <h3>Connection</h3>
@@ -285,7 +344,7 @@ export function ModelConnectionProfilesView({
                       aria-label="Endpoint URL"
                       value={draft.model_service_address}
                       onChange={(event) =>
-                        updateDraft({ model_service_address: event.target.value })
+                        updateDraft({ model_service_address: event.target.value, api_key: null })
                       }
                       placeholder="http://localhost:1234/v1"
                     />
@@ -295,7 +354,9 @@ export function ModelConnectionProfilesView({
                     <input
                       aria-label="Model name"
                       value={draft.model_name}
-                      onChange={(event) => updateDraft({ model_name: event.target.value })}
+                      onChange={(event) =>
+                        updateDraft({ model_name: event.target.value, api_key: null })
+                      }
                       placeholder="local-model"
                     />
                   </label>
@@ -312,14 +373,56 @@ export function ModelConnectionProfilesView({
                   </label>
                   <label>
                     <span>API key</span>
-                    <input
+                    <select
                       aria-label="API key"
-                      type="password"
-                      value={draft.api_key ?? ''}
-                      onChange={(event) => updateDraft({ api_key: event.target.value })}
-                      placeholder="Optional"
-                    />
+                      value={draft.credentialAction}
+                      onChange={(event) =>
+                        updateDraft({
+                          credentialAction: event.target
+                            .value as ModelProfileDraft['credentialAction'],
+                          api_key: null,
+                          sessionOnly: pendingMigration,
+                        })
+                      }
+                    >
+                      <option value="keep">
+                        {edited?.has_credential ? 'Keep saved API key' : 'No API key'}
+                      </option>
+                      <option value="replace">Enter a new API key</option>
+                      {edited && !pendingMigration && (
+                        <option value="clear">Remove saved API key</option>
+                      )}
+                    </select>
                   </label>
+                  {requiresNewKeyChoice && (
+                    <p role="alert">
+                      The destination changed. Enter a new API key or remove the saved API key before
+                      saving.
+                    </p>
+                  )}
+                  {draft.credentialAction === 'replace' && (
+                    <>
+                      <label>
+                        <span>New API key</span>
+                        <input
+                          aria-label="New API key"
+                          type="password"
+                          autoComplete="new-password"
+                          value={draft.api_key ?? ''}
+                          onChange={(event) => updateDraft({ api_key: event.target.value })}
+                        />
+                      </label>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={!!draft.sessionOnly}
+                          disabled={pendingMigration}
+                          onChange={(event) => updateDraft({ sessionOnly: event.target.checked })}
+                        />
+                        Use for this session only
+                      </label>
+                    </>
+                  )}
                 </div>
               </section>
 
@@ -444,7 +547,7 @@ export function ModelConnectionProfilesView({
                 disabled={!canSave || saving}
                 onClick={() => void saveDraft()}
               >
-                Save profile
+                {pendingMigration ? 'Use API key for this session' : 'Save profile'}
               </button>
             </footer>
           </section>

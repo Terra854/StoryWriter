@@ -44,8 +44,9 @@ fn service_compares_run_reports_and_flags_quality_regressions() {
     })
     .expect("comparison");
 
-    assert_eq!(comparison.status, "regressed");
+    // Different planted contradictions must never declare an improvement or regression.
+    assert_eq!(comparison.status, "incompatible");
     assert!(comparison.continuity_delta > 0);
-    assert!(comparison.regressions.iter().any(|regression| regression.dimension == "continuity"));
+    assert!(comparison.regressions.is_empty());
     assert!(comparison.report_path.as_ref().is_some_and(|path| Path::new(path).exists()));
 }

@@ -98,6 +98,10 @@ pub fn remember_project(
     let app_data_dir = app_data_dir.as_ref();
     fs::create_dir_all(app_data_dir).map_err(|error| error.to_string())?;
 
+    // Opening a generated fixture must never promote it into an author's recent projects.
+    if manifest.is_test_artifact {
+        return remove_recent_project(app_data_dir, root_path);
+    }
     let root_path_ref = root_path.as_ref();
     let (word_count, story_count) = project_stats_for_root(root_path_ref, manifest);
     let root_path = root_path_ref.to_string_lossy().to_string();

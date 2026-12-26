@@ -61,8 +61,6 @@ const MAX_PRIOR_CONVERSATION_TURN_CHARS: usize = 1_200;
 const MIN_BROAD_REWRITE_COVERAGE_RATIO: f32 = 0.25;
 /// Defines the MAX BROAD REWRITE COVERAGE REPAIR ATTEMPTS constant used by Assistant chat.
 const MAX_BROAD_REWRITE_COVERAGE_REPAIR_ATTEMPTS: usize = 2;
-/// Defines the MAX SEMANTIC REWRITE REPAIR ATTEMPTS constant used by Assistant chat.
-const MAX_SEMANTIC_REWRITE_REPAIR_ATTEMPTS: usize = 1;
 /// Defines the MIN BROAD REWRITE LENGTH RATIO PERCENT constant used by Assistant chat.
 const MIN_BROAD_REWRITE_LENGTH_RATIO_PERCENT: usize = 80;
 /// Defines the MIN BROAD REWRITE DIALOGUE RATIO PERCENT constant used by Assistant chat.
@@ -169,6 +167,9 @@ impl AssistantProgressReporter {
 
     /// Forwards a progress event when the caller supplied an emitter callback.
     fn emit_event(&self, event: AssistantChatProgressEvent) {
+        if super::operations::progress(&event) {
+            return;
+        }
         if let Some(emit) = &self.emit {
             emit(event);
         }
@@ -236,6 +237,13 @@ pub async fn ask_assistant_chat_with_progress(
     let question =
         required_text(&request.question, "Ask a question before sending it to the assistant.")?;
     let sampling_mode = assistant_sampling_mode(request.sampling_mode.as_deref());
+    // Legacy single-response tests explicitly model one pass. Never peek at future
+    // fixture content to decide whether a real or replayed workflow needs repair.
+    let repair_limit = if request.model_response.is_some() && request.model_responses.is_empty() {
+        1
+    } else {
+        MAX_ASSISTANT_MODEL_PASSES
+    };
     let mut mock_responses = request.model_responses.clone();
     if mock_responses.is_empty() {
         if let Some(model_response) = request.model_response.clone() {
@@ -247,36 +255,25 @@ pub async fn ask_assistant_chat_with_progress(
         .as_ref()
         .map(|profile| profile.context_limit)
         .unwrap_or(DEFAULT_CONTEXT_LIMIT);
-    if should_use_decomposed_broad_rewrite(
-        &question,
-        sampling_mode,
-        &mock_responses,
-        model_profile.as_ref(),
-    ) {
+    if should_use_decomposed_broad_rewrite(&question, sampling_mode, model_profile.as_ref()) {
         return run_decomposed_broad_rewrite(DecomposedRewriteInput {
             root,
             request,
             question,
             context_limit,
             model_profile: model_profile.as_ref(),
-            mock_responses,
             progress,
         })
         .await;
     }
-    if should_use_semantic_broad_markdown_rewrite(
-        &question,
-        sampling_mode,
-        &mock_responses,
-        model_profile.as_ref(),
-    ) {
+    if should_use_semantic_broad_markdown_rewrite(&question, sampling_mode, model_profile.as_ref())
+    {
         return run_semantic_broad_markdown_rewrite(
             root,
             request,
             question,
             context_limit,
             model_profile.as_ref(),
-            mock_responses,
             progress,
             sampling_mode,
         )
@@ -289,6 +286,7 @@ pub async fn ask_assistant_chat_with_progress(
     let mut coverage_repair_attempts = 0;
 
     for pass_index in 0..MAX_ASSISTANT_MODEL_PASSES {
+        super::operations::checkpoint()?;
         let pass_number = pass_index + 1;
         progress.note(
             WORKFLOW,
@@ -313,6 +311,32 @@ pub async fn ask_assistant_chat_with_progress(
             edit_repair_instruction.as_deref(),
             sampling_mode,
         );
+        // A document-wide edit can start directly and still exceed the approved window
+        // after rendering. Split only before the first dispatch and with profile permission.
+        if pass_index == 0
+            && sampling_mode == AssistantSamplingMode::Drafting
+            && question_requests_document_wide_edit(&question)
+            && model_profile.as_ref().is_some_and(profile_uses_large_task_decomposition)
+        {
+            let budget = prepared_request
+                .context_plan
+                .budget
+                .as_ref()
+                .ok_or("budget_exceeded: unknown fit")?;
+            if super::large_task_routing::route_by_budget(budget, true)?
+                == super::large_task_routing::LargeTaskRouteMode::Decomposed
+            {
+                return run_decomposed_broad_rewrite(DecomposedRewriteInput {
+                    root,
+                    request: working_request,
+                    question,
+                    context_limit,
+                    model_profile: model_profile.as_ref(),
+                    progress,
+                })
+                .await;
+            }
+        }
         let pass_task = progress.start_task(
             WORKFLOW,
             "model_pass",
@@ -377,7 +401,7 @@ pub async fn ask_assistant_chat_with_progress(
                 Err(error)
                     if can_request_model_repair(
                         pass_index,
-                        MAX_ASSISTANT_MODEL_PASSES,
+                        repair_limit,
                         &mock_responses,
                         model_profile.as_ref(),
                     ) =>
@@ -423,13 +447,15 @@ pub async fn ask_assistant_chat_with_progress(
                 }
             }
         }
-        let interpretation = interpret_assistant_chat_response(&raw_response)?;
-        write_response_recovery_trace(root, &raw_response, &interpretation);
+        let mut interpretation = interpret_assistant_chat_response(&raw_response)?;
+        if let Err(reason) = write_response_recovery_trace(root, &raw_response, &interpretation) {
+            interpretation.response.warnings.push(reason);
+        }
         let schema_error = assistant_strict_schema_error(&raw_response, &interpretation);
         if let Some(schema_error) = schema_error.as_ref() {
             if can_request_model_repair(
                 pass_index,
-                MAX_ASSISTANT_MODEL_PASSES,
+                repair_limit,
                 &mock_responses,
                 model_profile.as_ref(),
             ) {
@@ -503,7 +529,7 @@ pub async fn ask_assistant_chat_with_progress(
             && !response_looks_like_clarifying_question(&parsed_response.user_visible_text)
             && can_request_model_repair(
                 pass_index,
-                MAX_ASSISTANT_MODEL_PASSES,
+                repair_limit,
                 &mock_responses,
                 model_profile.as_ref(),
             )
@@ -548,7 +574,7 @@ pub async fn ask_assistant_chat_with_progress(
                 && coverage_repair_attempts < MAX_BROAD_REWRITE_COVERAGE_REPAIR_ATTEMPTS
                 && can_request_model_repair(
                     pass_index,
-                    MAX_ASSISTANT_MODEL_PASSES,
+                    repair_limit,
                     &mock_responses,
                     model_profile.as_ref(),
                 )
@@ -591,7 +617,7 @@ pub async fn ask_assistant_chat_with_progress(
             && staged_edit.is_none()
             && can_request_model_repair(
                 pass_index,
-                MAX_ASSISTANT_MODEL_PASSES,
+                repair_limit,
                 &mock_responses,
                 model_profile.as_ref(),
             )
@@ -662,13 +688,11 @@ async fn run_semantic_broad_markdown_rewrite(
     question: String,
     context_limit: usize,
     model_profile: Option<&ModelProfile>,
-    mock_responses: Vec<String>,
     progress: AssistantProgressReporter,
     sampling_mode: AssistantSamplingMode,
 ) -> Result<AssistantChatResponse, String> {
     let mut working_request = request;
     let mut retrieval_steps = Vec::new();
-    let mut mock_index = 0;
     let mut model_pass_count = 0;
     let mut assembly =
         assemble_assistant_context(root, &working_request, &question, context_limit, WORKFLOW)?;
@@ -682,8 +706,6 @@ async fn run_semantic_broad_markdown_rewrite(
     );
     let contract_raw = semantic_model_response_for_step(
         &mut model_pass_count,
-        &mut mock_index,
-        &mock_responses,
         model_profile,
         &contract_prepared_request,
         ChatCompletionOptions::rewrite_planning(),
@@ -730,7 +752,6 @@ async fn run_semantic_broad_markdown_rewrite(
 
     let mut edit_repair_instruction: Option<String> = None;
     let mut edit_repair_warning: Option<&'static str> = None;
-    let mut semantic_repair_attempts = 0;
 
     for _ in 0..MAX_ASSISTANT_MODEL_PASSES {
         assembly =
@@ -751,12 +772,11 @@ async fn run_semantic_broad_markdown_rewrite(
         );
         let raw_response = semantic_model_response_for_step(
             &mut model_pass_count,
-            &mut mock_index,
-            &mock_responses,
             model_profile,
             &prepared_request,
             model_profile.map(ChatCompletionOptions::broad_markdown_rewrite).unwrap_or(
                 ChatCompletionOptions {
+                    output_class: crate::models::context::OutputClass::Prose,
                     temperature: 0.45,
                     top_p: Some(0.85),
                     seed: None,
@@ -785,8 +805,7 @@ async fn run_semantic_broad_markdown_rewrite(
                 &assembly.active_document.story_id,
                 &assembly.active_document.document_id,
             );
-            let should_continue = added_count > 0
-                && can_request_semantic_followup(mock_index, &mock_responses, model_profile);
+            let should_continue = added_count > 0 && model_profile.is_some();
             if let Some(mut retrieval_step) = retrieval_step {
                 retrieval_step.continued = should_continue;
                 retrieval_steps.push(retrieval_step);
@@ -802,7 +821,7 @@ async fn run_semantic_broad_markdown_rewrite(
                 continue;
             }
 
-            if can_request_semantic_followup(mock_index, &mock_responses, model_profile) {
+            if model_profile.is_some() {
                 edit_repair_instruction = Some(assistant_document_markdown_repair_instruction(
                     "The response was JSON without a usable context request or complete revised Markdown.",
                 ));
@@ -834,9 +853,7 @@ async fn run_semantic_broad_markdown_rewrite(
             &question,
         ) {
             Ok(result) => result,
-            Err(error)
-                if can_request_semantic_followup(mock_index, &mock_responses, model_profile) =>
-            {
+            Err(error) if model_profile.is_some() => {
                 edit_repair_instruction =
                     Some(assistant_document_markdown_repair_instruction(&error));
                 edit_repair_warning =
@@ -858,115 +875,22 @@ async fn run_semantic_broad_markdown_rewrite(
                 ));
             }
         };
-        let mut validation_concerns = Vec::new();
-
-        if let Some(source_trace_failure) =
-            semantic_source_trace_failure(&contract_response, &staged_edit.replacement_text)
-        {
-            if can_request_semantic_repair(
-                semantic_repair_attempts,
-                mock_index,
-                &mock_responses,
-                model_profile,
-            ) {
-                semantic_repair_attempts += 1;
-                edit_repair_instruction =
-                    Some(semantic_rewrite_repair_instruction(&source_trace_failure));
-                edit_repair_warning =
-                    Some("Requested semantic rewrite repair after source trace validation failed.");
-                progress.note(
-                    WORKFLOW,
-                    "semantic_repair",
-                    "Requesting source trace repair",
-                    model_pass_count,
-                    Some(source_trace_failure),
-                );
-                continue;
-            }
-
-            validation_concerns.push(source_trace_failure);
-        }
-        if let Some(relationship_failure) =
-            semantic_relationship_obligation_failure(&question, &staged_edit.replacement_text)
-        {
-            if can_request_semantic_repair(
-                semantic_repair_attempts,
-                mock_index,
-                &mock_responses,
-                model_profile,
-            ) {
-                semantic_repair_attempts += 1;
-                edit_repair_instruction =
-                    Some(semantic_rewrite_repair_instruction(&relationship_failure));
-                edit_repair_warning =
-                    Some("Requested semantic rewrite repair after relationship validation failed.");
-                progress.note(
-                    WORKFLOW,
-                    "semantic_repair",
-                    "Requesting relationship repair",
-                    model_pass_count,
-                    Some(relationship_failure),
-                );
-                continue;
-            }
-
-            validation_concerns.push(relationship_failure);
-        }
-        if let Some(relationship_trace_failure) =
-            semantic_relationship_trace_failure(&question, &staged_edit.replacement_text)
-        {
-            if can_request_semantic_repair(
-                semantic_repair_attempts,
-                mock_index,
-                &mock_responses,
-                model_profile,
-            ) {
-                semantic_repair_attempts += 1;
-                edit_repair_instruction =
-                    Some(semantic_rewrite_repair_instruction(&relationship_trace_failure));
-                edit_repair_warning = Some(
-                    "Requested semantic rewrite repair after relationship trace validation failed.",
-                );
-                progress.note(
-                    WORKFLOW,
-                    "semantic_repair",
-                    "Requesting relationship trace repair",
-                    model_pass_count,
-                    Some(relationship_trace_failure),
-                );
-                continue;
-            }
-
-            validation_concerns.push(relationship_trace_failure);
-        }
-        if let Some(static_quality_failure) = static_quality_validation_failure(
-            &assembly.document.content,
-            &staged_edit.replacement_text,
-            &question,
-        ) {
-            if can_request_semantic_repair(
-                semantic_repair_attempts,
-                mock_index,
-                &mock_responses,
-                model_profile,
-            ) {
-                semantic_repair_attempts += 1;
-                edit_repair_instruction =
-                    Some(prose_quality_repair_instruction(&static_quality_failure));
-                edit_repair_warning =
-                    Some("Requested prose-quality rewrite repair after local validation failed.");
-                progress.note(
-                    WORKFLOW,
-                    "quality_repair",
-                    "Requesting prose-quality repair",
-                    model_pass_count,
-                    Some(static_quality_failure),
-                );
-                continue;
-            }
-
-            validation_concerns.push(static_quality_failure);
-        }
+        // A name, keyword or dialogue count cannot tell us the author's intent. Keep
+        // every observation local and preserve the first structurally complete draft.
+        let validation_concerns = [
+            semantic_source_trace_failure(&contract_response, &staged_edit.replacement_text),
+            semantic_relationship_obligation_failure(&question, &staged_edit.replacement_text),
+            semantic_relationship_trace_failure(&question, &staged_edit.replacement_text),
+            static_quality_validation_failure(
+                &assembly.document.content,
+                &staged_edit.replacement_text,
+                &question,
+            ),
+            polish_note(&assembly.document.content, &staged_edit.replacement_text, &question),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
         if let Some(warning) = edit_repair_warning {
             parsed_response.warnings.push(warning.to_string());
         }
@@ -1003,8 +927,6 @@ async fn run_semantic_broad_markdown_rewrite(
 #[allow(clippy::too_many_arguments)]
 async fn semantic_model_response_for_step(
     model_pass_count: &mut usize,
-    mock_index: &mut usize,
-    mock_responses: &[String],
     model_profile: Option<&ModelProfile>,
     prepared_request: &AssistantPreparedRequest,
     options: ChatCompletionOptions,
@@ -1023,24 +945,23 @@ async fn semantic_model_response_for_step(
         pass_number,
         None,
     );
-    if let Some(mock) = mock_responses.get(*mock_index) {
-        *mock_index += 1;
-        progress_task.complete("Fixture response loaded.");
-        return Ok(mock.clone());
-    }
-
+    super::operations::checkpoint()?;
     let Some(profile) = model_profile else {
         let error = "A model profile is required for semantic broad rewrites.".to_string();
         progress_task.fail(error.clone());
         return Err(error);
     };
 
-    match send_chat_completion_with_options_and_timeout_detailed(
-        profile,
-        &prepared_request.messages,
-        options,
-        Duration::from_secs(ASSISTANT_BROAD_REWRITE_TIMEOUT_SECS),
-        timeout_message,
+    match super::model_client::phase(
+        task,
+        None,
+        send_chat_completion_with_options_and_timeout_detailed(
+            profile,
+            &prepared_request.messages,
+            options,
+            Duration::from_secs(ASSISTANT_BROAD_REWRITE_TIMEOUT_SECS),
+            timeout_message,
+        ),
     )
     .await
     {
@@ -1061,6 +982,9 @@ fn assistant_model_profile_for_request(
     request: &AssistantChatRequest,
     has_mock_response: bool,
 ) -> Result<Option<ModelProfile>, String> {
+    if let Some(pinned) = super::model_client::pinned_profile() {
+        return Ok(Some(pinned));
+    }
     if let Some(profile_id) = request
         .model_profile_id
         .as_deref()
@@ -1152,7 +1076,7 @@ fn build_prepared_request(
     active_document: AssistantActiveDocument,
     document_catalog: Vec<AssistantAvailableDocument>,
     mut context_plan: ContextAssemblyPlan,
-    context_candidates: Vec<ContextEntryCandidate>,
+    mut context_candidates: Vec<ContextEntryCandidate>,
     question: &str,
     conversation_turns: &[AssistantConversationTurn],
     context_limit: usize,
@@ -1163,20 +1087,6 @@ fn build_prepared_request(
 ) -> AssistantPreparedRequest {
     let instruction_pack = instruction_pack_for_workflow(WORKFLOW)
         .expect("assistant chat instruction pack must exist");
-    let context_block = context_candidates
-        .iter()
-        .map(|candidate| {
-            format!(
-                "- [{} / {}] {}: {} ({})",
-                candidate.source,
-                candidate.inclusion,
-                candidate.title,
-                candidate.content,
-                candidate.reason
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     let catalog_block = document_catalog
         .iter()
         .map(|document| {
@@ -1194,76 +1104,91 @@ fn build_prepared_request(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let mut user_content = format!(
+    let render = |context_block: &str| {
+        let mut user_content = format!(
         "Question:\n{question}\n\nAssistant mode:\n{}\n\nEdit action policy:\n{}\n\nActive document title:\n{}\n\nActive document text (edit ranges count only this text):\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
         sampling_mode.label(),
         sampling_mode.edit_action_policy(),
         active_document.title,
         active_document.excerpt,
-        if context_block.is_empty() { "None".to_string() } else { context_block },
-        if catalog_block.is_empty() { "None".to_string() } else { catalog_block }
+        context_block,
+        if catalog_block.is_empty() { "None" } else { &catalog_block }
     );
-    if sampling_mode == AssistantSamplingMode::Drafting && question_requests_document_edit(question)
-    {
-        user_content.push_str("\n\nActive document edit scope:\n");
-        user_content.push_str(
+        if sampling_mode == AssistantSamplingMode::Drafting
+            && question_requests_document_edit(question)
+        {
+            user_content.push_str("\n\nActive document edit scope:\n");
+            user_content.push_str(
             "This normal Assistant drafting-mode edit request is scoped to the full active document. Inspect the entire active document and decide which passages need changes. Do not treat the opening, first scene, or first matching passage as representative of the whole document.",
         );
-        user_content.push_str(
+            user_content.push_str(
             " Return a complete revised Markdown document when the requested edit should be applied across the active document. Use assistant_chat JSON only for context requests, clarifying questions, or narrow staged edits where complete-document replacement would be disproportionate. The model decides which parts of the full active document need edits; the app does not pre-limit the edit to a local span.",
         );
-    }
-    if sampling_mode == AssistantSamplingMode::Drafting && question_requests_polish_edit(question) {
-        user_content.push_str("\n\nConservative polish requirements:\n");
-        user_content.push_str(
+        }
+        if sampling_mode == AssistantSamplingMode::Drafting
+            && question_requests_polish_edit(question)
+        {
+            user_content.push_str("\n\nConservative polish requirements:\n");
+            user_content.push_str(
             "Preserve the author's voice, cadence, tense, POV, story events, paragraph boundaries, paragraph order, standalone beat lines, Markdown structure, and existing formatting while performing a real editorial pass across the whole active document. Improve clarity, rhythm, grammar, repetition, continuity, or awkward phrasing wherever the edit is genuinely better in the beginning, middle, and end.",
         );
-        user_content.push_str(
+            user_content.push_str(
             " On a long document, changing only one or two incidental phrases is incomplete unless the prose is already publication-clean. Prefer small local fixes over wholesale style replacement. Do not perform thesaurus substitution. Avoid inflated diction, formal/corporate wording, ornamental synonyms, unnecessary intensifiers, tense drift, and added Markdown emphasis. Leaving an already-good sentence unchanged is correct; skipping the rest of the document is not.",
         );
-        user_content.push_str(
+            user_content.push_str(
             " Preserve unusual phrasing, repeated motifs, identity/personhood wording, pronoun concepts, and concept words unless they are clearly erroneous in context; do not remove, quote-wrap, synonym-replace, merge adjacent paragraphs, or delete short beat paragraphs merely because they look unconventional.",
         );
-    }
-    if question_requests_broad_story_edit(question) {
-        let story_function_ledger = story_function_ledger_block(&active_document.excerpt);
-        user_content.push_str("\n\nMajor rewrite coverage requirement:\n");
-        user_content.push_str(
+        }
+        if question_requests_broad_story_edit(question) {
+            let story_function_ledger = story_function_ledger_block(&active_document.excerpt);
+            user_content.push_str("\n\nMajor rewrite coverage requirement:\n");
+            user_content.push_str(
             "This request appears to change the story premise or chapter structure. Do not return only representative examples or a few isolated tweaks. The final broad rewrite response must be one complete revised Markdown document that applies the requested edit throughout the active manuscript.",
         );
-        user_content.push_str(
+            user_content.push_str(
             " Rewrite or remove active-document facts, character appearances, relationships, dialogue, motivations, and scene beats that contradict the requested edit. Do not keep an incompatible old-canon scene and merely add explanatory wording around it.",
         );
-        user_content.push_str(
+            user_content.push_str(
             " Preserve compatible scene purpose, plot pressure, and emotional consequences, but reassign, polish, or rebuild them as needed so the revised manuscript consistently satisfies the request from beginning to end.",
         );
-        user_content.push_str(
+            user_content.push_str(
             " Return plain Markdown for the final revised document. Use assistant_chat JSON only if you need to request specific context documents before writing the revision.",
         );
-        user_content.push_str("\n\nOriginal story function ledger:\n");
-        user_content.push_str(&story_function_ledger);
-        user_content.push_str(
+            user_content.push_str("\n\nOriginal story function ledger:\n");
+            user_content.push_str(&story_function_ledger);
+            user_content.push_str(
             "\nUse this ledger as a preservation checklist. The revised manuscript may transform each section, but it must preserve or replace compatible setup, conflict, reversal, relationship beat, payoff, dialogue function, and ending function unless the writer explicitly asked to remove or condense them.",
         );
-    }
-    if let Some(contract) = semantic_contract.map(str::trim).filter(|contract| !contract.is_empty())
-    {
-        user_content.push_str("\n\nSemantic rewrite contract:\n");
-        user_content.push_str(contract);
-        user_content.push_str("\n\nIf the semantic rewrite contract lists source elements requiring trace, the final manuscript must visibly include each exact listed source element as a compatible trace of the requested new premise. Do not make those source elements independent actors if the contract forbids that, and do not replace them with unrelated generic categories.");
-    }
-    if let Some(instruction) = edit_repair_instruction {
-        user_content.push_str("\n\nCorrection required:\n");
-        user_content.push_str(instruction);
-    }
+        }
+        if let Some(contract) =
+            semantic_contract.map(str::trim).filter(|contract| !contract.is_empty())
+        {
+            user_content.push_str("\n\nSemantic rewrite contract:\n");
+            user_content.push_str(contract);
+            user_content.push_str("\n\nIf the semantic rewrite contract lists source elements requiring trace, the final manuscript must visibly include each exact listed source element as a compatible trace of the requested new premise. Do not make those source elements independent actors if the contract forbids that, and do not replace them with unrelated generic categories.");
+        }
+        if let Some(instruction) = edit_repair_instruction {
+            user_content.push_str("\n\nCorrection required:\n");
+            user_content.push_str(instruction);
+        }
+        user_content
+    };
     let mut messages = vec![AssistantModelMessage {
         role: "system".to_string(),
         content: instruction_pack.system_prompt,
     }];
     messages.extend(selected_conversation_messages(conversation_turns, context_limit));
-    messages.push(AssistantModelMessage { role: "user".to_string(), content: user_content });
-    context_plan.estimated_input_tokens =
-        messages.iter().map(|message| estimate_tokens(&message.content)).sum();
+    let options =
+        model_profile.map(|p| assistant_chat_completion_options(p, sampling_mode, question));
+    let class = options.map_or(crate::models::context::OutputClass::Chat, |o| o.output_class);
+    super::budget::fit_rendered(
+        &mut context_plan,
+        &mut messages,
+        &mut context_candidates,
+        class,
+        options.and_then(|o| o.max_tokens),
+        render,
+    );
 
     AssistantPreparedRequest {
         workflow: WORKFLOW.to_string(),
@@ -1288,27 +1213,34 @@ fn build_semantic_contract_prepared_request(
     model_profile: Option<&ModelProfile>,
 ) -> AssistantPreparedRequest {
     let document_catalog = build_document_catalog(&assembly.workspace);
-    let context_block = context_candidates_block(&assembly.context_candidates);
+    let mut candidates = assembly.context_candidates.clone();
     let catalog_block = document_catalog_block(&document_catalog);
     let story_function_ledger = story_function_ledger_block(&assembly.document.content);
-    let user_content = format!(
+    let render = |context_block: &str| {
+        format!(
         "Question:\n{question}\n\nActive document title:\n{}\n\nComplete active document text:\n{}\n\nOriginal story function ledger:\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
         assembly.active_document.title,
         assembly.document.content,
         story_function_ledger,
-        if context_block.is_empty() { "None".to_string() } else { context_block },
-        if catalog_block.is_empty() { "None".to_string() } else { catalog_block },
-    );
+        context_block,
+        if catalog_block.is_empty() { "None" } else { &catalog_block },
+    )
+    };
     let mut messages = vec![AssistantModelMessage {
         role: "system".to_string(),
         content: SEMANTIC_REWRITE_CONTRACT_PROMPT.trim().to_string(),
     }];
     messages.extend(selected_conversation_messages(conversation_turns, context_limit));
-    messages.push(AssistantModelMessage { role: "user".to_string(), content: user_content });
     let mut context_plan = assembly.context_plan.clone();
     context_plan.workflow = SEMANTIC_REWRITE_CONTRACT_WORKFLOW.to_string();
-    context_plan.estimated_input_tokens =
-        messages.iter().map(|message| estimate_tokens(&message.content)).sum();
+    super::budget::fit_rendered(
+        &mut context_plan,
+        &mut messages,
+        &mut candidates,
+        crate::models::context::OutputClass::Analysis,
+        ChatCompletionOptions::rewrite_planning().max_tokens,
+        render,
+    );
 
     AssistantPreparedRequest {
         workflow: SEMANTIC_REWRITE_CONTRACT_WORKFLOW.to_string(),
@@ -1319,7 +1251,7 @@ fn build_semantic_contract_prepared_request(
         active_document: assembly.active_document.clone(),
         document_catalog,
         context_plan,
-        context_candidates: assembly.context_candidates.clone(),
+        context_candidates: candidates,
         messages,
     }
 }
@@ -1368,6 +1300,7 @@ fn parse_semantic_structured_response(
     Ok(response)
 }
 
+/// Render the accepted planning constraints for subsequent rewrite phases.
 pub(crate) fn semantic_contract_block(response: &StructuredResponse) -> String {
     let metadata = &response.metadata;
     let mut rows = Vec::new();
@@ -1812,7 +1745,7 @@ fn semantic_source_trace_failure(
     }
 
     Some(format!(
-        "Source trace validation failed. The revised manuscript did not visibly carry forward required source element(s): {}. Return a corrected complete manuscript where each missing source element remains connected to the requested new premise without acting independently if the contract forbids that.",
+        "The proposed rewrite does not mention {} by name. Check whether the intended connection still comes through.",
         missing.join(", ")
     ))
 }
@@ -1830,7 +1763,7 @@ fn semantic_relationship_obligation_failure(question: &str, replacement: &str) -
     })?;
 
     Some(format!(
-        "Relationship obligation validation failed. The writer's request described {} as `{}`, but the revised manuscript appears to contradict that relationship with `{}`. Return a corrected complete manuscript that preserves the requested relationship in a compatible transformed form instead of making the source elements strangers, unrelated, never acquainted, or generic components.",
+        "Your request described {} as `{}`. The phrase `{}` in the draft may conflict with that relationship.",
         failed.terms.join(" + "),
         failed.descriptor,
         contradiction,
@@ -1850,7 +1783,7 @@ fn semantic_relationship_trace_failure(question: &str, replacement: &str) -> Opt
     })?;
 
     Some(format!(
-        "Relationship trace validation failed. The writer's request described {} as `{}`, and the revised manuscript names the source elements but does not make that relationship visible as a transformed consequence. Return a corrected complete manuscript that carries the relationship forward through compatible memory, history, motive, behavior, emotional pressure, social response, scene logic, or interiority.",
+        "Your request described {} as `{}`. The draft names both, though I found no matching relationship terms.",
         failed.terms.join(" + "),
         failed.descriptor,
     ))
@@ -1958,21 +1891,7 @@ fn contains_case_insensitive_phrase(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-/// Implements the semantic rewrite repair instruction operation for Assistant chat.
-fn semantic_rewrite_repair_instruction(validation_summary: &str) -> String {
-    format!(
-        "Your previous broad rewrite failed semantic rewrite validation:\n{validation_summary}\nReturn a new complete revised active document as plain Markdown only. Fix every specific failure named above; do not substitute unrelated improvements for the failed items. Keep compatible story functions, but rebuild or remove every active-document element that violates the semantic rewrite contract. Do not merely rename, delete, or add explanation around an incompatible old scene if the requested premise requires changed causality, relationships, motivations, or blocking. If the failure names missing source elements, each exact source element must visibly appear in the corrected manuscript as a compatible trace of the requested new premise, while not acting independently if the contract forbids that. If the failure names a relationship trace, that relationship must become visible through compatible memory, history, motive, behavior, emotional pressure, social response, scene logic, or interiority. Do not replace missing source elements with unrelated generic categories. Do not include response scaffolding such as [DRAFT], [END OF RESPONSE], [PROPOSED ACTIONS], action JSON, summaries, readiness notes, or instructions to the user."
-    )
-}
-
-/// Implements the prose quality repair instruction operation for Assistant chat.
-fn prose_quality_repair_instruction(validation_summary: &str) -> String {
-    format!(
-        "Your previous broad rewrite failed local prose-quality validation:\n{validation_summary}\nReturn a new complete revised active document as plain Markdown only. Fix every specific failure named above; do not substitute unrelated improvements for the failed items. Preserve the semantic rewrite contract and all required source traces, then repair the listed prose, scene logic, story-function, payoff, grammar, dialogue, cleanliness, stale-event-reference, and generic-summary issues. Unless the writer asked to condense, keep the rewrite close to the original manuscript's breadth and preserve or replace each compatible setup, conflict, reversal, relationship beat, payoff, dialogue function, and ending function from the original story function ledger. The next draft must dramatize the requested premise through coherent scene action, consequence, motive, relationship pressure, social response, or interiority instead of mainly summarizing it. Do not include response scaffolding such as [DRAFT], [END OF RESPONSE], [PROPOSED ACTIONS], action JSON, summaries, readiness notes, or instructions to the user."
-    )
-}
-
-/// Implements the static quality validation failure operation for Assistant chat.
+/// Give authors observable counts and textual clues without judging the quality of a story.
 fn static_quality_validation_failure(
     original: &str,
     replacement: &str,
@@ -1995,7 +1914,7 @@ fn static_quality_validation_failure(
         && !question_requests_shorter_output(question)
     {
         issues.push(format!(
-            "The revised manuscript shrank from {original_word_count} to {replacement_word_count} words, below the {MIN_BROAD_REWRITE_LENGTH_RATIO_PERCENT}% preservation floor for broad rewrites, which suggests it summarized or skipped large parts of the active document."
+            "The draft changed from {original_word_count} to {replacement_word_count} words. Check whether the shorter version keeps the scenes you want."
         ));
     }
 
@@ -2007,7 +1926,7 @@ fn static_quality_validation_failure(
         && !question_requests_dialogue_reduction(question)
     {
         issues.push(format!(
-            "The revised manuscript reduced quoted dialogue from {original_dialogue_exchanges} to {replacement_dialogue_exchanges} exchanges, which suggests it dropped relationship beats, banter, or scene payoff instead of transforming them."
+            "I counted {original_dialogue_exchanges} quoted exchanges in the original and {replacement_dialogue_exchanges} in this draft. Check whether the quieter dialogue works here."
         ));
     }
 
@@ -2016,7 +1935,7 @@ fn static_quality_validation_failure(
     if issues.is_empty() {
         None
     } else {
-        Some(format!("Static prose-quality validation failed. {}", issues.join(" ")))
+        Some(issues.join(" "))
     }
 }
 
@@ -2035,13 +1954,14 @@ fn stale_event_reference_issues(replacement: &str) -> Vec<String> {
         && !injury_support.iter().any(|marker| normalized.contains(marker))
     {
         issues.push(
-            "The revised manuscript references healing or recovery, but does not show or support the injury event that made healing relevant.".to_string(),
+            "The draft mentions healing or recovery. I found no nearby injury terms, which may be intentional.".to_string(),
         );
     }
 
     issues
 }
 
+/// Summarize manuscript sections when planning a direct whole-document rewrite.
 pub(crate) fn story_function_ledger_block(content: &str) -> String {
     let sections = markdown_story_sections(content);
     if sections.is_empty() {
@@ -2193,38 +2113,14 @@ fn semantic_broad_rewrite_error_response(
     }
 }
 
-/// Implements the append review required warnings operation for Assistant chat.
-fn append_review_required_warnings(
-    response: &mut StructuredResponse,
-    validation_concerns: &[String],
-) {
-    if validation_concerns.is_empty() {
-        return;
+/// These notes are dismissible. Regenerating requires a new author action and approval.
+fn append_review_required_warnings(response: &mut StructuredResponse, concerns: &[String]) {
+    for concern in concerns {
+        let note = format!("Optional review — {concern}");
+        if !response.warnings.contains(&note) {
+            response.warnings.push(note);
+        }
     }
-    response
-        .warnings
-        .push("Validation concerns found; staged for user review instead of blocking.".to_string());
-    for concern in validation_concerns {
-        response.warnings.push(format!("Review required: {concern}"));
-    }
-}
-
-/// Implements the context candidates block operation for Assistant chat.
-fn context_candidates_block(context_candidates: &[ContextEntryCandidate]) -> String {
-    context_candidates
-        .iter()
-        .map(|candidate| {
-            format!(
-                "- [{} / {}] {}: {} ({})",
-                candidate.source,
-                candidate.inclusion,
-                candidate.title,
-                candidate.content,
-                candidate.reason
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Implements the document catalog block operation for Assistant chat.
@@ -2304,8 +2200,9 @@ fn truncate_prior_turn(text: &str) -> String {
     truncated
 }
 
+/// Use UTF-8 byte length as a conservative estimate without contacting a provider.
 pub(crate) fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() / 4).max(1)
+    text.len()
 }
 
 /// Requests one model pass while preserving transport errors for repair logic.
@@ -2317,7 +2214,9 @@ async fn model_response_for_pass(
     question: &str,
     sampling_mode: AssistantSamplingMode,
 ) -> Result<AssistantModelPassResponse, String> {
-    if let Some(model_response) = mock_responses.get(pass_index) {
+    super::operations::checkpoint()?;
+    if !mock_responses.is_empty() {
+        let model_response = mock_responses.get(pass_index).ok_or("replay_exhausted")?;
         return Ok(AssistantModelPassResponse {
             content: model_response.clone(),
             detail: "Fixture response loaded.".to_string(),
@@ -2326,12 +2225,16 @@ async fn model_response_for_pass(
 
     match model_profile {
         Some(profile) => {
-            let result = send_chat_completion_with_options_and_timeout_detailed(
-                profile,
-                &prepared_request.messages,
-                assistant_chat_completion_options(profile, sampling_mode, question),
-                assistant_chat_timeout(question, sampling_mode),
-                "Assistant model request timed out.",
+            let result = super::model_client::phase(
+                WORKFLOW,
+                None,
+                send_chat_completion_with_options_and_timeout_detailed(
+                    profile,
+                    &prepared_request.messages,
+                    assistant_chat_completion_options(profile, sampling_mode, question),
+                    assistant_chat_timeout(question, sampling_mode),
+                    "Assistant model request timed out.",
+                ),
             )
             .await?;
             Ok(AssistantModelPassResponse {
@@ -2414,7 +2317,10 @@ fn assistant_chat_completion_options(
     }
 
     match mode {
-        AssistantSamplingMode::Editing => ChatCompletionOptions::selection_edit(profile),
+        AssistantSamplingMode::Editing => ChatCompletionOptions {
+            output_class: crate::models::context::OutputClass::Chat,
+            ..ChatCompletionOptions::selection_edit(profile)
+        },
         AssistantSamplingMode::Drafting => ChatCompletionOptions::assistant_dialog(profile),
     }
 }
@@ -2482,9 +2388,13 @@ fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// Prefer the frozen, authorized catalog for follow-up retrieval and prompt rendering.
 pub(crate) fn build_document_catalog(
     workspace: &ProjectWorkspace,
 ) -> Vec<AssistantAvailableDocument> {
+    if let Some(frozen) = super::disclosure::pinned_catalog() {
+        return frozen;
+    }
     let mut documents = workspace
         .documents
         .iter()
@@ -2508,6 +2418,8 @@ pub(crate) fn build_document_catalog(
         }))
         .collect::<Vec<_>>();
 
+    // The catalog itself contains titles and IDs, so apply consent before rendering it.
+    documents.retain(|doc| super::disclosure::permits(&doc.story_id, &doc.document_id));
     documents.sort_by(|left, right| {
         left.document_type
             .cmp(&right.document_type)
@@ -2517,6 +2429,7 @@ pub(crate) fn build_document_catalog(
     documents
 }
 
+/// Extract requested source identifiers for later validation against the permitted catalog.
 pub(crate) fn context_documents_requested_by_model(
     actions: &[Value],
 ) -> Vec<AssistantContextDocumentRequest> {
@@ -2686,6 +2599,7 @@ fn usize_field(value: &Value, fields: &[&str]) -> Option<usize> {
         .and_then(|value| usize::try_from(value).ok())
 }
 
+/// Resolve requested identifiers against the catalog and track the sources added this pass.
 pub(crate) fn apply_requested_context_documents(
     pass_number: usize,
     requested_documents: Vec<AssistantContextDocumentRequest>,
@@ -2794,6 +2708,7 @@ fn retrieval_document_from_request(
     }
 }
 
+/// Validate a complete proposal against one draft before displaying any of its hunks.
 pub(crate) fn staged_edit_from_response(
     document: &crate::models::project_workspace::ProjectDocumentContent,
     response: &mut StructuredResponse,
@@ -2819,28 +2734,18 @@ pub(crate) fn staged_edit_from_response(
         return None;
     }
 
-    if !allow_multiple_staged_edits && stage_actions.len() > 1 {
-        response.warnings.push(
-            "Assistant returned multiple text edit actions; only the first safe edit was staged."
-                .to_string(),
-        );
+    // Treat the proposed change as a single transaction, even in focused editing mode.
+    if !response.errors.is_empty() {
+        response.status = "error".into();
+        return None;
     }
-
-    let staged_edit_result = if allow_multiple_staged_edits {
-        staged_edit_from_actions(document, &stage_actions, &response.user_visible_text)
+    let staged = if !allow_multiple_staged_edits && stage_actions.len() > 1 {
+        Err("The assistant must return only one focused edit.".into())
     } else {
-        staged_edit_from_action(document, &stage_actions[0], &response.user_visible_text)
+        staged_edit_from_actions(document, &stage_actions, &response.user_visible_text)
     };
-
-    match staged_edit_result {
-        Ok(staged_edit) => {
-            for warning in staged_edit.warnings {
-                if !response.warnings.contains(&warning) {
-                    response.warnings.push(warning);
-                }
-            }
-            Some(staged_edit.suggestion)
-        }
+    match staged {
+        Ok(suggestion) => Some(suggestion),
         Err(error) => {
             response.status = "error".to_string();
             if !response.errors.contains(&error) {
@@ -2850,12 +2755,6 @@ pub(crate) fn staged_edit_from_response(
             None
         }
     }
-}
-
-/// Carries Staged Edit Build data across the Assistant chat backend boundary.
-struct StagedEditBuild {
-    suggestion: InlineSelectionSuggestion,
-    warnings: Vec<String>,
 }
 
 /// Implements the can request model repair operation for Assistant chat.
@@ -2868,37 +2767,9 @@ fn can_request_model_repair(
     if pass_index + 1 >= max_passes {
         return false;
     }
-
-    if !mock_responses.is_empty() {
-        return mock_responses.get(pass_index + 1).is_some();
-    }
-
-    model_profile.is_some()
+    model_profile.is_some() || !mock_responses.is_empty()
 }
 
-/// Implements the can request semantic followup operation for Assistant chat.
-fn can_request_semantic_followup(
-    mock_index: usize,
-    mock_responses: &[String],
-    model_profile: Option<&ModelProfile>,
-) -> bool {
-    if !mock_responses.is_empty() {
-        return mock_responses.get(mock_index).is_some();
-    }
-
-    model_profile.is_some()
-}
-
-/// Implements the can request semantic repair operation for Assistant chat.
-fn can_request_semantic_repair(
-    repair_attempts: usize,
-    mock_index: usize,
-    mock_responses: &[String],
-    model_profile: Option<&ModelProfile>,
-) -> bool {
-    repair_attempts < MAX_SEMANTIC_REWRITE_REPAIR_ATTEMPTS
-        && can_request_semantic_followup(mock_index, mock_responses, model_profile)
-}
 
 /// Implements the assistant edit repair instruction operation for Assistant chat.
 fn assistant_edit_repair_instruction(
@@ -2967,8 +2838,12 @@ fn broad_markdown_rewrite_from_response(
     }
     if question_requests_polish_edit(question) {
         normalize_polish_markdown_replacement(&document.content, &mut replacement);
-        if let Some(error) = polish_replacement_too_sparse(&document.content, &replacement) {
-            return Err(error);
+        // A literal prefix has dropped a known suffix. Other length changes
+        // are editorial choices and must not cause an unsolicited second send.
+        if document.content.trim_end().starts_with(replacement.trim_end())
+            && replacement.trim_end().len() < document.content.trim_end().len()
+        {
+            return Err("Only an unchanged prefix of the document was returned.".into());
         }
     }
     validate_broad_markdown_replacement(&replacement)?;
@@ -2996,6 +2871,10 @@ fn broad_markdown_rewrite_from_response(
                 .cloned()
                 .unwrap_or_else(|| "Document edit could not be staged.".to_string())
         })?;
+    if let Some(note) = polish_note(&document.content, &staged_edit.replacement_text, question) {
+        append_review_required_warnings(&mut parsed_response, std::slice::from_ref(&note));
+        parsed_response.metadata["validation_concerns"] = serde_json::json!([note]);
+    }
     Ok((parsed_response, staged_edit))
 }
 
@@ -3068,8 +2947,11 @@ fn normalize_polish_markdown_replacement(original: &str, replacement: &mut Strin
     }
 }
 
-/// Implements the polish replacement too sparse operation for Assistant chat.
-fn polish_replacement_too_sparse(original: &str, replacement: &str) -> Option<String> {
+/// Report the observable scope of a long polish without making a change quota mandatory.
+fn polish_note(original: &str, replacement: &str, question: &str) -> Option<String> {
+    if !question_requests_polish_edit(question) {
+        return None;
+    }
     let original_word_count = original.split_whitespace().count();
     if original_word_count < 2_000 {
         return None;
@@ -3077,14 +2959,14 @@ fn polish_replacement_too_sparse(original: &str, replacement: &str) -> Option<St
     let replacement_word_count = replacement.split_whitespace().count();
     if replacement_word_count.saturating_mul(100) < original_word_count.saturating_mul(85) {
         return Some(format!(
-            "Polish response appears incomplete or overly condensed: it returned {replacement_word_count} words for a {original_word_count}-word document. Return the complete polished active document without omitting later sections."
+            "The polish changed from {original_word_count} to {replacement_word_count} words. Check whether the shorter version preserves each section."
         ));
     }
     let changed_line_count = changed_line_count(original, replacement);
     let changed_char_count = approximate_changed_char_count(original, replacement);
     if changed_line_count < 3 || (changed_line_count < 5 && changed_char_count < 500) {
         return Some(format!(
-            "Polish response changed only {changed_line_count} line(s) and about {changed_char_count} character(s) in a {original_word_count}-word document. Perform a real editorial pass across the full active document while preserving voice, paragraph boundaries, and story facts."
+            "The polish changed only {changed_line_count} line(s) and about {changed_char_count} character(s) in a {original_word_count}-word document."
         ));
     }
     None
@@ -3191,28 +3073,13 @@ fn staged_edit_from_actions(
     document: &crate::models::project_workspace::ProjectDocumentContent,
     actions: &[Value],
     explanation: &str,
-) -> Result<StagedEditBuild, String> {
-    let mut invalid_errors = Vec::new();
-    let mut resolved_edits = actions
-        .iter()
-        .enumerate()
-        .filter_map(|(index, action)| {
-            let edit_label = format!("Assistant edit {}", index + 1);
-            match resolved_text_edit_from_action(document, action, &edit_label) {
-                Ok(edit) => Some(edit),
-                Err(error) => {
-                    invalid_errors.push(error);
-                    None
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-    if resolved_edits.is_empty() {
-        return Err(invalid_errors
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "Assistant edit did not include a staged text edit.".to_string()));
+) -> Result<InlineSelectionSuggestion, String> {
+    if actions.is_empty() {
+        return Err("Assistant edit did not include a staged text edit.".into());
     }
+    let mut resolved_edits = actions.iter().enumerate()
+        .map(|(index, action)| resolved_text_edit_from_action(document, action, &format!("Assistant edit {}",index+1)))
+        .collect::<Result<Vec<_>, _>>()?;
 
     resolved_edits.sort_by_key(|edit| edit.range_start);
     for pair in resolved_edits.windows(2) {
@@ -3229,33 +3096,7 @@ fn staged_edit_from_actions(
         }
     }
 
-    let warnings = if invalid_errors.is_empty() {
-        Vec::new()
-    } else {
-        vec![format!(
-            "Skipped {} invalid assistant edit(s): {}",
-            invalid_errors.len(),
-            invalid_errors.join("; ")
-        )]
-    };
-
-    Ok(StagedEditBuild {
-        suggestion: suggestion_from_resolved_edits(document, resolved_edits, explanation),
-        warnings,
-    })
-}
-
-/// Implements the staged edit from action operation for Assistant chat.
-fn staged_edit_from_action(
-    document: &crate::models::project_workspace::ProjectDocumentContent,
-    action: &Value,
-    explanation: &str,
-) -> Result<StagedEditBuild, String> {
-    let resolved_edit = resolved_text_edit_from_action(document, action, "Assistant edit")?;
-    Ok(StagedEditBuild {
-        suggestion: suggestion_from_resolved_edits(document, vec![resolved_edit], explanation),
-        warnings: Vec::new(),
-    })
+    Ok(suggestion_from_resolved_edits(document, resolved_edits, explanation))
 }
 
 /// Implements the resolved text edit from action operation for Assistant chat.
@@ -3446,6 +3287,7 @@ fn question_requests_document_edit(question: &str) -> bool {
     .any(|marker| normalized.contains(marker))
 }
 
+/// Identify whole-story revisions for route selection and the prose output reserve.
 pub(crate) fn question_requests_broad_story_edit(question: &str) -> bool {
     let normalized = question.to_lowercase();
     [
@@ -3488,7 +3330,7 @@ fn question_requests_polish_edit(question: &str) -> bool {
 }
 
 /// Implements the question requests document wide edit operation for Assistant chat.
-fn question_requests_document_wide_edit(question: &str) -> bool {
+pub(crate) fn question_requests_document_wide_edit(question: &str) -> bool {
     let normalized = question.to_lowercase();
     if !question_requests_document_edit(question) {
         return false;
@@ -3563,37 +3405,25 @@ fn response_looks_like_clarifying_question(text: &str) -> bool {
 fn should_use_decomposed_broad_rewrite(
     question: &str,
     sampling_mode: AssistantSamplingMode,
-    mock_responses: &[String],
     model_profile: Option<&ModelProfile>,
 ) -> bool {
     sampling_mode == AssistantSamplingMode::Drafting
         && question_requests_broad_story_edit(question)
-        && if mock_responses.is_empty() {
-            select_large_task_route(LargeTaskRouteInput {
-                workflow: LargeTaskWorkflow::AssistantBroadRewrite,
-                model_profile,
-                document_chars: 0,
-                context_tokens: 0,
-                request_kind: Some("broad_rewrite"),
-            })
-            .route_mode
-                == "decomposed"
-        } else {
-            mock_responses.first().is_some_and(|response| {
-                response.contains("assistant_rewrite_analysis")
-                    || (response.contains(SEMANTIC_REWRITE_CONTRACT_WORKFLOW)
-                        && mock_responses
-                            .get(1)
-                            .is_some_and(|next| next.contains("assistant_rewrite_analysis")))
-            })
-        }
+        && select_large_task_route(LargeTaskRouteInput {
+            workflow: LargeTaskWorkflow::AssistantBroadRewrite,
+            model_profile,
+            document_chars: 0,
+            context_tokens: 0,
+            request_kind: Some("broad_rewrite"),
+        })
+        .route_mode
+            == "decomposed"
 }
 
 /// Implements the should use semantic broad markdown rewrite operation for Assistant chat.
 fn should_use_semantic_broad_markdown_rewrite(
     question: &str,
     sampling_mode: AssistantSamplingMode,
-    mock_responses: &[String],
     model_profile: Option<&ModelProfile>,
 ) -> bool {
     if sampling_mode != AssistantSamplingMode::Drafting
@@ -3602,18 +3432,7 @@ fn should_use_semantic_broad_markdown_rewrite(
         return false;
     }
 
-    if mock_responses
-        .first()
-        .is_some_and(|response| response.contains(SEMANTIC_REWRITE_CONTRACT_WORKFLOW))
-    {
-        return !mock_responses
-            .get(1)
-            .is_some_and(|next| next.contains("assistant_rewrite_analysis"));
-    }
-
-    mock_responses.is_empty()
-        && model_profile.is_some()
-        && !model_profile.is_some_and(profile_uses_large_task_decomposition)
+    model_profile.is_some() && !model_profile.is_some_and(profile_uses_large_task_decomposition)
 }
 
 /// Implements the should use broad markdown rewrite operation for Assistant chat.
@@ -3766,25 +3585,21 @@ mod tests {
         assert!(!should_use_decomposed_broad_rewrite(
             question,
             AssistantSamplingMode::Drafting,
-            &[],
             Some(&disabled),
         ));
         assert!(should_use_decomposed_broad_rewrite(
             question,
             AssistantSamplingMode::Drafting,
-            &[],
             Some(&enabled),
         ));
         assert!(should_use_decomposed_broad_rewrite(
             question,
             AssistantSamplingMode::Drafting,
-            &[],
             Some(&strategy_enabled),
         ));
         assert!(!should_use_decomposed_broad_rewrite(
             question,
             AssistantSamplingMode::Editing,
-            &[],
             Some(&enabled),
         ));
         assert!(question_requests_broad_story_edit(
@@ -3815,7 +3630,6 @@ mod tests {
         assert!(!should_use_decomposed_broad_rewrite(
             "Polish the text",
             AssistantSamplingMode::Drafting,
-            &[],
             Some(&enabled),
         ));
     }
@@ -3888,14 +3702,13 @@ fn write_response_recovery_trace(
     root: &Path,
     raw_response: &str,
     interpretation: &StructuredResponseInterpretResult,
-) {
+) -> Result<(), String> {
     if !interpretation.recovered && !interpretation.safe_failure {
-        return;
+        return Ok(());
     }
 
     let trace = recovery_trace(raw_response, interpretation);
-    let path = root.join("ai").join("traces").join("response-recovery.jsonl");
-    let _ = write_trace(path, &trace);
+    write_trace(root, &trace, raw_response)
 }
 
 /// Implements the required text operation for Assistant chat.

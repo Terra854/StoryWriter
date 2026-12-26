@@ -58,18 +58,19 @@ fn capability_detection_persists_profile_capability_notes() {
     .expect("detect");
 
     assert_eq!(detected.capability_result.status, "passed");
-    assert_eq!(detected.capability_result.context_limit_observed, 65536);
-    assert_eq!(detected.capability_result.structured_output_reliability, "high");
-    assert_eq!(detected.capability_result.long_form_suitability, "good");
+    assert_eq!(detected.capability_result.context_limit_claimed, Some(65536));
+    assert_eq!(detected.capability_result.context_limit_observed, None);
+    assert_eq!(detected.capability_result.structured_output_reliability, "single_trial");
+    assert_eq!(detected.capability_result.long_form_suitability, "unknown");
 
     let reloaded = list_model_profiles_in(app_data.path()).expect("reload");
     let profile = reloaded.active_profile.expect("active profile");
-    assert_eq!(profile.context_limit, 65536);
-    assert_eq!(profile.structured_output_reliability, "high");
-    assert_eq!(profile.long_form_suitability, "good");
+    assert_eq!(profile.context_limit, 32768);
+    assert_eq!(profile.structured_output_reliability, "single_trial");
+    assert_eq!(profile.long_form_suitability, "unknown");
     assert_eq!(profile.compatibility_status, "passed");
     assert!(profile.capability_warnings.is_empty());
-    assert!(profile.capability_notes.iter().any(|note| note.contains("Observed context limit")));
+    assert!(profile.capability_notes.iter().any(|note| note.contains("Configured context")));
 }
 
 /// Checks that capability detection persists warning reasons.

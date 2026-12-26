@@ -3,6 +3,7 @@
  * payload changes visible and keeps React components free of command names.
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
+import { invokeReviewed } from '../ai/ai-operation';
 import type {
   ContinuityAuditInput,
   ContinuityAuditResponse,
@@ -17,39 +18,44 @@ export function runContinuityAudit(
   projectPath: string,
   input: ContinuityAuditInput,
 ): Promise<ContinuityAuditResponse> {
-  return invokeCommand<ContinuityAuditResponse>('run_continuity_audit', {
-    request: {
-      project_path: projectPath,
-      story_id: input.storyId,
-      document_id: input.documentId,
-      model_response: input.modelResponse ?? null,
-      model_responses: input.modelResponses ?? [],
-      max_passes: input.maxPasses ?? null,
-      loaded_document: {
-        story_id: input.loadedDocument.storyId,
-        document_id: input.loadedDocument.documentId,
-        title: input.loadedDocument.title,
-        content: input.loadedDocument.content,
-        word_count: input.loadedDocument.wordCount,
-        scene_count: input.loadedDocument.sceneCount,
+  return invokeReviewed<ContinuityAuditResponse>(
+    input.aiOperation,
+    'continuity',
+    'run_continuity_audit',
+    {
+      request: {
+        project_path: projectPath,
+        story_id: input.storyId,
+        document_id: input.documentId,
+        model_response: input.modelResponse ?? null,
+        model_responses: input.modelResponses ?? [],
+        max_passes: input.maxPasses ?? null,
+        loaded_document: {
+          story_id: input.loadedDocument.storyId,
+          document_id: input.loadedDocument.documentId,
+          title: input.loadedDocument.title,
+          content: input.loadedDocument.content,
+          word_count: input.loadedDocument.wordCount,
+          scene_count: input.loadedDocument.sceneCount,
+        },
+        loaded_context_documents: (input.loadedContextDocuments ?? []).map((document) => ({
+          story_id: document.storyId,
+          document_id: document.documentId,
+          title: document.title,
+          content: document.content,
+          word_count: document.wordCount,
+          scene_count: document.sceneCount,
+        })),
+        context_documents: (input.contextDocuments ?? []).map((document) => ({
+          story_id: document.storyId,
+          document_id: document.documentId,
+          source: document.source ?? null,
+          reason: document.reason ?? null,
+          priority: document.priority ?? null,
+        })),
       },
-      loaded_context_documents: (input.loadedContextDocuments ?? []).map((document) => ({
-        story_id: document.storyId,
-        document_id: document.documentId,
-        title: document.title,
-        content: document.content,
-        word_count: document.wordCount,
-        scene_count: document.sceneCount,
-      })),
-      context_documents: (input.contextDocuments ?? []).map((document) => ({
-        story_id: document.storyId,
-        document_id: document.documentId,
-        source: document.source ?? null,
-        reason: document.reason ?? null,
-        priority: document.priority ?? null,
-      })),
     },
-  });
+  );
 }
 
 /**

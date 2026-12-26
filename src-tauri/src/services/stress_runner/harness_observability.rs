@@ -101,8 +101,8 @@ fn read_trace_events(trace_path: &str) -> Result<Vec<HarnessObservabilityTraceEv
 
 /// Implements the event from value operation for Harness observability.
 fn event_from_value(sequence: usize, value: Value) -> HarnessObservabilityTraceEvent {
-    let step = string_field(&value, &["step", "phase", "workflow"]).unwrap_or("workflow_step");
-    let status = string_field(&value, &["status"]).unwrap_or("completed").to_lowercase();
+    let step = string_field(&value, &["step", "event_type", "phase", "workflow"]).unwrap_or("workflow_step");
+    let status = string_field(&value, &["status","outcome"]).unwrap_or("completed").to_lowercase();
     let phase = phase_for_step(step, &value);
     let artifact_path =
         string_field(&value, &["artifact_path", "report_path", "trace_path", "path"])

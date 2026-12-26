@@ -3014,6 +3014,48 @@ button {
   display: grid;
   gap: 14px;
 }
+/* The native modal traps focus while keeping large project catalogs scrollable. */
+.ai-operation-review {
+  padding: 0;
+  margin: auto;
+  color: var(--text-hi);
+}
+.ai-operation-review::backdrop {
+  background: rgba(8, 9, 12, 0.6);
+  backdrop-filter: blur(3px);
+}
+.ai-operation-stop {
+  position: fixed;
+  bottom: 36px;
+  right: 16px;
+  z-index: 95;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  max-width: calc(100vw - 32px);
+  padding: 8px 12px;
+  background: var(--chrome-3);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-hi);
+}
+.ai-operation-review .modal-body {
+  max-height: 60vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.ai-operation-review fieldset label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-operation-review select {
+  padding: 6px;
+  background: var(--chrome-3);
+  color: inherit;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
 .field {
   display: grid;
   gap: 6px;

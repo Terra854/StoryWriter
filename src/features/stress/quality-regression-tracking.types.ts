@@ -29,7 +29,8 @@ export interface QualityRegressionTrackingResult {
   candidate_route_mode?: string;
   quality_score_delta: number;
   continuity_delta: number;
-  format_reliability_delta: number;
+  mode?: 'synthetic' | 'replay' | 'live' | null;
+  format_reliability_delta: number | null;
   regressions: QualityRegression[];
   summary: string;
   report_path?: string | null;

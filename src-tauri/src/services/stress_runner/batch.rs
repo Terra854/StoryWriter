@@ -5,17 +5,22 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::models::harness_execution::ExecutionMode;
 use crate::models::stress_runner_batch::{
     BatchStressRunSummary, BatchStressSuite, BatchStressTestingRequest, BatchStressTestingResult,
     GeneratedTestProjectFixtureRequest, GeneratedTestProjectFixtureResult, LongRunResumeRequest,
     LongRunResumeResult, QualityRegression, QualityRegressionTrackingRequest,
     QualityRegressionTrackingResult,
 };
+use crate::models::stress_runner_long_form_generation::RunnerExecution;
 use crate::models::stress_runner_long_form_generation::{
     LongFormContextCombination, LongFormGenerationRequest, LongFormGenerationResult,
     LongFormGenerationScenario, LongFormModelProfileInput,
 };
-use crate::services::stress_runner::long_form_generation::run_long_form_generation_harness;
+use crate::services::stress_runner::long_form_generation::{
+    run_long_form_generation_harness, run_with_execution,
+};
+use crate::services::stress_runner::{accounting, coordinator};
 
 /// Implements the generate test project fixture operation for Batch.
 pub fn generate_test_project_fixture(
@@ -39,10 +44,21 @@ pub fn generate_test_project_fixture(
 pub fn run_batch_stress_testing(
     request: BatchStressTestingRequest,
 ) -> Result<BatchStressTestingResult, String> {
+    run_batch_stress_testing_with_execution(request, None)
+}
+
+/// Authorize the parent once and pass that same execution envelope to every child.
+pub fn run_batch_stress_testing_with_execution(
+    request: BatchStressTestingRequest,
+    execution: Option<RunnerExecution>,
+) -> Result<BatchStressTestingResult, String> {
+    let mode = coordinator::validate(execution.as_ref())?;
     validate_batch_request(&request)?;
-    let output_root = PathBuf::from(request.output_dir.trim());
+    if mode == ExecutionMode::Live && request.suite.model_profiles.is_empty() {
+        return Err("Live batch execution requires an explicit model profile.".into());
+    }
+    let output_root = coordinator::output_root(&request.output_dir)?;
     let report_root = output_root.join("reports");
-    fs::create_dir_all(&report_root).map_err(|error| error.to_string())?;
 
     let scenarios = load_batch_scenarios(&request.suite)?;
     let model_profiles = model_profiles_or_default(&request.suite);
@@ -57,19 +73,36 @@ pub fn run_batch_stress_testing(
                 if runs.len() >= max_runs {
                     break 'scenario_loop;
                 }
-                let routed_scenario = scenario_with_context_mode(&scenario, context_mode);
-                let run = run_long_form_generation_harness(LongFormGenerationRequest {
-                    scenario_path: None,
-                    scenario: Some(routed_scenario),
-                    output_dir: request.output_dir.clone(),
-                    model_service_address: request.model_service_address.clone(),
-                    model_profile: Some(model_profile.clone()),
-                    resume: false,
-                    max_chapters: request.suite.limits.max_chapters_per_run,
-                    max_words: request.suite.limits.max_words_per_run,
-                })?;
+                // An omitted override must preserve the exact replay request fingerprint.
+                let routed_scenario = if request.suite.context_modes.is_empty() {
+                    scenario.clone()
+                } else {
+                    scenario_with_context_mode(&scenario, context_mode)
+                };
+                let run = run_with_execution(
+                    LongFormGenerationRequest {
+                        scenario_path: None,
+                        scenario: Some(routed_scenario),
+                        output_dir: request.output_dir.clone(),
+                        model_service_address: request.model_service_address.clone(),
+                        model_profile: (!request.suite.model_profiles.is_empty())
+                            .then(|| model_profile.clone()),
+                        resume: false,
+                        max_chapters: request.suite.limits.max_chapters_per_run,
+                        max_words: request.suite.limits.max_words_per_run,
+                    },
+                    execution.clone(),
+                )?;
+                if run.mode != Some(mode) {
+                    return Err(
+                        "Batch child returned a different or unverified execution mode.".into()
+                    );
+                }
                 warnings.extend(run.warnings.clone());
                 runs.push(BatchStressRunSummary {
+                    schema_version: run.schema_version,
+                    mode: run.mode,
+                    totals: run.totals,
                     run_id: run.run_id,
                     scenario_id: scenario.id.clone(),
                     model_profile: profile_label(model_profile),
@@ -90,8 +123,10 @@ pub fn run_batch_stress_testing(
 
     let completed_runs = runs.iter().filter(|run| run.status == "completed").count();
     let aggregate_quality_score = average_f32(runs.iter().map(|run| run.quality_score));
-    let structured_response_success_rate =
-        average_f32(runs.iter().map(|run| run.structured_response_success_rate));
+    // Pool task denominators within this mode, never average percentages from different workloads.
+    let totals =
+        accounting::aggregate(mode, &runs.iter().map(|run| run.totals.clone()).collect::<Vec<_>>());
+    let structured_response_success_rate = totals.model_success_rate;
     let status = if completed_runs == runs.len() { "completed" } else { "partial" }.to_string();
     if runs.len() >= max_runs {
         warnings.push(format!("Batch suite stopped at max_runs limit ({max_runs})."));
@@ -99,6 +134,9 @@ pub fn run_batch_stress_testing(
 
     let report_path = report_root.join(format!("{}-batch.json", slugify(&request.suite.suite_id)));
     let result = BatchStressTestingResult {
+        schema_version: 1,
+        mode: Some(mode),
+        totals,
         suite_id: request.suite.suite_id,
         status,
         total_runs: runs.len(),
@@ -116,10 +154,8 @@ pub fn run_batch_stress_testing(
 /// Implements the resume long run operation for Batch.
 pub fn resume_long_run(request: LongRunResumeRequest) -> Result<LongRunResumeResult, String> {
     let run_report_path = resolve_run_report_path(&request)?;
-    let contents = fs::read_to_string(&run_report_path).map_err(|error| error.to_string())?;
-    let run: LongFormGenerationResult =
-        serde_json::from_str(&contents).map_err(|error| error.to_string())?;
-    let status = if run.status == "completed" { "completed" } else { "resumable" }.to_string();
+    let run = read_run_report(run_report_path.to_str().ok_or("invalid_report_path")?)?;
+    let status = if run.mode.is_none() { "unverified".to_string() } else { run.status.clone() };
     let mut warnings = Vec::new();
     if run.status == "completed" {
         warnings.push("Run is already completed; no additional work was resumed.".to_string());
@@ -142,17 +178,40 @@ pub fn compare_quality_regression(
 ) -> Result<QualityRegressionTrackingResult, String> {
     let baseline = read_run_report(&request.baseline_run_report_path)?;
     let candidate = read_run_report(&request.candidate_run_report_path)?;
+    if baseline.mode.is_none()
+        || baseline.mode != candidate.mode
+        || baseline.schema_version != 1
+        || candidate.schema_version != 1
+    {
+        return Err(
+            "Comparison requires matching verified execution modes and report versions.".into()
+        );
+    }
+    // Legacy requests do not declare a changed variable, so only matched runs can support a verdict.
+    let compatible = baseline.source_revision == candidate.source_revision
+        && baseline.evidence_revision == candidate.evidence_revision
+        && baseline.scoring_revision == candidate.scoring_revision
+        && baseline.scenario_revision == candidate.scenario_revision
+        && baseline.status == "completed"
+        && candidate.status == "completed"
+        && baseline.prompt_revision == candidate.prompt_revision
+        && baseline.retrieval_policy == candidate.retrieval_policy
+        && baseline.settings_revision == candidate.settings_revision
+        && baseline.model_identity == candidate.model_identity;
     let quality_score_delta =
         round_tenth(candidate.summary.quality_score - baseline.summary.quality_score);
     let continuity_delta = candidate.summary.continuity_issues_open as isize
         - baseline.summary.continuity_issues_open as isize;
-    let format_reliability_delta = round_tenth(
-        candidate.summary.structured_response_success_rate
-            - baseline.summary.structured_response_success_rate,
-    );
+    let format_reliability_delta = candidate
+        .summary
+        .structured_response_success_rate
+        .zip(baseline.summary.structured_response_success_rate)
+        .map(|(after, before)| after - before);
     let regressions =
         quality_regressions(quality_score_delta, continuity_delta, format_reliability_delta);
-    let status = if regressions.iter().any(|regression| regression.severity == "High") {
+    let status = if !compatible {
+        "incompatible"
+    } else if regressions.iter().any(|regression| regression.severity == "High") {
         "regressed"
     } else if regressions.is_empty() {
         "stable"
@@ -160,8 +219,13 @@ pub fn compare_quality_regression(
         "warning"
     }
     .to_string();
-    let summary = regression_summary(&status, quality_score_delta, continuity_delta);
+    let summary = if compatible {
+        regression_summary(&status, quality_score_delta, continuity_delta)
+    } else {
+        "Inputs differ. Raw deltas are descriptive only. No winner.".into()
+    };
     let mut result = QualityRegressionTrackingResult {
+        mode: baseline.mode,
         status,
         baseline_run_id: baseline.run_id,
         candidate_run_id: candidate.run_id,
@@ -170,18 +234,19 @@ pub fn compare_quality_regression(
         quality_score_delta,
         continuity_delta,
         format_reliability_delta,
-        regressions,
+        regressions: if compatible { regressions } else { vec![] },
         summary,
         report_path: None,
         warnings: Vec::new(),
     };
 
     if !request.output_dir.trim().is_empty() {
-        let report_path = PathBuf::from(request.output_dir.trim()).join("reports").join(format!(
-            "{}-vs-{}-quality-regression.json",
-            slugify(&result.baseline_run_id),
-            slugify(&result.candidate_run_id)
-        ));
+        let report_path =
+            coordinator::output_root(&request.output_dir)?.join("reports").join(format!(
+                "{}-vs-{}-quality-regression.json",
+                slugify(&result.baseline_run_id),
+                slugify(&result.candidate_run_id)
+            ));
         write_json_file(&report_path, &result)?;
         result.report_path = Some(path_string(&report_path));
         write_json_file(&report_path, &result)?;
@@ -194,6 +259,9 @@ fn load_fixture_scenario(
     scenario_path: Option<&str>,
     scenario: Option<LongFormGenerationScenario>,
 ) -> Result<LongFormGenerationScenario, String> {
+    if scenario_path.is_some() && scenario.is_some() {
+        return Err("Supply only one fixture scenario or scenario path.".into());
+    }
     if let Some(scenario) = scenario {
         return Ok(scenario);
     }
@@ -226,6 +294,9 @@ fn read_scenario_path(path: &str) -> Result<LongFormGenerationScenario, String> 
 
 /// Implements the validate batch request operation for Batch.
 fn validate_batch_request(request: &BatchStressTestingRequest) -> Result<(), String> {
+    if request.suite.limits.max_runs == Some(0) {
+        return Err("Batch selection must include at least one run.".into());
+    }
     if request.suite.suite_id.trim().is_empty() {
         return Err("Batch suite id is required.".to_string());
     }
@@ -246,6 +317,9 @@ fn fixture_result_from_run(
         scenario.fixture.required_categories.len()
     };
     Ok(GeneratedTestProjectFixtureResult {
+        schema_version: run.schema_version,
+        mode: run.mode,
+        totals: run.totals,
         status: run.status,
         scenario_id: scenario.id.clone(),
         project_path: run.project_path,
@@ -320,6 +394,9 @@ fn resolve_run_report_path(request: &LongRunResumeRequest) -> Result<PathBuf, St
         .map(str::trim)
         .filter(|run_id| !run_id.is_empty())
         .ok_or_else(|| "Resume requires a run id or run report path.".to_string())?;
+    if !run_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err("invalid_run_id".into());
+    }
     if request.output_dir.trim().is_empty() {
         return Err("Resume by run id requires an output directory.".to_string());
     }
@@ -327,16 +404,41 @@ fn resolve_run_report_path(request: &LongRunResumeRequest) -> Result<PathBuf, St
 }
 
 /// Implements the read run report operation for Batch.
-fn read_run_report(path: &str) -> Result<LongFormGenerationResult, String> {
-    let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    serde_json::from_str(&contents).map_err(|error| error.to_string())
+pub(crate) fn read_run_report(report: &str) -> Result<LongFormGenerationResult, String> {
+    let file = std::fs::File::open(report).map_err(|_| "report_unavailable")?;
+    let record: LongFormGenerationResult =
+        serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| "invalid_report")?;
+    if record.schema_version > 1 {
+        return Err("unsupported_report".into());
+    }
+    let current = record.schema_version == 1 && record.mode.is_some();
+    let safe_legacy_id = !record.run_id.is_empty()
+        && record.run_id.len() <= 128
+        && record.run_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if (current && uuid::Uuid::parse_str(&record.run_id).is_err())
+        || (!current && !safe_legacy_id)
+        || record.run_id != record.run_status.run_id
+        || !matches!(
+            record.status.as_str(),
+            "completed"
+                | "failed"
+                | "cancelled"
+                | "partial"
+                | "interrupted"
+                | "running"
+                | "uncertain"
+        )
+    {
+        return Err("invalid_report".into());
+    }
+    Ok(record)
 }
 
 /// Implements the quality regressions operation for Batch.
 fn quality_regressions(
     quality_score_delta: f32,
     continuity_delta: isize,
-    format_reliability_delta: f32,
+    format_reliability_delta: Option<f32>,
 ) -> Vec<QualityRegression> {
     let mut regressions = Vec::new();
     if quality_score_delta <= -0.5 {
@@ -361,13 +463,11 @@ fn quality_regressions(
             ),
         });
     }
-    if format_reliability_delta < -0.05 {
+    if let Some(delta) = format_reliability_delta.filter(|delta| *delta < -0.05) {
         regressions.push(QualityRegression {
             dimension: "structured_response_success_rate".to_string(),
             severity: "Warning".to_string(),
-            message: format!(
-                "Structured response reliability changed by {format_reliability_delta:.1}."
-            ),
+            message: format!("Structured response reliability changed by {delta:.3}."),
         });
     }
     regressions

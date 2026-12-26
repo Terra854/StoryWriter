@@ -1,0 +1,441 @@
+/** Coordinates one window's local AI previews and the exact requests they authorize. */
+import { invokeCommand } from '../../shared/api/tauriClient';
+import type { OpenDocumentTab } from '../editor/multiple-document-tabs.types';
+
+/** UI workflows share disclosure and approval even though their wire requests differ. */
+export type AiWorkflow = 'chat' | 'rewrite' | 'expand' | 'condense' | 'continuity';
+
+/** A local renderer handle. Only explicit workflow fields cross the Tauri boundary. */
+export interface AiApproval {
+  session: AiOperationSession;
+  key: string;
+  profileId: string | null;
+}
+
+/** A preview only authorizes an exact versioned envelope issued by Rust. */
+interface Execution {
+  version: 1;
+  operation_id: string;
+  profile_id: string;
+  preview_id: string;
+  scope_revision: number;
+  route: string;
+}
+
+/** Source summaries stay local until their scope is approved. */
+interface Source {
+  document_id: string;
+  title: string;
+  reason: string;
+}
+
+/** Display only settings returned by the local planner, including effective overrides. */
+interface Preview {
+  execution: Execution;
+  expires_in_ms: number;
+  destination: string;
+  model: string;
+  context_limit: number;
+  settings: Record<string, string | number | boolean | null>;
+  included: Source[];
+  omitted: Source[];
+  budget: {
+    input_tokens: number;
+    output_tokens: number;
+    margin: number;
+    shortfall: number;
+    estimated: boolean;
+  };
+  routes: string[];
+  blockers: string[];
+}
+
+/** Replacing scope always creates a new preview and revision. */
+export interface AiScope {
+  mode: 'active' | 'selected' | 'project';
+  document_ids: string[];
+  revision: number;
+}
+
+/** The renderer's immutable wire snapshot, shared by prepare and dispatch. */
+interface WireRequest extends Record<string, unknown> {
+  document_id: string;
+  story_id: string;
+  project_path: string;
+  loaded_document?: DraftSnapshot | null;
+  loaded_context_documents?: DraftSnapshot[];
+}
+
+/** Approval binds both identity and the authoritative visible version, including an empty body. */
+interface DraftSnapshot {
+  document_id: string;
+  story_id: string;
+  content: string;
+  title: string;
+  word_count: number;
+  scene_count: number;
+}
+
+/** The dialog may remain open while refreshing or reporting a local planning error. */
+interface Review {
+  id: string;
+  selectedRoute?: string;
+  projectPath: string;
+  targetId: string;
+  scope: AiScope;
+  expiresAt: number;
+  preview?: Preview;
+  error?: string;
+}
+
+/** Callers can restore unsent text without adding fake messages to chat history. */
+export class AiPreviewCancelled extends Error {
+  constructor() {
+    super('Preview cancelled. Nothing sent.');
+  }
+}
+
+/** Retain callbacks only while this window owns a pending request. */
+interface Pending {
+  id: string;
+  selectedRoute?: string;
+  binding: AiApproval;
+  input: WireRequest;
+  workflow: AiWorkflow;
+  command: string;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
+/** Captures are explicit and temporary. The backend owns purge and expiry. */
+export interface CaptureStatus {
+  enabled: boolean;
+  location: string;
+  expires_at: number | null;
+}
+
+/** Only project-scoped controls can opt in or remove a diagnostic capture. */
+export function manageCapture(projectPath: string, action: 'status' | 'enable' | 'purge') {
+  return invokeCommand<CaptureStatus>('manage_ai_capture', {
+    projectPath,
+    action,
+    ttlSeconds: 300,
+  });
+}
+
+/** Native operation events are transient and never contain an actionable edit. */
+interface AiOperationEvent {
+  operation_id: string;
+  session_id: string;
+  target_id: string;
+  sequence: number;
+  phase: string;
+  kind: 'started' | 'progress' | 'delta' | 'warning' | 'terminal';
+  payload: {
+    text?: string;
+    status?: 'complete' | 'failed' | 'cancelled';
+    progress?: { label?: string };
+  };
+}
+
+/** Keep provisional text outside saved conversation history and review state. */
+export interface AiProgress {
+  operationId: string;
+  sessionId: string;
+  targetId: string;
+  sequence: number;
+  workflow: AiWorkflow;
+  phase: string;
+  text: string;
+  warning: string;
+  terminal: 'complete' | 'failed' | 'cancelled' | null;
+}
+
+/** Ignore duplicate, late and cross-session events even when document IDs are reused. */
+export function acceptAiEvent(current: AiProgress, event: AiOperationEvent): AiProgress {
+  if (
+    current.terminal ||
+    current.operationId !== event.operation_id ||
+    current.sessionId !== event.session_id ||
+    current.targetId !== event.target_id ||
+    !Number.isSafeInteger(event.sequence) ||
+    event.sequence <= current.sequence
+  )
+    return current;
+  const terminal = event.kind === 'terminal' ? (event.payload?.status ?? 'failed') : null;
+  const text = event.payload?.text ?? '';
+  return {
+    ...current,
+    sequence: event.sequence,
+    terminal,
+    phase: event.payload?.progress?.label || event.phase,
+    text: terminal ? '' : event.kind === 'delta' ? current.text + text : current.text,
+    warning: event.kind === 'warning' ? text : current.warning,
+  };
+}
+
+/** Revocation is immediate in the UI. A separate acknowledgement confirms local backend Stop. */
+export class AiOperationStopped extends Error {
+  constructor() {
+    super('AI operation stopped.');
+  }
+}
+
+/** Native event subscriptions must be ready before dispatch to avoid dropping the first delta. */
+async function listenForOperation(handler: (event: AiOperationEvent) => void) {
+  if (!('__TAURI_INTERNALS__' in window)) return;
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<AiOperationEvent>('storywriter://ai-operation', (event) => handler(event.payload));
+}
+
+/** A session owns one modal and independent dispatches for each open target. */
+export class AiOperationSession {
+  readonly id = window.crypto.randomUUID();
+  private readonly pending = new Map<string, Pending>();
+  private readonly listeners = new Set<() => void>();
+  private review: Review | null = null;
+  private progress = new Map<string, AiProgress>();
+
+  /** Subscribe to progress independently of modal state, with no per-token live announcement. */
+  progressSnapshot = () => this.progress;
+
+  /** Copy on update so React can select the owning tab without stale mutable state. */
+  private publish(key: string, value?: AiProgress) {
+    this.progress = new Map(this.progress);
+    if (value) this.progress.set(key, value);
+    else this.progress.delete(key);
+    this.listeners.forEach((listener) => listener());
+  }
+
+  /** Stop applies only to the current tab. Never infer that remote generation ended. */
+  async stop(key: string) {
+    const task = this.pending.get(key);
+    return task ? this.cancel(task.id) : 'already_terminal';
+  }
+
+  /** Connect React without exposing callbacks or manuscript bodies to application state. */
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+  /** Snapshot identity changes only when an author-facing decision changes. */
+  snapshot = () => this.review;
+
+  /** Capture the active model choice at submission, before any asynchronous work. */
+  bind(key: string, profileId: string | null): AiApproval {
+    return { session: this, key, profileId };
+  }
+
+  /** Publish a fresh local decision, removing the preceding approval immediately. */
+  private show(review: Review | null) {
+    this.review = review;
+    this.listeners.forEach((listener) => listener());
+  }
+
+  /** Reserve the target before issuing a UUID so concurrent submit cannot race preparation. */
+  request<T>(
+    binding: AiApproval,
+    workflow: AiWorkflow,
+    command: string,
+    input: WireRequest,
+  ): Promise<T> {
+    if (!binding.key || this.review || this.pending.has(binding.key))
+      return Promise.reject(new Error('Finish the pending AI request first.'));
+    return new Promise<T>((resolve, reject) => {
+      const task: Pending = {
+        id: window.crypto.randomUUID(),
+        binding,
+        workflow,
+        command,
+        input,
+        resolve: (value) => resolve(value as T),
+        reject,
+      };
+      this.pending.set(binding.key, task);
+      void this.prepare(task, { mode: 'active', document_ids: [], revision: 1 });
+    });
+  }
+
+  /** Late planning replies cannot replace a renewed preview or a different tab's approval. */
+  private async prepare(task: Pending, scope: AiScope) {
+    const id = task.id;
+    const base = {
+      id,
+      selectedRoute: task.selectedRoute,
+      projectPath: task.input.project_path,
+      targetId: task.input.document_id,
+      scope,
+      expiresAt: 0,
+    };
+    this.show(base);
+    const start = window.performance.now();
+    try {
+      const preview = await invokeCommand<Preview>('prepare_ai_operation', {
+        request: {
+          operation_id: id,
+          session_id: this.id,
+          workflow: task.workflow,
+          profile_id: task.binding.profileId,
+          scope,
+          input: task.input,
+        },
+      });
+      if (this.review?.id !== id) return;
+      if (
+        preview.execution.operation_id !== id ||
+        preview.execution.scope_revision !== scope.revision ||
+        (task.binding.profileId && preview.execution.profile_id !== task.binding.profileId) ||
+        !Number.isFinite(preview.expires_in_ms)
+      )
+        throw new Error('Mismatched preview');
+      this.show({ ...base, preview, expiresAt: start + Math.min(300000, preview.expires_in_ms) });
+    } catch {
+      if (this.review?.id === id)
+        this.show({
+          ...base,
+          error: 'Cannot prepare this request. Check the source and model settings, then refresh.',
+        });
+    }
+  }
+
+  /** Find only a current operation. No stale callback can select a newer one by tab alone. */
+  private find(id: string) {
+    return [...this.pending.values()].find((task) => task.id === id);
+  }
+
+  /** Never bundle a renewed approval with an automatic retry. */
+  refresh(id: string, scope: AiScope) {
+    const task = this.find(id);
+    if (!task || this.review?.id !== id) return;
+    void invokeCommand('cancel_ai_operation', { operationId: id }).catch(() => {});
+    task.id = window.crypto.randomUUID();
+    void this.prepare(task, { ...scope, revision: scope.revision + 1 });
+  }
+
+  /** Preserve an explicit route across local refreshes without granting a new permission. */
+  chooseRoute(id: string, route: string) {
+    const task = this.find(id);
+    if (!task || this.review?.id !== id || !this.review.preview?.routes.includes(route)) return;
+    task.selectedRoute = route;
+    this.show({ ...this.review, selectedRoute: route });
+  }
+
+  /** Consume the visible preview synchronously before starting the asynchronous send. */
+  async approve(id: string, route: string) {
+    const review = this.review;
+    const task = this.find(id);
+    if (
+      !task ||
+      review?.id !== id ||
+      !review.preview ||
+      window.performance.now() >= review.expiresAt ||
+      review.preview.blockers.length ||
+      (review.selectedRoute !== undefined && review.selectedRoute !== route) ||
+      !review.preview.routes.includes(route)
+    )
+      return;
+    const execution = { ...review.preview.execution, route };
+    const key = task.binding.key;
+    this.show(null);
+    this.publish(key, {
+      operationId: id,
+      sessionId: this.id,
+      targetId: task.input.document_id,
+      sequence: -1,
+      workflow: task.workflow,
+      phase: 'Starting',
+      text: '',
+      warning: '',
+      terminal: null,
+    });
+    let unlisten: (() => void) | undefined;
+    try {
+      unlisten = await listenForOperation((event) => {
+        const current = this.progress.get(key);
+        if (!current || this.find(id) !== task) return;
+        const next = acceptAiEvent(current, event);
+        if (next !== current) this.publish(key, next);
+      });
+      if (this.find(id) !== task) return;
+      const result = await invokeCommand(task.command, { request: task.input, execution });
+      if (this.find(id) !== task) return;
+      const terminal = this.progress.get(key)?.terminal;
+      if (terminal && terminal !== 'complete')
+        throw new Error('The response did not complete. No edit was staged.');
+      task.resolve(result);
+    } catch (error) {
+      if (this.find(id) !== task) return;
+      // Rust can reject an approval just before disclosure, even if the UI timer had time left.
+      if (/preview_expired|preview_invalid/.test(String(error)) && !this.review) {
+        this.show({ ...review, expiresAt: 0 });
+        return;
+      }
+      task.reject(error);
+    } finally {
+      unlisten?.();
+      if (this.progress.get(key)?.operationId === id) this.publish(key);
+      if (this.find(id) === task && this.snapshot()?.id !== id)
+        this.pending.delete(task.binding.key);
+    }
+  }
+
+  /** Unblock the UI immediately and invalidate this operation before contacting Rust. */
+  async cancel(id: string) {
+    const task = this.find(id);
+    if (!task) return;
+    const reviewing = this.review?.id === id;
+    this.pending.delete(task.binding.key);
+    if (reviewing) this.show(null);
+    if (this.progress.has(task.binding.key)) this.publish(task.binding.key);
+    task.reject(reviewing ? new AiPreviewCancelled() : new AiOperationStopped());
+    return invokeCommand<string>('cancel_ai_operation', { operationId: id }).catch(
+      () => 'unconfirmed',
+    );
+  }
+
+  /** Stop affected requests on tab close. A preview is invalid after its captured draft changes. */
+  reconcile(tabs: OpenDocumentTab[]) {
+    for (const task of this.pending.values()) {
+      const tab = tabs.find(
+        (tab) =>
+          (tab.documentId ?? tab.entryId) === task.input.document_id &&
+          (tab.kind === 'worldEntry' ? 'world-entry' : tab.storyId) === task.input.story_id,
+      );
+      if (!tab) {
+        this.cancel(task.id);
+        continue;
+      }
+      if (this.review?.id !== task.id) continue;
+      const sources = [task.input.loaded_document, ...(task.input.loaded_context_documents ?? [])];
+      const changed = sources.some((source) => {
+        if (!source) return false;
+        const current = tabs.find(
+          (candidate) =>
+            (candidate.documentId ?? candidate.entryId) === source.document_id &&
+            (candidate.kind === 'worldEntry' ? 'world-entry' : candidate.storyId) ===
+              source.story_id,
+        );
+        return !current || source.content !== current.content || source.title !== current.title;
+      });
+      if (changed) this.cancel(task.id);
+    }
+  }
+
+  /** Never carry an approval into a new project or window. */
+  dispose() {
+    for (const task of this.pending.values()) this.cancel(task.id);
+  }
+}
+
+/** All author-facing workflow APIs require an interactive approval handle. */
+export function invokeReviewed<T>(
+  approval: AiApproval | undefined,
+  workflow: AiWorkflow,
+  command: string,
+  args: { request: WireRequest },
+): Promise<T> {
+  if (!approval) return Promise.reject(new Error('Review the AI request before sending.'));
+  return approval.session.request<T>(approval, workflow, command, args.request);
+}

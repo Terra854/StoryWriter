@@ -1,6 +1,6 @@
 // Implements AI harness behavior for Assistant rewrite decomposition. Model output is parsed,
 // repaired, traced, or staged so author content is never silently overwritten.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,12 +22,14 @@ use crate::models::structured_response::StructuredResponse;
 
 use super::assistant_chat::{
     apply_requested_context_documents, build_document_catalog,
-    context_documents_requested_by_model, estimate_tokens, semantic_contract_block,
-    staged_edit_from_response, story_function_ledger_block, AssistantProgressReporter,
-    SEMANTIC_REWRITE_CONTRACT_PROMPT, SEMANTIC_REWRITE_CONTRACT_WORKFLOW,
+    context_documents_requested_by_model, semantic_contract_block, staged_edit_from_response,
+    AssistantProgressReporter, SEMANTIC_REWRITE_CONTRACT_PROMPT,
+    SEMANTIC_REWRITE_CONTRACT_WORKFLOW,
 };
 use super::context_assembly::{assemble_assistant_context, AssistantContextAssembly};
-use super::document_sections::{detect_document_sections, DocumentSection};
+use super::document_sections::{
+    bounded_sections, check_coverage, read_only_overlap, DocumentSection,
+};
 use super::model_connection_profiles::{
     send_chat_completion_with_options_and_timeout_detailed, ChatCompletionOptions,
 };
@@ -63,7 +65,6 @@ pub struct DecomposedRewriteInput<'a> {
     pub question: String,
     pub context_limit: usize,
     pub model_profile: Option<&'a ModelProfile>,
-    pub mock_responses: Vec<String>,
     pub progress: AssistantProgressReporter,
 }
 
@@ -75,8 +76,6 @@ struct DecomposedRewriteState<'a> {
     question: String,
     context_limit: usize,
     model_profile: Option<&'a ModelProfile>,
-    mock_responses: Vec<String>,
-    mock_index: usize,
     model_pass_count: usize,
     retrieval_steps: Vec<AssistantRetrievalStep>,
     phases: Vec<AssistantRewritePhaseTrace>,
@@ -90,6 +89,7 @@ struct DecomposedRewriteState<'a> {
 /// boundary.
 #[derive(Clone)]
 struct DecomposedSectionProgress {
+    section_id: String,
     index: usize,
     total: usize,
     title: String,
@@ -105,8 +105,6 @@ pub async fn run_decomposed_broad_rewrite(
         question: input.question,
         context_limit: input.context_limit,
         model_profile: input.model_profile,
-        mock_responses: input.mock_responses,
-        mock_index: 0,
         model_pass_count: 0,
         retrieval_steps: Vec::new(),
         phases: Vec::new(),
@@ -131,7 +129,20 @@ pub async fn run_decomposed_broad_rewrite(
         state.model_profile,
         Vec::new(),
     );
-    let sections = detect_document_sections(&assembly.document.content);
+    // Keep source-preserving partitions small enough for a plan, a local blueprint and a repair.
+    // The final renderer rechecks every attempt, including variable model-produced instructions.
+    let pinned = assembly
+        .context_candidates
+        .iter()
+        .filter(|c| super::budget::required(c))
+        .fold(0usize, |n, c| n.saturating_add(c.content.len()));
+    let allowance = rewrite_section_allowance(state.context_limit, state.question.len(), pinned);
+    let sections = bounded_sections(&assembly.document.content, allowance)?;
+    if sections.len().saturating_mul(2).saturating_add(3) > 128 {
+        return Err(
+            "attempt_limit: narrow the proposed rewrite or use a larger verified window".into()
+        );
+    }
     if sections.is_empty() {
         return Ok(failure_response(
             &state,
@@ -183,6 +194,13 @@ pub async fn run_decomposed_broad_rewrite(
         "rewrite_sections",
     )
     .await?;
+    super::operations::checkpoint()?;
+    if let Err(reason) = check_coverage(
+        &sections,
+        section_traces.iter().filter(|t| t.status == "success").map(|t| t.section_id.as_str()),
+    ) {
+        state.errors.push(reason);
+    }
     let mut parsed_response = assembled_structured_response(&state, &actions);
     let staged_edit = if state.errors.is_empty() {
         staged_edit_from_response(&assembly.document, &mut parsed_response, true)
@@ -247,10 +265,6 @@ async fn run_semantic_contract_phase(
     sections: &[DocumentSection],
     prepared_request: &mut AssistantPreparedRequest,
 ) -> Result<Option<String>, String> {
-    if !should_run_semantic_contract_phase(state) {
-        return Ok(None);
-    }
-
     *prepared_request = build_decomposed_prepared_request(
         "semantic-contract",
         assembly,
@@ -274,16 +288,6 @@ async fn run_semantic_contract_phase(
         },
     });
     Ok(Some(block))
-}
-
-/// Implements the should run semantic contract phase operation for Assistant rewrite
-/// decomposition.
-fn should_run_semantic_contract_phase(state: &DecomposedRewriteState<'_>) -> bool {
-    if state.has_mock_responses() {
-        return state.pending_mock_contains(SEMANTIC_REWRITE_CONTRACT_WORKFLOW);
-    }
-
-    state.model_profile.is_some()
 }
 
 /// Produces the analysis summary that guides broad rewrite planning.
@@ -412,7 +416,13 @@ async fn run_plan_phase(
             .push("Recovered section plan from analysis or full document sections.".to_string());
     }
 
-    dedupe_plan(&mut plan);
+    // Each declared target must occur exactly once. A model may order its plan by
+    // priority, but execution and assembly remain in source order.
+    if response.metadata["sections"].as_array().is_some_and(|rows| rows.len() != plan.len()) {
+        return Err("incomplete_coverage: unknown rewrite target".into());
+    }
+    plan.sort_by_key(|entry| entry.range_start);
+    check_coverage(sections, plan.iter().map(|entry| entry.section_id.as_str()))?;
     state.phases.push(AssistantRewritePhaseTrace {
         phase: "plan".to_string(),
         status: if plan.is_empty() { "error" } else { "success" }.to_string(),
@@ -479,12 +489,18 @@ async fn run_section_rewrite_phase(
                     vec![
                         sections_catalog_block(sections),
                         blueprint.clone(),
-                        target_section_block(section, section_plan, correction.as_deref()),
+                        target_section_block(
+                            sections,
+                            section,
+                            section_plan,
+                            correction.as_deref(),
+                        ),
                         section_contract_check_block(),
                     ],
                 ),
             );
             state.section_progress = Some(DecomposedSectionProgress {
+                section_id: section.id.clone(),
                 index: section_index + 1,
                 total: total_sections,
                 title: section.title.clone(),
@@ -581,18 +597,6 @@ async fn run_section_blueprint_phase(
     section_total: usize,
 ) -> Result<String, String> {
     let fallback = fallback_section_blueprint(section_plan);
-    if state.has_mock_responses() && !state.pending_mock_contains("assistant_rewrite_blueprint") {
-        state.phases.push(AssistantRewritePhaseTrace {
-            phase: "blueprint".to_string(),
-            status: "fallback".to_string(),
-            summary: format!(
-                "Used app-owned rewrite blueprint for {} because no blueprint fixture was supplied.",
-                section.id
-            ),
-        });
-        return Ok(fallback);
-    }
-
     let mut correction = initial_correction.map(ToString::to_string);
     let mut last_errors = Vec::new();
     for attempt in 0..=BLUEPRINT_REPAIR_ATTEMPTS {
@@ -606,12 +610,13 @@ async fn run_section_blueprint_phase(
                 semantic_contract,
                 vec![
                     sections_catalog_block(sections),
-                    target_section_block(section, section_plan, correction.as_deref()),
+                    target_section_block(sections, section, section_plan, correction.as_deref()),
                     blueprint_contract_check_block(),
                 ],
             ),
         );
         state.section_progress = Some(DecomposedSectionProgress {
+            section_id: section.id.clone(),
             index: section_index,
             total: section_total,
             title: section.title.clone(),
@@ -664,24 +669,15 @@ async fn run_section_blueprint_phase(
     Ok(fallback)
 }
 
-/// Tracks shared state while broad rewrite phases consume mock or live responses.
+/// The workflow determines each phase independently from provider responses.
 impl DecomposedRewriteState<'_> {
-    /// Reports whether the decomposition run should consume fixture responses.
-    fn has_mock_responses(&self) -> bool {
-        !self.mock_responses.is_empty()
-    }
-
-    /// Checks upcoming mock responses for expected markers without consuming them.
-    fn pending_mock_contains(&self, needle: &str) -> bool {
-        self.mock_responses.get(self.mock_index).is_some_and(|response| response.contains(needle))
-    }
-
-    /// Pulls the next mock response or requests the next live model response.
+    /// Consume the chosen phase only after composing its full, target-specific request.
     async fn next_model_response(
         &mut self,
         prepared_request: &AssistantPreparedRequest,
         options: ChatCompletionOptions,
     ) -> Result<String, String> {
+        super::operations::checkpoint()?;
         self.model_pass_count += 1;
         let pass_number = self.model_pass_count;
         let task_name = decomposed_task_name(&prepared_request.instruction_template_id);
@@ -692,24 +688,23 @@ impl DecomposedRewriteState<'_> {
             pass_number,
             None,
         );
-        if let Some(mock) = self.mock_responses.get(self.mock_index) {
-            self.mock_index += 1;
-            progress_task.complete("Fixture response loaded.");
-            return Ok(mock.clone());
-        }
-
         let Some(profile) = self.model_profile else {
             let error = "A model profile is required for decomposed broad rewrites.".to_string();
             progress_task.fail(error.clone());
             return Err(error);
         };
 
-        match send_chat_completion_with_options_and_timeout_detailed(
-            profile,
-            &prepared_request.messages,
-            options,
-            Duration::from_secs(DECOMPOSED_TIMEOUT_SECS),
-            "Assistant broad rewrite phase timed out.",
+        let target = self.section_progress.as_ref().map(|section| section.section_id.clone());
+        match super::model_client::phase(
+            &task_name,
+            target,
+            send_chat_completion_with_options_and_timeout_detailed(
+                profile,
+                &prepared_request.messages,
+                options,
+                Duration::from_secs(DECOMPOSED_TIMEOUT_SECS),
+                "Assistant broad rewrite phase timed out.",
+            ),
         )
         .await
         {
@@ -799,55 +794,46 @@ fn build_decomposed_prepared_request(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let context_block = assembly
-        .context_candidates
-        .iter()
-        .map(|candidate| {
-            format!(
-                "- [{} / {}] {}: {} ({})",
-                candidate.source,
-                candidate.inclusion,
-                candidate.title,
-                candidate.content,
-                candidate.reason
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let story_function_ledger = story_function_ledger_block(&assembly.document.content);
+    // A bounded preview never copies the entire original back into a section prompt.
+    let mut context_candidates = assembly.context_candidates.clone();
     let system_prompt = match phase {
         "semantic-contract" => SEMANTIC_REWRITE_CONTRACT_PROMPT,
         "analyze" => ANALYZE_PROMPT,
         "blueprint" => BLUEPRINT_PROMPT,
         "plan" => PLAN_PROMPT,
-        "section" => SECTION_PROMPT,
         _ => SECTION_PROMPT,
     };
-    let mut user_content = format!(
-        "Question:\n{question}\n\nActive document title:\n{}\n\nComplete active document text:\n{}\n\nOriginal story function ledger:\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
-        assembly.active_document.title,
-        assembly.document.content,
-        story_function_ledger,
-        if context_block.is_empty() { "None".to_string() } else { context_block },
-        if catalog_block.is_empty() { "None".to_string() } else { catalog_block },
-    );
-    for block in extra_blocks {
-        if !block.trim().is_empty() {
-            user_content.push_str("\n\n");
-            user_content.push_str(block.trim());
+    let render = |context_block: &str| {
+        let mut user_content = format!(
+            "Question:\n{question}\n\nActive document title:\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
+            assembly.active_document.title,context_block,if catalog_block.is_empty() {"None"} else {&catalog_block});
+        for block in &extra_blocks {
+            if !block.trim().is_empty() {
+                user_content.push_str("\n\n");
+                user_content.push_str(block);
+            }
         }
-    }
-    let messages = vec![
-        AssistantModelMessage {
-            role: "system".to_string(),
-            content: system_prompt.trim().to_string(),
-        },
-        AssistantModelMessage { role: "user".to_string(), content: user_content },
-    ];
+        user_content
+    };
+    let mut messages = vec![AssistantModelMessage {
+        role: "system".into(),
+        content: system_prompt.trim().to_owned(),
+    }];
     let mut context_plan = assembly.context_plan.clone();
-    context_plan.workflow = DECOMPOSED_WORKFLOW.to_string();
-    context_plan.estimated_input_tokens =
-        messages.iter().map(|message| estimate_tokens(&message.content)).sum();
+    context_plan.workflow = DECOMPOSED_WORKFLOW.to_owned();
+    let options = if phase == "section" {
+        broad_rewrite_options(model_profile)
+    } else {
+        ChatCompletionOptions::rewrite_planning()
+    };
+    super::budget::fit_rendered(
+        &mut context_plan,
+        &mut messages,
+        &mut context_candidates,
+        options.output_class,
+        options.max_tokens,
+        render,
+    );
 
     AssistantPreparedRequest {
         workflow: DECOMPOSED_WORKFLOW.to_string(),
@@ -859,13 +845,13 @@ fn build_decomposed_prepared_request(
             story_id: assembly.active_document.story_id.clone(),
             document_id: assembly.active_document.document_id.clone(),
             title: assembly.active_document.title.clone(),
-            excerpt: assembly.document.content.clone(),
+            excerpt: String::new(),
             word_count: assembly.active_document.word_count,
             scene_count: assembly.active_document.scene_count,
         },
         document_catalog,
         context_plan,
-        context_candidates: assembly.context_candidates.clone(),
+        context_candidates,
         messages,
     }
 }
@@ -900,12 +886,20 @@ fn sections_catalog_block(sections: &[DocumentSection]) -> String {
         .iter()
         .map(|section| {
             format!(
-                "- {} | {} | chars {}..{} | {} words",
+                "- {} | {} | chars {}..{} | {} words | source cue: {}",
                 section.id,
                 section.title,
                 section.range_start,
                 section.range_end,
-                count_words(&section.text)
+                count_words(&section.text),
+                section
+                    .text
+                    .lines()
+                    .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
+                    .unwrap_or("")
+                    .chars()
+                    .take(36)
+                    .collect::<String>()
             )
         })
         .collect::<Vec<_>>()
@@ -915,12 +909,15 @@ fn sections_catalog_block(sections: &[DocumentSection]) -> String {
 
 /// Implements the target section block operation for Assistant rewrite decomposition.
 fn target_section_block(
+    sections: &[DocumentSection],
     section: &DocumentSection,
     plan: &AssistantRewriteSectionPlan,
     correction: Option<&str>,
 ) -> String {
+    let index = sections.iter().position(|s| s.id == section.id).expect("validated target");
+    let (before, after) = read_only_overlap(sections, index, 96);
     let mut block = format!(
-        "Target section id:\n{}\n\nTarget section title:\n{}\n\nTarget section active-document char range:\n{}..{}\n\nRewrite reason:\n{}\n\nTarget section exact text:\n{}",
+        "Read-only neighbors (never rewrite):\nBefore: {before}\nAfter: {after}\n\nTarget section id:\n{}\n\nTarget section title:\n{}\n\nTarget section active-document char range:\n{}..{}\n\nRewrite reason:\n{}\n\nTarget section exact text:\n{}",
         section.id,
         section.title,
         section.range_start,
@@ -1102,13 +1099,6 @@ fn plan_from_section(section: &DocumentSection, reason: &str) -> AssistantRewrit
         range_end: section.range_end,
         reason: reason.to_string(),
     }
-}
-
-/// Implements the dedupe plan operation for Assistant rewrite decomposition.
-fn dedupe_plan(plan: &mut Vec<AssistantRewriteSectionPlan>) {
-    let mut seen = HashSet::new();
-    plan.retain(|section| seen.insert(section.section_id.clone()));
-    plan.sort_by_key(|section| section.range_start);
 }
 
 /// Implements the response contract errors operation for Assistant rewrite decomposition.
@@ -1470,10 +1460,25 @@ fn count_words(content: &str) -> usize {
 /// Implements the broad rewrite options operation for Assistant rewrite decomposition.
 fn broad_rewrite_options(profile: Option<&ModelProfile>) -> ChatCompletionOptions {
     profile.map(ChatCompletionOptions::broad_markdown_rewrite).unwrap_or(ChatCompletionOptions {
+        output_class: crate::models::context::OutputClass::Prose,
         temperature: 0.45,
         top_p: Some(0.85),
         seed: None,
         max_tokens: Some(12_288),
         json_response: false,
     })
+}
+/// Conservative initial cap for a section. Keep room for evolving planning context and
+/// the response. Admission still validates every final prompt, including repair text.
+pub fn rewrite_section_allowance(window: usize, question_bytes: usize, pin_bytes: usize) -> usize {
+    let reserve =
+        super::budget::plan_budget(window, 0, crate::models::context::OutputClass::Prose, None);
+    let fixed = SECTION_PROMPT
+        .len()
+        .saturating_add(question_bytes)
+        .saturating_add(pin_bytes)
+        .saturating_add(reserve.margin)
+        .saturating_add(reserve.minimum)
+        .saturating_add(1024);
+    window.saturating_sub(fixed) / 2
 }

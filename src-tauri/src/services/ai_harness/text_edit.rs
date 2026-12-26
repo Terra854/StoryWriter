@@ -23,6 +23,9 @@ pub fn resolve_text_edit_for_content(
     let (range_start, range_end, original_text) =
         resolve_text_edit_range(content, original_text, range, edit_label)?;
 
+    if replacement_text.trim().is_empty() || replacement_text == original_text {
+        return Err(format!("{edit_label} has an empty or unchanged replacement."));
+    }
     Ok(ResolvedTextEdit {
         range_start,
         range_end,
@@ -39,13 +42,15 @@ fn resolve_text_edit_range(
     edit_label: &str,
 ) -> Result<(usize, usize, String), String> {
     if let Some((start, end)) = range {
-        let ranged_text = match slice_by_char_range(content, start, end) {
+        if start > end {
+            return Err(format!("{edit_label} has a reversed range."));
+        }
+        let ranged_text = match slice_by_utf16_range(content, start, end) {
             Some(ranged_text) => ranged_text,
             None => {
-                if let Some(expected) = original_text {
-                    return find_unique_text_range(content, expected, edit_label);
-                }
-                return Err(format!("{edit_label} target range is outside the active document."));
+                return Err(format!(
+                    "{edit_label} target range is invalid or outside the active document."
+                ))
             }
         };
 
@@ -55,7 +60,7 @@ fn resolve_text_edit_range(
             }
         }
 
-        return Ok((start, end, ranged_text));
+        return Ok((start, end, ranged_text.to_string()));
     }
 
     if let Some(original_text) = original_text {
@@ -65,7 +70,29 @@ fn resolve_text_edit_range(
     Err(format!("{edit_label} did not include a safe target range or exact original text."))
 }
 
-/// Implements the slice by char range operation for Text edit.
+/// Convert browser half-open UTF-16 offsets without rounding across a surrogate pair.
+pub fn slice_by_utf16_range(content: &str, start: usize, end: usize) -> Option<&str> {
+    if start > end {
+        return None;
+    }
+    let mut position = 0;
+    let mut first = None;
+    for (byte, ch) in content.char_indices().chain(std::iter::once((content.len(), '\0'))) {
+        if position == start {
+            first = Some(byte);
+        }
+        if position == end {
+            return content.get((first?)..byte);
+        }
+        if position > end {
+            return None;
+        }
+        position = position.checked_add(ch.len_utf16())?;
+    }
+    None
+}
+
+/// Section planning counts Rust characters and is separate from editor offsets.
 pub fn slice_by_char_range(content: &str, start: usize, end: usize) -> Option<String> {
     if start > end || end > content.chars().count() {
         return None;
@@ -93,8 +120,8 @@ fn byte_index_for_char_offset(content: &str, offset: usize) -> Option<usize> {
     content.char_indices().nth(offset).map(|(index, _)| index)
 }
 
-/// Implements the find unique text range operation for Text edit.
-fn find_unique_text_range(
+/// Resolve a unique edit or audit quote to browser offsets, rejecting overlapping matches.
+pub(crate) fn find_unique_text_range(
     content: &str,
     original_text: &str,
     edit_label: &str,
@@ -103,16 +130,16 @@ fn find_unique_text_range(
         return Err(format!("{edit_label} original text was empty."));
     }
 
-    let matches = content.match_indices(original_text).collect::<Vec<_>>();
-    match matches.as_slice() {
-        [(byte_start, matched)] => {
-            let start = content[..*byte_start].chars().count();
-            let end = start + matched.chars().count();
-            Ok((start, end, matched.to_string()))
-        }
-        [] => Err(format!("{edit_label} original text was not found in the active document.")),
-        _ => Err(format!(
+    let byte_start = content.find(original_text).ok_or_else(|| {
+        format!("{edit_label} original text was not found in the active document.")
+    })?;
+    // Search one scalar past the start so overlapping matches such as 'aa' in 'aaa' count.
+    let next = byte_start + original_text.chars().next().unwrap().len_utf8();
+    if content[next..].contains(original_text) {
+        return Err(format!(
             "{edit_label} original text matched multiple places; ask for a more specific edit."
-        )),
+        ));
     }
+    let start = content[..byte_start].encode_utf16().count();
+    Ok((start, start + original_text.encode_utf16().count(), original_text.to_owned()))
 }

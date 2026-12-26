@@ -18,7 +18,7 @@ impl Default for TemperatureDefaults {
     }
 }
 
-/// Carries Model Profile data across the Model profile backend boundary.
+/// Private runtime settings. A resolved key is used only to authorize the transport.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelProfile {
     pub id: String,
@@ -27,7 +27,7 @@ pub struct ModelProfile {
     pub model_name: String,
     pub request_mode: String,
     pub context_limit: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     #[serde(default)]
     pub temperature_defaults: TemperatureDefaults,
@@ -75,4 +75,57 @@ fn default_broad_rewrite_strategy() -> String {
 /// Implements the default true operation for Model profile.
 fn default_true() -> bool {
     true
+}
+
+/// Settings and advisory evidence safe to return to a renderer. No credential reference crosses IPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PublicModelProfile {
+    pub id: String,
+    pub name: String,
+    pub model_service_address: String,
+    pub model_name: String,
+    pub request_mode: String,
+    pub context_limit: usize,
+    pub temperature_defaults: TemperatureDefaults,
+    pub decomposition_enabled: bool,
+    pub broad_rewrite_strategy: String,
+    pub supports_json_response_format: bool,
+    pub structured_output_reliability: String,
+    pub long_form_suitability: String,
+    pub capability_notes: Vec<String>,
+    pub capability_warnings: Vec<String>,
+    pub compatibility_status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_tested_at: Option<String>,
+    pub has_credential: bool,
+    pub credential_storage: String,
+}
+
+impl PublicModelProfile {
+    /// Deliberately project the allowlisted settings rather than cloning private fields into IPC.
+    pub(crate) fn from_profile(profile: ModelProfile, storage: &str) -> Self {
+        Self {
+            id: profile.id,
+            name: profile.name,
+            model_service_address: profile.model_service_address,
+            model_name: profile.model_name,
+            request_mode: profile.request_mode,
+            context_limit: profile.context_limit,
+            temperature_defaults: profile.temperature_defaults,
+            decomposition_enabled: profile.decomposition_enabled,
+            broad_rewrite_strategy: profile.broad_rewrite_strategy,
+            supports_json_response_format: profile.supports_json_response_format,
+            structured_output_reliability: profile.structured_output_reliability,
+            long_form_suitability: profile.long_form_suitability,
+            capability_notes: profile.capability_notes,
+            capability_warnings: profile.capability_warnings,
+            compatibility_status: profile.compatibility_status,
+            created_at: profile.created_at,
+            updated_at: profile.updated_at,
+            last_tested_at: profile.last_tested_at,
+            has_credential: matches!(storage, "session" | "native"),
+            credential_storage: storage.into(),
+        }
+    }
 }

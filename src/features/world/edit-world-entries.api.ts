@@ -32,6 +32,15 @@ export function updateWorldEntry(
   input: SaveWorldEntryInput,
 ): Promise<WorldEntryDetails> {
   return invokeCommand<WorldEntryDetails>('update_world_entry', {
+    ...(input.diskVersion || input.revisionSource || input.revisionSummary
+      ? {
+          guard: {
+            expected_disk_version: input.diskVersion ?? null,
+            revision_source: input.revisionSource ?? null,
+            revision_summary: input.revisionSummary ?? null,
+          },
+        }
+      : {}),
     request: {
       project_path: projectPath,
       entry_id: input.entryId,
@@ -84,6 +93,7 @@ export function acceptWorldEntryEditProposal(
   proposal: WorldEntryEditProposal,
 ): Promise<WorldEntryDetails> {
   return invokeCommand<WorldEntryDetails>('accept_world_entry_edit_proposal', {
+    ...(proposal.expected_disk_version ? { reviewedId: proposal.id } : {}),
     request: {
       project_path: projectPath,
       proposal,

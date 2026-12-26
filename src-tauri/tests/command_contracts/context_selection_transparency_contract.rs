@@ -20,6 +20,7 @@ fn context_selection_command_returns_budget_summary() {
             )],
             estimated_input_tokens: 80,
             limit: 32768,
+            budget: None,
         },
     });
 

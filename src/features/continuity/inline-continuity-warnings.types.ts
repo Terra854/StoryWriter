@@ -2,7 +2,11 @@
  * Defines TypeScript contracts for Inline continuity warnings. These shapes mirror backend
  * responses, project files, or shared UI state used by the continuity code.
  */
-import type { ContinuityIssue, ContinuityIssueRange } from './continuity-audit.types';
+import type {
+  AuditCitation,
+  ContinuityIssue,
+  ContinuityIssueRange,
+} from './continuity-audit.types';
 
 /**
  * Describes the Inline Continuity Warnings Request shape used by the Inline continuity
@@ -47,4 +51,5 @@ export interface InlineContinuityWarningInput {
   documentId?: string | null;
   content: string;
   issues: ContinuityIssue[];
+  evidence?: Record<string, AuditCitation[]>;
 }

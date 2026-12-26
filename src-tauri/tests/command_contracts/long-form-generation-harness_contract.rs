@@ -43,7 +43,8 @@ fn long_form_generation_command_returns_contract_outputs() {
     assert_eq!(result.status, "completed");
     assert_eq!(result.summary.chapters, 2);
     assert!(result.summary.word_count >= 240);
-    assert!(result.run_status.can_resume);
+    // Completed runs are inspectable, never appendable.
+    assert!(!result.run_status.can_resume);
     assert_eq!(result.outputs.manuscript_paths.len(), 2);
     assert!(!result.context_choices.is_empty());
     assert!(!result.quality_findings.is_empty());

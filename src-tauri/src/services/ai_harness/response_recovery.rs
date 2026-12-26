@@ -93,17 +93,17 @@ pub fn recover_malformed_response(
     interpret_structured_response(request)
 }
 
-/// Implements the recovery trace operation for Response recovery.
+/// Persist operational counts only. Parser notes and response bodies can contain author text.
 pub fn recovery_trace(
     raw_response: &str,
     interpretation: &StructuredResponseInterpretResult,
 ) -> ResponseRecoveryTrace {
     ResponseRecoveryTrace {
-        workflow: interpretation.response.workflow.clone(),
+        workflow: interpretation.contract.workflow.clone(),
         recovered: interpretation.recovered,
         safe_failure: interpretation.safe_failure,
-        recovery_notes: interpretation.recovery_notes.clone(),
-        raw_response: raw_response.to_string(),
+        note_count: interpretation.recovery_notes.len(),
+        response_bytes: raw_response.len(),
     }
 }
 

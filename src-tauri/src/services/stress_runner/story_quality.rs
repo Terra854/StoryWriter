@@ -9,6 +9,11 @@ use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
 
+/// Blind packets and scoring share one compatibility gate and keep prose out of operator summaries.
+#[path = "blind_review.rs"]
+mod blind_review;
+pub use blind_review::{blind_close, blind_create, blind_vote, compare_reports, score_evidence};
+
 use crate::models::stress_runner_decomposition::{
     StressHarnessAggregationSummary, StressHarnessPhaseArtifact, StressHarnessPhaseTrace,
     StressHarnessResumePoint,
@@ -51,8 +56,8 @@ pub fn evaluate_story_quality(
     );
     let route_mode = route_selection.route_mode.clone();
     let metrics = request.documents.iter().map(document_metrics).collect::<Vec<_>>();
-    let scores = score_documents(&request.documents, &metrics);
-    let mut findings = findings_for_scores(&request.documents, &metrics, &scores);
+    let mut findings = format_findings(&request.documents);
+    let scores = format_scores(request.documents.len(), findings.len());
     findings.extend(goal_findings(&request.evaluation_goals, &request.documents));
     let duplicate_findings_removed = dedupe_findings(&mut findings);
     findings.sort_by(|left, right| {
@@ -61,7 +66,7 @@ pub fn evaluate_story_quality(
             .then_with(|| left.dimension.cmp(&right.dimension))
             .then_with(|| left.document_id.cmp(&right.document_id))
     });
-    let overall_score = scores.average();
+    let overall_score = scores.response_format_adherence;
     let summary = quality_summary(overall_score, &findings);
     let aggregation_summary = aggregation_summary(&findings, duplicate_findings_removed);
     let mut phase_trace = Vec::new();
@@ -77,7 +82,7 @@ pub fn evaluate_story_quality(
             QualityPhaseRecord {
                 id: "section_scoring",
                 label: "Section Scoring",
-                summary: "Documents were scored independently before aggregation.",
+                summary: "Descriptive counts were computed separately for each document.",
                 changed_dimension: Some("validation_policy"),
                 payload: json!({
                     "metrics": &metrics,
@@ -95,7 +100,7 @@ pub fn evaluate_story_quality(
             QualityPhaseRecord {
                 id: "finding_extraction",
                 label: "Finding Extraction",
-                summary: "Rubric strengths and weaknesses were extracted from section scores.",
+                summary: "Unresolved formatting markers were recorded for human review.",
                 changed_dimension: Some("prompt_strategy"),
                 payload: json!({
                     "finding_count": findings.len(),
@@ -131,7 +136,7 @@ pub fn evaluate_story_quality(
             QualityPhaseRecord {
                 id: "rubric_aggregation",
                 label: "Rubric Aggregation",
-                summary: "Section scores were aggregated into the final rubric score.",
+                summary: "The report records the share of documents free of unresolved markers.",
                 changed_dimension: Some("route_selection"),
                 payload: json!({
                     "scores": &scores,
@@ -365,201 +370,40 @@ fn document_metrics(document: &StoryQualityDocumentInput) -> StoryQualityMetric 
     }
 }
 
-/// Implements the score documents operation for Story quality.
-fn score_documents(
-    documents: &[StoryQualityDocumentInput],
-    metrics: &[StoryQualityMetric],
-) -> StoryQualityScores {
-    let word_count = metrics.iter().map(|metric| metric.word_count).sum::<usize>();
-    let paragraph_count = metrics.iter().map(|metric| metric.paragraph_count).sum::<usize>();
-    let dialogue_count = metrics.iter().map(|metric| metric.dialogue_count).sum::<usize>();
-    let sensory_hits = metrics.iter().map(|metric| metric.sensory_detail_hits).sum::<usize>();
-    let action_hits = metrics.iter().map(|metric| metric.concrete_action_hits).sum::<usize>();
-    let repeated_lines = metrics.iter().map(|metric| metric.repeated_line_count).sum::<usize>();
-    let all_content =
-        documents.iter().map(|document| document.content.as_str()).collect::<Vec<_>>().join("\n\n");
-    let sentence_lengths = sentence_lengths(&all_content);
-    let avg_sentence = if sentence_lengths.is_empty() {
-        0.0
-    } else {
-        sentence_lengths.iter().sum::<usize>() as f32 / sentence_lengths.len() as f32
-    };
-    let lexical_variation = lexical_variation(&all_content);
-    let transition_hits = keyword_hits(&all_content, transition_words());
-    let emotion_hits = keyword_hits(&all_content, emotion_words());
-    let unresolved_markers = unresolved_marker_count(&all_content);
-
+/// The legacy numeric field reports only the share of documents without explicit
+/// placeholders on the original 1–5 scale. There is no automated literary score.
+fn format_scores(total: usize, flagged: usize) -> StoryQualityScores {
+    let clean = total.saturating_sub(flagged);
     StoryQualityScores {
-        narrative_coherence: clamp_score(
-            2.4 + threshold_bonus(paragraph_count, 3, 0.7)
-                + threshold_bonus(transition_hits, 1, 0.5)
-                + threshold_bonus(word_count, 250, 0.4)
-                - repeated_lines as f32 * 0.35,
-        ),
-        character_consistency: clamp_score(
-            3.4 + threshold_bonus(dialogue_count + emotion_hits, 2, 0.5)
-                - keyword_hits(&all_content, contradiction_words()) as f32 * 0.3
-                - repeated_lines as f32 * 0.2,
-        ),
-        voice: clamp_score(
-            2.7 + lexical_variation * 2.0 + threshold_bonus(dialogue_count, 1, 0.35)
-                - repeated_lines as f32 * 0.25,
-        ),
-        pacing: clamp_score(
-            3.1 + if (8.0..=28.0).contains(&avg_sentence) { 0.8 } else { -0.4 }
-                + threshold_bonus(paragraph_count, 4, 0.35)
-                - repeated_lines as f32 * 0.2,
-        ),
-        scene_craft: clamp_score(
-            2.3 + threshold_bonus(action_hits, 3, 0.65)
-                + threshold_bonus(sensory_hits, 2, 0.65)
-                + threshold_bonus(dialogue_count, 1, 0.25),
-        ),
-        emotional_believability: clamp_score(
-            2.6 + threshold_bonus(emotion_hits, 2, 0.65) + threshold_bonus(dialogue_count, 2, 0.45),
-        ),
-        continuity: clamp_score(
-            4.4 - repeated_lines as f32 * 0.35
-                - keyword_hits(&all_content, contradiction_words()) as f32 * 0.25,
-        ),
-        prose_quality: clamp_score(
-            2.8 + lexical_variation * 1.4
-                + if (10.0..=32.0).contains(&avg_sentence) { 0.45 } else { -0.3 }
-                + threshold_bonus(sensory_hits + action_hits, 5, 0.35)
-                - unresolved_markers as f32 * 0.4,
-        ),
-        response_format_adherence: clamp_score(5.0 - unresolved_markers as f32 * 0.7),
+        narrative_coherence: None,
+        character_consistency: None,
+        voice: None,
+        pacing: None,
+        scene_craft: None,
+        emotional_believability: None,
+        continuity: None,
+        prose_quality: None,
+        response_format_adherence: 1.0 + 4.0 * clean as f32 / total as f32,
     }
 }
 
-/// Implements the findings for scores operation for Story quality.
-fn findings_for_scores(
-    documents: &[StoryQualityDocumentInput],
-    metrics: &[StoryQualityMetric],
-    scores: &StoryQualityScores,
-) -> Vec<StoryQualityFinding> {
-    let document_id = lowest_signal_document(metrics)
-        .or_else(|| documents.first().map(|document| document.document_id.clone()))
-        .unwrap_or_else(|| "document".to_string());
-    let mut findings = Vec::new();
-    push_score_finding(
-        &mut findings,
-        "narrative_coherence",
-        scores.narrative_coherence,
-        &document_id,
-        "Check whether each scene beat has a clear cause-and-effect link.",
-    );
-    push_score_finding(
-        &mut findings,
-        "character_consistency",
-        scores.character_consistency,
-        &document_id,
-        "Check whether character choices emerge from established desire, fear, and knowledge.",
-    );
-    push_score_finding(
-        &mut findings,
-        "voice",
-        scores.voice,
-        &document_id,
-        "Vary diction and sentence texture while keeping the narrator's perspective stable.",
-    );
-    push_score_finding(
-        &mut findings,
-        "pacing",
-        scores.pacing,
-        &document_id,
-        "Balance summary, action, reflection, and turns so the chapter does not flatten.",
-    );
-    push_score_finding(
-        &mut findings,
-        "scene_craft",
-        scores.scene_craft,
-        &document_id,
-        "Anchor the scene in concrete action, sensory detail, and a visible objective.",
-    );
-    push_score_finding(
-        &mut findings,
-        "emotional_believability",
-        scores.emotional_believability,
-        &document_id,
-        "Make the emotional turn legible through behavior rather than explanation alone.",
-    );
-    push_score_finding(
-        &mut findings,
-        "continuity",
-        scores.continuity,
-        &document_id,
-        "Resolve repeated or contradictory beats before comparing runs.",
-    );
-    push_score_finding(
-        &mut findings,
-        "prose_quality",
-        scores.prose_quality,
-        &document_id,
-        "Replace generic statements with precise image, action, and consequence.",
-    );
-    push_score_finding(
-        &mut findings,
-        "response_format_adherence",
-        scores.response_format_adherence,
-        &document_id,
-        "Remove unresolved template markers or malformed Markdown before evaluation.",
-    );
-
-    if findings.iter().all(|finding| finding.kind != "weakness") {
-        findings.push(StoryQualityFinding {
-            id: "prose_quality-watch".to_string(),
-            severity: "Info".to_string(),
-            dimension: "prose_quality".to_string(),
-            document_id,
-            kind: "weakness".to_string(),
-            location_hint: "whole manuscript".to_string(),
-            message: "No major local rubric weakness was detected; human review should still check freshness and taste.".to_string(),
-            suggested_improvement: "Use this as a baseline and compare against human notes or later model-judge evaluation.".to_string(),
-        });
-    }
-    findings
-}
-
-/// Implements the push score finding operation for Story quality.
-fn push_score_finding(
-    findings: &mut Vec<StoryQualityFinding>,
-    dimension: &str,
-    score: f32,
-    document_id: &str,
-    suggestion: &str,
-) {
-    let (severity, kind, message) = if score < 2.8 {
-        (
-            "High",
-            "weakness",
-            format!("{dimension} scored {score:.1}; this dimension needs focused revision."),
-        )
-    } else if score < 3.6 {
-        (
-            "Warning",
-            "weakness",
-            format!("{dimension} scored {score:.1}; the manuscript is serviceable but thin here."),
-        )
-    } else if score >= 4.2 {
-        (
-            "Info",
-            "strength",
-            format!("{dimension} scored {score:.1}; this is a relative strength for this run."),
-        )
-    } else {
-        return;
-    };
-    findings.push(StoryQualityFinding {
-        id: format!("{}-{}", dimension, findings.len() + 1),
-        severity: severity.to_string(),
-        dimension: dimension.to_string(),
-        document_id: document_id.to_string(),
-        kind: kind.to_string(),
-        location_hint: "whole manuscript".to_string(),
-        message,
-        suggested_improvement: suggestion.to_string(),
-    });
+/// A concrete marker produces at most one flag per document. Style counts are descriptive.
+fn format_findings(documents: &[StoryQualityDocumentInput]) -> Vec<StoryQualityFinding> {
+    documents
+        .iter()
+        .filter(|d| unresolved_marker_count(&d.content) > 0)
+        .map(|d| StoryQualityFinding {
+            id: format!("format-marker-{}", d.document_id),
+            severity: "Warning".to_string(),
+            dimension: "response_format_adherence".to_string(),
+            document_id: d.document_id.clone(),
+            kind: "format_marker".to_string(),
+            location_hint: "Document text".to_string(),
+            message: "Possible unresolved placeholder found.".to_string(),
+            suggested_improvement: "Check whether the marker belongs in the final text."
+                .to_string(),
+        })
+        .collect()
 }
 
 /// Implements the goal findings operation for Story quality.
@@ -574,48 +418,44 @@ fn goal_findings(
         .first()
         .map(|document| document.document_id.clone())
         .unwrap_or_else(|| "document".to_string());
+    // Reuse the first ordinal for equal goals. Raw goal text stays local and the
+    // aggregate can still distinguish repeated input from genuinely different goals.
+    let mut first = std::collections::BTreeMap::new();
     goals
         .iter()
         .enumerate()
-        .map(|(index, goal)| StoryQualityFinding {
-            id: format!("evaluation-goal-{}", index + 1),
-            severity: "Info".to_string(),
-            dimension: "evaluation_goals".to_string(),
-            document_id: document_id.clone(),
-            kind: "strength".to_string(),
-            location_hint: "run metadata".to_string(),
-            message: format!("Evaluation considered goal: {}.", fallback(goal, "generic story quality")),
-            suggested_improvement:
-                "Compare automated rubric findings against this scenario-specific goal during review."
-                    .to_string(),
+        .map(|(index, goal)| {
+            let index = *first.entry(goal.trim()).or_insert(index);
+            StoryQualityFinding {
+                id: format!("evaluation-goal-{}", index + 1),
+                severity: "Info".to_string(),
+                dimension: "evaluation_goals".to_string(),
+                document_id: document_id.clone(),
+                kind: "observation".to_string(),
+                location_hint: "run metadata".to_string(),
+                message: format!("Review goal {} recorded.", index + 1),
+                suggested_improvement:
+                    "Compare this goal with the source material during manual review.".to_string(),
+            }
         })
         .collect()
 }
 
-/// Implements the warnings for request operation for Story quality.
+/// Keep legacy numeric summaries interpretable alongside held-out comparisons.
 fn warnings_for_request(request: &StoryQualityEvaluationRequest) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut warnings =
+        vec!["Scores describe format adherence only. Literary preference requires blind review."
+            .to_string()];
     if request.documents.iter().any(|document| word_count(&document.content) < 120) {
-        warnings.push(
-            "One or more documents are short; quality scores are less stable for small samples."
-                .to_string(),
-        );
-    }
-    if request.genre.trim().is_empty() {
-        warnings.push(
-            "No genre supplied; evaluator used generic story-quality expectations.".to_string(),
-        );
+        warnings.push("Counts from short documents may be unrepresentative.".to_string());
     }
     warnings
 }
 
-/// Implements the quality summary operation for Story quality.
+/// State exactly what was measured even when an older reader only displays the summary.
 fn quality_summary(score: f32, findings: &[StoryQualityFinding]) -> String {
-    let weaknesses = findings.iter().filter(|finding| finding.kind == "weakness").count();
-    let strengths = findings.iter().filter(|finding| finding.kind == "strength").count();
-    format!(
-        "Story quality score {score:.1}/5.0 with {strengths} strength(s) and {weaknesses} weakness finding(s)."
-    )
+    let flagged = findings.iter().filter(|f| f.kind == "format_marker").count();
+    format!("Format adherence {score:.1}/5.0. Documents with unresolved markers {flagged}. Literary preference unavailable.")
 }
 
 /// Implements the report path operation for Story quality.
@@ -675,59 +515,12 @@ fn repeated_line_count(paragraphs: &[String]) -> usize {
     counts.values().filter(|count| **count > 1).map(|count| count - 1).sum()
 }
 
-/// Implements the sentence lengths operation for Story quality.
-fn sentence_lengths(content: &str) -> Vec<usize> {
-    content.split(['.', '?', '!']).map(word_count).filter(|count| *count > 0).collect()
-}
-
-/// Implements the lexical variation operation for Story quality.
-fn lexical_variation(content: &str) -> f32 {
-    let words = content
-        .split(|character: char| !character.is_alphanumeric())
-        .map(|word| word.to_lowercase())
-        .filter(|word| word.len() > 3)
-        .collect::<Vec<_>>();
-    if words.is_empty() {
-        return 0.0;
-    }
-    let unique = words.iter().cloned().collect::<std::collections::BTreeSet<_>>().len();
-    unique as f32 / words.len() as f32
-}
-
 /// Implements the unresolved marker count operation for Story quality.
 fn unresolved_marker_count(content: &str) -> usize {
     ["{{", "}}", "<placeholder", "lorem ipsum", "todo:"]
         .iter()
         .filter(|marker| content.to_lowercase().contains(**marker))
         .count()
-}
-
-/// Implements the lowest signal document operation for Story quality.
-fn lowest_signal_document(metrics: &[StoryQualityMetric]) -> Option<String> {
-    metrics
-        .iter()
-        .min_by_key(|metric| {
-            metric.word_count
-                + metric.paragraph_count * 25
-                + metric.dialogue_count * 10
-                + metric.sensory_detail_hits * 10
-                + metric.concrete_action_hits * 10
-        })
-        .map(|metric| metric.document_id.clone())
-}
-
-/// Implements the threshold bonus operation for Story quality.
-fn threshold_bonus(value: usize, threshold: usize, bonus: f32) -> f32 {
-    if value >= threshold {
-        bonus
-    } else {
-        0.0
-    }
-}
-
-/// Implements the clamp score operation for Story quality.
-fn clamp_score(value: f32) -> f32 {
-    (value.clamp(1.0, 5.0) * 10.0).round() / 10.0
 }
 
 /// Implements the severity rank operation for Story quality.
@@ -763,33 +556,6 @@ fn action_words() -> &'static [&'static str] {
         "reached", "crossed", "opened", "closed", "turned", "stepped", "ran", "held", "caught",
         "cut", "lifted", "struck", "followed", "waited", "watched",
     ]
-}
-
-/// Implements the transition words operation for Story quality.
-fn transition_words() -> &'static [&'static str] {
-    &["because", "therefore", "after", "before", "then", "when", "until", "while"]
-}
-
-/// Implements the emotion words operation for Story quality.
-fn emotion_words() -> &'static [&'static str] {
-    &[
-        "afraid",
-        "fear",
-        "angry",
-        "grief",
-        "relief",
-        "love",
-        "shame",
-        "hope",
-        "wanted",
-        "refused",
-        "hesitated",
-    ]
-}
-
-/// Implements the contradiction words operation for Story quality.
-fn contradiction_words() -> &'static [&'static str] {
-    &["contradict", "inconsistent", "impossible", "forgot", "suddenly"]
 }
 
 /// Implements the path string operation for Story quality.

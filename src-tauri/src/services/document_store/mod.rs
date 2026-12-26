@@ -13,6 +13,8 @@ pub mod create_stories;
 pub mod delete_documents;
 /// Groups delete stories backend code under the Mod module.
 pub mod delete_stories;
+/// Keep failed-save drafts outside project exports and model diagnostics.
+pub mod draft_recovery;
 /// Groups edit manuscript text backend code under the Mod module.
 pub mod edit_manuscript_text;
 /// Groups focus mode backend code under the Mod module.

@@ -34,6 +34,7 @@ fn example_plan() -> ContextAssemblyPlan {
         )],
         estimated_input_tokens: 120,
         limit: 256,
+        budget: None,
     }
 }
 

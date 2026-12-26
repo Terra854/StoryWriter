@@ -9,9 +9,8 @@ use crate::models::revision::{
     ListRevisionsRequest, ListRevisionsResponse, PreviewRevisionRequest, PreviewRevisionResponse,
     RestoreRevisionRequest, RestoreRevisionResponse, Revision,
 };
-use crate::services::project_store::jsonl_store::append_jsonl;
+use crate::services::project_store::atomic_write::{read_optional, SaveTransaction};
 use crate::services::project_store::project_lifecycle;
-use crate::services::revisions::snapshot_store::write_snapshot;
 use crate::services::world_store::edit_world_entries;
 
 /// Carries Revision Target data across the Revision history backend boundary.
@@ -58,6 +57,21 @@ pub fn record_revision(
     content: &str,
 ) -> Result<Revision, String> {
     let root = root.as_ref();
+    let mut tx = SaveTransaction::begin(root)?;
+    let revision = stage_revision(&mut tx, root, target, source, summary, content)?;
+    tx.commit()?;
+    Ok(revision)
+}
+
+/// Add the immutable previous snapshot and manifest row to the same transaction as the edit.
+pub fn stage_revision(
+    tx: &mut SaveTransaction<'_>,
+    root: &Path,
+    target: RevisionTarget,
+    source: &str,
+    summary: &str,
+    content: &str,
+) -> Result<Revision, String> {
     let id = format!("rev_{}", Uuid::new_v4().simple());
     let snapshot_path = format!(
         "revisions/patches/{}_{}_{}.md",
@@ -65,7 +79,7 @@ pub fn record_revision(
         safe_segment(&target.target_id),
         id,
     );
-    write_snapshot(root.join(&snapshot_path), content)?;
+    tx.stage(&root.join(&snapshot_path), None, content.to_string())?;
 
     let revision = Revision {
         id,
@@ -82,7 +96,15 @@ pub fn record_revision(
         word_count: word_count(content),
         created_at: project_lifecycle::now_rfc3339(),
     };
-    append_jsonl(manifest_path(root), &revision)?;
+    let path = manifest_path(root);
+    let previous = read_optional(&path)?;
+    let mut next = previous.clone().unwrap_or_default();
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&serde_json::to_string(&revision).map_err(|e| e.to_string())?);
+    next.push('\n');
+    tx.stage(&path, previous, next)?;
     Ok(revision)
 }
 
@@ -142,23 +164,14 @@ fn restore_manuscript_revision(
     let current = project_lifecycle::read_document(root, &story_id, &document_id)?;
     ensure_expected_current_matches(&request.expected_current_content, &current.content)?;
 
-    let created_revision = if current.content != content {
-        Some(record_revision(
-            root,
-            manuscript_target(&story_id, &document_id, &current.title),
-            "restored",
-            &format!("Before restoring {}", revision.id),
-            &current.content,
-        )?)
-    } else {
-        None
-    };
-    let restored_document = project_lifecycle::save_document_with_title_without_revision(
+    let (restored_document, created_revision) = project_lifecycle::save_document_internal(
         root,
         &story_id,
         &document_id,
         &content,
         Some(&current.title),
+        Some(("restored", &format!("Before restoring {}", revision.id))),
+        current.disk_version.as_deref(),
     )?;
 
     Ok(RestoreRevisionResponse {
@@ -188,21 +201,14 @@ fn restore_world_entry_revision(
     )?;
     ensure_expected_current_matches(&request.expected_current_content, current.notes.trim_end())?;
 
-    let normalized_content = content.trim_end().to_string();
-    let current_notes = current.notes.trim_end().to_string();
-    let created_revision = if current_notes != normalized_content {
-        Some(record_revision(
+    let (restored_world_entry, created_revision) =
+        edit_world_entries::restore_world_entry_notes_checked(
             root,
-            world_entry_target(&entry_id, &current.entry.name),
-            "restored",
+            &entry_id,
+            &content,
+            Some(&current.disk_version),
             &format!("Before restoring {}", revision.id),
-            &current_notes,
-        )?)
-    } else {
-        None
-    };
-    let restored_world_entry =
-        edit_world_entries::restore_world_entry_notes(root, &entry_id, &normalized_content)?;
+        )?;
 
     Ok(RestoreRevisionResponse {
         revision,

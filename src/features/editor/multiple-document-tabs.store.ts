@@ -39,6 +39,11 @@ export function createOpenDocumentTab(input: OpenDocumentTabInput): OpenDocument
     entryId,
     title: input.title,
     content: input.content,
+    generation: 0,
+    submittedGeneration: null,
+    revisionGeneration: 0,
+    pendingClose: false,
+    diskVersion: input.diskVersion ?? null,
     savedTitle: input.title,
     savedContent: input.content,
     wordCount: input.wordCount ?? 0,
@@ -89,15 +94,17 @@ export function updateOpenDocumentTab(
 ): OpenDocumentTab[] {
   return tabs.map((tab) => {
     if (tab.id !== tabId) return tab;
-    const hasContentPatch = Object.prototype.hasOwnProperty.call(patch, 'content');
-    const hasHistoryPatch = Object.prototype.hasOwnProperty.call(patch, 'historyUndoDepth');
     const next = { ...tab, ...patch };
-    const textDirty = hasHistoryPatch
-      ? next.historyUndoDepth !== next.savedUndoDepth
-      : tab.dirty || (hasContentPatch && next.content !== tab.content);
+    const changed = next.title !== tab.title || next.content !== tab.content;
     return {
       ...next,
-      dirty: next.title !== next.savedTitle || textDirty,
+      generation: tab.generation + (changed ? 1 : 0),
+      revisionGeneration: patch.revisionSource ? tab.generation + 1 : tab.revisionGeneration,
+      // History distinguishes manual retyping. Content guards coalesced edits at equal depth.
+      dirty:
+        next.title !== next.savedTitle ||
+        next.content !== next.savedContent ||
+        next.historyUndoDepth !== next.savedUndoDepth,
     };
   });
 }
@@ -110,14 +117,18 @@ export function renameOpenDocumentTabPersisted(
   tabs: OpenDocumentTab[],
   tabId: string,
   title: string,
+  diskVersion?: string | null,
 ): OpenDocumentTab[] {
   return tabs.map((tab) => {
     if (tab.id !== tabId) return tab;
-    const textDirty = tab.historyUndoDepth !== tab.savedUndoDepth;
+    const textDirty =
+      tab.content !== tab.savedContent || tab.historyUndoDepth !== tab.savedUndoDepth;
     return {
       ...tab,
       title,
       savedTitle: title,
+      generation: tab.generation + 1,
+      diskVersion: diskVersion ?? tab.diskVersion,
       dirty: textDirty,
     };
   });
@@ -130,15 +141,50 @@ export function renameOpenDocumentTabPersisted(
 export function markOpenDocumentTabSaved(
   tabs: OpenDocumentTab[],
   saved: OpenDocumentTabInput,
+  submitted?: OpenDocumentTab,
 ): OpenDocumentTab[] {
   const savedTab = createOpenDocumentTab(saved);
   return tabs.map((tab) => {
     if (tab.id !== savedTab.id) return tab;
-    const currentUndoDepth = tab.historyUndoDepth;
+    const snapshot = submitted ?? tab;
+    if (
+      snapshot.id !== tab.id ||
+      (tab.submittedGeneration !== null && tab.submittedGeneration !== snapshot.generation)
+    )
+      return tab;
+    const newer =
+      snapshot.generation !== tab.generation ||
+      snapshot.content !== tab.content ||
+      snapshot.title !== tab.title ||
+      snapshot.historyUndoDepth !== tab.historyUndoDepth;
+    const current = newer
+      ? tab
+      : {
+          ...tab,
+          title: savedTab.title,
+          content: savedTab.content,
+          wordCount: savedTab.wordCount,
+          sceneCount: savedTab.sceneCount,
+        };
+    const dirty =
+      current.content !== savedTab.content ||
+      current.title !== savedTab.title ||
+      current.historyUndoDepth !== snapshot.historyUndoDepth;
     return {
-      ...savedTab,
-      historyUndoDepth: currentUndoDepth,
-      savedUndoDepth: currentUndoDepth,
+      ...current,
+      saving: false,
+      pendingClose: false,
+      submittedGeneration: null,
+      savedContent: savedTab.content,
+      savedTitle: savedTab.title,
+      savedUndoDepth: snapshot.historyUndoDepth,
+      lastSavedAt: savedTab.lastSavedAt,
+      diskVersion: savedTab.diskVersion,
+      dirty,
+      revisionSource:
+        dirty && current.revisionGeneration > snapshot.generation ? current.revisionSource : null,
+      revisionSummary:
+        dirty && current.revisionGeneration > snapshot.generation ? current.revisionSummary : null,
     };
   });
 }
@@ -158,6 +204,7 @@ export function openDocumentTabPersistenceInput(tab: OpenDocumentTab): OpenDocum
     wordCount: tab.wordCount,
     sceneCount: tab.sceneCount,
     lastSavedAt: tab.lastSavedAt,
+    diskVersion: tab.diskVersion,
     revisionSource: tab.revisionSource,
     revisionSummary: tab.revisionSummary,
   };

@@ -25,11 +25,14 @@ export function buildInlineContinuityWarnings(
     return { warnings: [], skippedIssueIds: input.issues.map((issue) => issue.id) };
   }
 
-  return projectInlineContinuityWarnings({
-    documentId: input.documentId,
-    documentLength: input.content.length,
-    issues: input.issues,
-  });
+  return projectInlineContinuityWarnings(
+    {
+      documentId: input.documentId,
+      documentLength: input.content.length,
+      issues: input.issues,
+    },
+    input.evidence,
+  );
 }
 
 /**
@@ -38,17 +41,27 @@ export function buildInlineContinuityWarnings(
  */
 export function projectInlineContinuityWarnings(
   request: InlineContinuityWarningsRequest,
+  evidence?: InlineContinuityWarningInput['evidence'],
 ): InlineContinuityWarningsResult {
   const warnings: InlineContinuityWarning[] = [];
   const skippedIssueIds: string[] = [];
 
   request.issues.forEach((issue) => {
-    const warning = inlineWarningFromIssue(issue, request.documentId, request.documentLength);
-    if (!warning) {
-      skippedIssueIds.push(issue.id);
-      return;
-    }
-    warnings.push(warning);
+    // The primary range is already included in the citations. Keep one issue identity
+    // for review actions while allowing each passage to be navigated independently.
+    const ranges = evidence?.[issue.id] ?? [issue.range];
+    const before = warnings.length;
+    ranges.forEach((range, index) => {
+      const warning = inlineWarningFromIssue(
+        { ...issue, range },
+        request.documentId,
+        request.documentLength,
+      );
+      if (!warning) return;
+      if (index > 0) warning.id += `-${index}`;
+      warnings.push(warning);
+    });
+    if (warnings.length === before) skippedIssueIds.push(issue.id);
   });
 
   warnings.sort(
@@ -75,6 +88,7 @@ export function inlineWarningFromIssue(
     !range ||
     issue.document_id !== documentId ||
     String(issue.status).toLocaleLowerCase() !== 'open' ||
+    range.start < 0 ||
     range.start >= range.end ||
     range.end > documentLength
   ) {

@@ -118,7 +118,10 @@ npm run test:e2e:smoke
 npm run test:a11y
 npm run test:harness
 npm run test:perf
+npm run bench:editor
 ```
+
+`npm run bench:editor` builds a production preview on port 14345 and runs three sets of 100 measured keys per case using synthetic chapters in Chromium. It prints p50, p95 and maximum intervals for straight and curly punctuation at 50,000 and 200,000 words and a 500-entry catalog case. Close other heavy workloads first. These are local observations. See the [performance audit](docs/performance-and-scalability-audit.md) for the method and limits.
 
 `npm run build` may emit a Vite large-chunk warning for the main app bundle.
 That warning is currently tracked as a follow-up and does not mean the build

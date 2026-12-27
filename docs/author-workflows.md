@@ -23,6 +23,8 @@ After an interruption, compare the saved text with the private draft. Check the 
 
 When another program changes a file, **Compare with disk** shows the external version beside your draft. To keep both, save a separate copy first. **Discard edits and reload** replaces the open draft with the reviewed disk text. If you need to merge, open the copy separately and bring the wanted passages into the current version.
 
+Open tabs keep their undo history while you work. StoryWriter also keeps a limited number of recently closed histories during the session. Reopening a closed tab may start a new undo history if the text changed or the history was evicted. Save important changes and use project revisions for durable history.
+
 ## Deletion, history and independent copies
 
 Save or explicitly discard edits before deleting their owner. Use **Story → Restore deleted work…** to recover a saved chapter, story or world entry. Restore the parent story before a separately removed chapter. Resolve any occupied destination first. Deletion retains a project-local copy and is unsuitable for permanently erasing sensitive material.
@@ -43,7 +45,7 @@ Use the formatting toolbar for headings, emphasis, lists, links, code, quotes, s
 
 ## Story outline and scenes
 
-Open a manuscript and choose **Story outline** in the files sidebar, beside the current chapter outline. Press Tab to reach a chapter or scene and Enter to open it. The totals include unsaved text in open tabs, including a cleared draft. An incomplete total means a chapter could not be read. Restore the file or fix its permissions, then refresh. Close the outline to return to the editor.
+Open a manuscript and choose **Story outline** in the files sidebar, beside the current chapter outline. Press Tab to reach a chapter or scene and Enter to open it. The totals include unsaved text in open tabs, including a cleared draft. The outline loads chapters in batches and shows up to 50 rows per page. You can jump to a loaded passage while reading continues. Totals marked **Incomplete** cover only the available chapters. Once reading finishes, **Last page** focuses the last available passage on that page. If a chapter is unavailable, restore the file or fix its permissions, then refresh. Close the outline to return to the editor.
 
 Use the toolbar's **Scene break** between passages. A nonblank chapter with no breaks counts as one scene. Blank chapters have none. Standalone lines made of three or more matching hyphens, stars or hashes divide prose. Consecutive breaks add no empty scenes. Headings and numbered labels remain navigation landmarks. Fenced examples and a recognized leading metadata header do not create breaks. Word counts use the Markdown source and include heading words. A single apostrophe between letters or numbers stays inside a word.
 
@@ -59,11 +61,11 @@ After an external rewrite or repeated passage, a plan can appear as unresolved. 
 
 Save or resolve changes in both chapters first. **Add scene** appends new prose. Under **Organize**, choose a destination chapter within the same story and the exact placement. To split a passage, position the cursor in the read-only text. A split keeps the existing plan with the first passage. A merge retains the first plan and keeps the second in scene history. Review both sides and cancel or apply. Check facts quoting a transferred passage. Resolve any link spanning a proposed split before trying again.
 
-Use **Scene history** in the outline to review and reverse an entire operation, even after reopening. Reversal requires every affected chapter to match the recorded result. A later edit can make a group unavailable. Preserve separate copies before reconciling conflicting work. A reversal adds another history group. Ordinary chapter revision restore still restores a single body.
+Expand **Scene history** in the outline to review and reverse an entire operation, even after reopening. Use **Older changes** and **Newer changes** to check more groups. Pages cover up to 20 project records, so some pages may contain no changes for the current story. A damaged record triggers a warning. Other verified groups remain available. Reversal requires every affected chapter to match the recorded result. A later edit can make a group unavailable. Preserve separate copies before reconciling conflicting work. A reversal adds another history group. Ordinary chapter revision restore still restores a single body.
 
 ### Review with a scene date
 
-With the cursor in a saved scene, open search to use its year, or inspect the evidence controls in the AI request preview. A mixed chapter may include unknown dates or viewpoints. Choose a cutoff deliberately when reviewing several scenes. A single cutoff affects the entire request. Author research keeps the broader scope available. A date can limit structured records but cannot establish character knowledge or remove spoilers from prose. Inspect all permitted sources before sending.
+With the cursor in a saved scene, open search to use its year, or inspect the evidence controls in the AI request preview. A mixed chapter may include unknown dates or viewpoints. Choose a cutoff deliberately when reviewing several scenes. A single cutoff affects the entire request. Author research keeps the broader scope available. A date can limit structured records but cannot establish character knowledge or remove spoilers from prose. Inspect all permitted sources before sending. For a large catalog, use the filter and page buttons under **Additional sources**, **Included** or **Excluded**. Filtering only changes the list you see. Changing a selection, pin or exclusion prepares a fresh preview for review.
 
 ## Find evidence
 

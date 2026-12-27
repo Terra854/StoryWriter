@@ -13,6 +13,7 @@ import { formatRecoverableError } from '../workspace/error-recovery.store';
 import { workspaceEmptyState } from '../workspace/empty-states.store';
 
 import {
+  cancelProjectSearch,
   emptyProjectSearchFilters,
   loadProjectSearchFilters,
   searchProject,
@@ -143,8 +144,11 @@ function ProjectSearchSession({
   React.useEffect(() => {
     let cancelled = false;
     if (!request.input.query) return;
+    let running = false;
+    const requestId = window.crypto.randomUUID();
     const timer = window.setTimeout(() => {
-      void searchProject(request.projectPath, request.input)
+      running = true;
+      void searchProject(request.projectPath, { ...request.input, requestId })
         .then((response) => {
           if (cancelled) return;
           const count = response.total ?? response.resultCount;
@@ -167,11 +171,15 @@ function ProjectSearchSession({
                 ],
               }),
             });
+        })
+        .finally(() => {
+          running = false;
         });
     }, 160);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      if (running) void cancelProjectSearch(requestId).catch(() => {});
     };
   }, [request]);
 

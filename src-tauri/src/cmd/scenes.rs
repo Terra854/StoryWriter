@@ -8,12 +8,36 @@ pub async fn read_story_scenes(
     path: String,
     project: String,
     story: String,
+    ids: Option<Vec<String>>,
+    catalog: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        scenes::read_story(Path::new(&path), &project, &story)
+    tauri::async_runtime::spawn_blocking(move || match ids {
+        Some(ids) => {
+            scenes::read_batch(Path::new(&path), &project, &story, &ids, catalog.unwrap_or(false))
+        }
+        None => scenes::read_story(Path::new(&path), &project, &story),
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Verify only one page of history when the author opens the disclosure.
+#[tauri::command]
+pub async fn read_scene_history(
+    path: String,
+    project: String,
+    story: String,
+    offset: usize,
+) -> Result<serde_json::Value, String> {
+    super::project::project_io(move || {
+        crate::services::document_store::scene_history::history_page(
+            Path::new(&path),
+            &project,
+            &story,
+            offset,
+        )
+    })
+    .await
 }
 
 /// An omitted token is strictly a preview. Apply recomputes all changes under the writer lock.

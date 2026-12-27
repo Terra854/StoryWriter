@@ -719,3 +719,128 @@ it('explains mixed dates in preview and allows an explicit scene choice without 
     await pending;
   });
 });
+
+/** All omitted choices stay reachable, including after the source moves on re-preview. */
+it('pages a large catalog and restores the selected control', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  const entries = Array.from({ length: 1000 }, (_, i) => ({
+    source: { project_id: 'p', kind: 'manuscript', story_id: 'book', document_id: String(i) },
+    document_id: String(i),
+    title: 'Source ' + i,
+    reason: 'outside scope',
+  }));
+  bridge.mockImplementation(async (command, args) => {
+    const base = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return base;
+    const req = args?.request as { scope: AiScope };
+    const picked = req.scope.source_keys.length > 0;
+    return {
+      ...(base as object),
+      blockers: [],
+      included: picked ? [entries[999]] : [],
+      omitted: picked ? entries.slice(0, 999) : entries,
+    };
+  });
+  const session = new AiOperationSession();
+  const { container } = render(<AiOperationReview session={session} />);
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Where?',
+      aiOperation: session.bind('tab', 'local'),
+    }).catch((e) => e);
+  });
+  fireEvent.change(screen.getByLabelText('Allowed context'), { target: { value: 'selected' } });
+  await screen.findByText('Additional sources');
+  expect(container.querySelectorAll('.story-memory-source').length).toBeLessThanOrEqual(40);
+  expect(container.querySelectorAll('.context-selection-item').length).toBeLessThanOrEqual(40);
+  fireEvent.change(screen.getByLabelText('Filter additional sources'), {
+    target: { value: 'Source 999' },
+  });
+  fireEvent.click(screen.getByLabelText('Include book · Source 999'));
+  await waitFor(() => expect(screen.getByLabelText('Include book · Source 999')).toHaveFocus());
+  expect(screen.getByLabelText('Include book · Source 999')).toBeChecked();
+  await act(async () => {
+    await session.cancel(session.snapshot()!.id);
+    await pending;
+  });
+});
+
+/** The native result stays pending while hundreds of provisional events arrive between frames. */
+it('coalesces ordered deltas and revokes a queued frame on Stop', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  bridge.mockImplementation(async (command, args) => {
+    if (command === 'ask_assistant_chat_with_progress') await gate;
+    return handler(command, args);
+  });
+  let deliver!: (event: { payload: unknown }) => void;
+  vi.doMock('@tauri-apps/api/event', () => ({
+    listen: async (_: string, fn: typeof deliver) => {
+      deliver = fn;
+      return () => {};
+    },
+  }));
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  const session = new AiOperationSession();
+  try {
+    const pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Where?',
+      aiOperation: session.bind('tab', 'local'),
+    }).catch((e) => e);
+    await waitFor(() => expect(session.snapshot()?.preview).toBeDefined());
+    const review = session.snapshot()!;
+    session.refresh(review.id, { ...review.scope, mode: 'project' });
+    await waitFor(() => expect(session.snapshot()?.preview?.blockers).toEqual([]));
+    const renewed = session.snapshot()!.id;
+    const approved = session.approve(renewed, 'direct');
+    await waitFor(() => expect(deliver).toBeDefined());
+    const notify = vi.fn();
+    session.subscribe(notify);
+    let frame!: (time: number) => void;
+    vi.stubGlobal('requestAnimationFrame', (fn: (time: number) => void) => {
+      frame = fn;
+      return 1;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+    const send = (sequence: number) =>
+      deliver({
+        payload: {
+          operation_id: renewed,
+          session_id: session.id,
+          target_id: 'chapter',
+          sequence,
+          kind: 'delta',
+          phase: 'Writing',
+          payload: { text: String(sequence) },
+        },
+      });
+    for (let i = 1; i <= 200; i++) send(i);
+    send(199);
+    expect(notify.mock.calls.length).toBeLessThanOrEqual(1);
+    frame(1);
+    expect(session.progressSnapshot().get('tab')?.text).toBe(
+      Array.from({ length: 200 }, (_, i) => i + 1).join(''),
+    );
+    send(201);
+    await session.stop('tab');
+    frame(2);
+    send(202);
+    release();
+    await approved;
+    expect(session.progressSnapshot().size).toBe(0);
+    expect(await pending).toBeInstanceOf(Error);
+  } finally {
+    release();
+    session.dispose();
+    vi.unstubAllGlobals();
+    vi.doUnmock('@tauri-apps/api/event');
+  }
+});

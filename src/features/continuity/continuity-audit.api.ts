@@ -2,6 +2,7 @@
  * Wraps Tauri command calls for Continuity audit. Keeping backend invocations here makes
  * payload changes visible and keeps React components free of command names.
  */
+import type { EvidenceValidation } from '../search/story-memory.types';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import { loadedDocumentToBackend, validateStoryEvidence } from '../search/project-search.api';
 import type { SearchLoadedDocument } from '../search/project-search.types';
@@ -130,4 +131,31 @@ export async function validateContinuityIssue(
     check.results.length === issue.evidence.length &&
     check.results.every((item) => item.status === 'current' && item.anchor !== null)
   );
+}
+
+/** Validate overlapping findings against one current source snapshot without sharing approval. */
+export async function validateContinuityIssues(
+  projectPath: string,
+  issues: ContinuityIssue[],
+  loadedDocuments: SearchLoadedDocument[],
+): Promise<boolean[]> {
+  const results = await invokeCommand<EvidenceValidation[]>('validate_story_groups', {
+    projectPath,
+    loadedDocuments: loadedDocuments.map(loadedDocumentToBackend),
+    groups: issues.map((issue) => ({
+      anchors: issue.evidence ?? [],
+      dependencies: issue.dependencies ?? [],
+    })),
+  });
+  if (results.length !== issues.length) return issues.map(() => false);
+  return issues.map((issue, index) => {
+    const check = results[index];
+    return (
+      issue.verification === 'verified' &&
+      !!issue.evidence?.length &&
+      check.dependencies_current &&
+      check.results.length === issue.evidence.length &&
+      check.results.every((r) => r.status === 'current' && r.anchor !== null)
+    );
+  });
 }

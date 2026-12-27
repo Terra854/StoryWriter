@@ -4,6 +4,7 @@
  */
 /* eslint-disable */
 // @ts-nocheck
+import { useOpenEditorHistory } from '../shared/components/editor-state-cache';
 import * as React from 'react';
 import './theme.css';
 import { storyAnchorYear } from '../features/editor/scene-time';
@@ -1454,7 +1455,7 @@ function ProjectSidebar({
           </div>
         </TreeSection>
       </div>
-      <OutlineNavigationView onStory={onStoryOutline} model={outlineModel} onJump={(item) => onOutlineJump?.(item)} />
+      <OutlineNavigationView onStory={onStoryOutline} model={outlineModel} onJump={onOutlineJump} />
     </aside>
   );
 }
@@ -1589,7 +1590,7 @@ function Sidebar({
         </TreeSection>
       </div>
 
-      <OutlineNavigationView model={outlineModel} onJump={(item) => onOutlineJump?.(item)} />
+      <OutlineNavigationView model={outlineModel} onJump={onOutlineJump} />
     </aside>
   );
 }
@@ -1750,10 +1751,12 @@ function ProjectPaper({
   focusMode,
   responsivePanelMode,
 }) {
-  const onOpenEntryRef = useRef(onOpenEntry);
-  useEffect(() => {
-    onOpenEntryRef.current = onOpenEntry;
-  }, [onOpenEntry]);
+  // Extension handlers need current callbacks without rebuilding CodeMirror plugins
+  // when the shell reports a cursor position or opens a panel.
+  const actions = useRef({});
+  React.useLayoutEffect(() => {
+    actions.current = {onOpenEntry,onPeekEntry,onAcceptInlineSuggestion,onRejectInlineSuggestion,onSelectContinuityIssue};
+  });
   const documentTitle = title ?? activeDocument?.title ?? 'Chapter 1';
   const indicator = buildUnsavedChangeIndicator({
     documentId: activeDocument?.document_id || null,
@@ -1774,8 +1777,8 @@ function ProjectPaper({
       ...inlineSuggestionReviewExtension(
         inlineSuggestion,
         {
-          onAccept: onAcceptInlineSuggestion || (() => {}),
-          onReject: onRejectInlineSuggestion || (() => {}),
+          onAccept: (...args) => actions.current.onAcceptInlineSuggestion?.(...args),
+          onReject: (...args) => actions.current.onRejectInlineSuggestion?.(...args),
         },
         {
           sourceMode: !!sourceMode,
@@ -1785,14 +1788,14 @@ function ProjectPaper({
       ...inlineContinuityWarningsExtension(
         activeDocument && activeDocument.story_id !== 'world-entry' ? continuityWarnings : [],
         selectedContinuityIssueId,
-        onSelectContinuityIssue,
+        (...args) => actions.current.onSelectContinuityIssue?.(...args),
       ),
       ...(activeDocument && activeDocument.story_id !== 'world-entry'
         ? inlineEntityLinksExtension(
             worldEntries,
             activeDocument.document_id,
-            (target) => onOpenEntryRef.current?.(target),
-            onPeekEntry,
+            (target) => actions.current.onOpenEntry?.(target),
+            (...args) => actions.current.onPeekEntry?.(...args),
             activeDocument.entity_links ?? [],
           )
         : []),
@@ -1804,12 +1807,8 @@ function ProjectPaper({
       assistantAskSelection,
       continuityWarnings,
       selectedContinuityIssueId,
-      onSelectContinuityIssue,
       focusMode,
       inlineSuggestion,
-      onAcceptInlineSuggestion,
-      onRejectInlineSuggestion,
-      onPeekEntry,
       responsivePanelMode,
       sourceMode,
       worldEntries,
@@ -5597,6 +5596,7 @@ export function StoryWriterWorkspace({
   const isRealProject = Boolean(project || workspace);
   const projectName = workspace?.project_name || project?.name || 'No project';
   const editorHistoryScopeKey = workspace?.root_path || project?.path || projectName;
+  useOpenEditorHistory(editorHistoryScopeKey, openDocumentTabs);
   const activeStoryForProject =
     workspace?.stories?.find((s) => s.id === workspace?.active_story_id) || workspace?.stories?.[0];
   const storyName = activeStoryForProject?.name || 'Draft';
@@ -6091,12 +6091,12 @@ export function StoryWriterWorkspace({
       : null;
   const continuityAuditLoading =
     !!activeContinuityDocumentKey && continuityAuditLoadingKey === activeContinuityDocumentKey;
-  const allContinuityIssues = continuityIssuesFromResponse(continuityAuditResult);
+  const allContinuityIssues = useMemo(() => continuityIssuesFromResponse(continuityAuditResult), [continuityAuditResult]);
   const { staleIssueIds, check: checkIssueEvidence } = useAuditFreshness(
     editorHistoryScopeKey, continuityAuditResult, loadedSearchDocuments, memoryMetadata,
   );
-  const activeContinuityIssues = activeContinuityIssuesForDisplay(allContinuityIssues)
-    .filter((issue) => !staleIssueIds.includes(issue.id));
+  const activeContinuityIssues = useMemo(() => activeContinuityIssuesForDisplay(allContinuityIssues)
+    .filter((issue) => !staleIssueIds.includes(issue.id)), [allContinuityIssues, staleIssueIds]);
   const continuityIssueCount = continuityAuditIssueCounts(activeContinuityIssues).total;
   const inlineContinuityWarnings = useMemo(
     () =>
@@ -7618,7 +7618,9 @@ export function StoryWriterWorkspace({
     closeContextPanelForLeftPanel();
   };
 
-  const jumpToOutlineItem = (item) => {
+  const outlineStoryId = activeStoryForProject?.id;
+  const openStoryOutline = React.useCallback(() => setOutlineStory(outlineStoryId), [outlineStoryId]);
+  const jumpToOutlineItem = React.useCallback((item) => {
     if (!activeDocumentIsManuscript) {
       toast('Open a manuscript document before using outline navigation.', 'info');
       return;
@@ -7633,7 +7635,7 @@ export function StoryWriterWorkspace({
         revision: (current?.revision || 0) + 1,
       }));
     }
-  };
+  }, [activeDocumentIsManuscript, documentContent, activeDocument?.content, toast]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;
@@ -8229,7 +8231,7 @@ export function StoryWriterWorkspace({
             timelineEvents={projectTimelineEvents}
             workspace={workspace}
             outlineModel={activeOutlineModel}
-            onStoryOutline={activeStoryForProject ? ()=>setOutlineStory(activeStoryForProject.id) : undefined}
+            onStoryOutline={activeStoryForProject ? openStoryOutline : undefined}
             onOutlineJump={jumpToOutlineItem}
           />
         )}

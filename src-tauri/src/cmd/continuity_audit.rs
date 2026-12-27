@@ -31,3 +31,18 @@ pub mod ipc {
         .await
     }
 }
+
+/// Tauri constructs the IPC future on the window thread, even for a rejected approval.
+/// Inspect the type without creating a webview, reading a project or contacting a model.
+#[test]
+fn continuity_ipc_keeps_provider_state_off_the_window_stack() {
+    use crate::services::ai_harness::disclosure::Execution;
+    fn future_bytes<F>(
+        _: fn(tauri::Window, ContinuityAuditRequest, Option<Execution>) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let bytes = future_bytes(ipc::run_continuity_audit);
+    eprintln!("Continuity IPC future: {bytes} bytes");
+    assert!(bytes < 32 * 1024, "Large continuity future ({bytes} bytes) reaches the window thread");
+}

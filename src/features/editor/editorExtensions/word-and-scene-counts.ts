@@ -2,6 +2,7 @@
  * Implements Word and scene counts behavior for the editor layer. The file keeps related
  * helpers and declarations together so the workflow has a clear owner.
  */
+import { editorText } from '../../../shared/components/editor-text';
 import type { Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 
@@ -18,7 +19,7 @@ export function manuscriptMetricsExtension(
   return EditorView.updateListener.of((update) => {
     if (!update.docChanged && !update.selectionSet) return;
     onMetrics(
-      calculateManuscriptMetrics(update.state.doc.toString(), update.state.selection.main.head),
+      calculateManuscriptMetrics(editorText(update.state.doc), update.state.selection.main.head),
     );
   });
 }

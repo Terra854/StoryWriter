@@ -26,7 +26,7 @@ interface Execution {
 }
 
 /** Source summaries stay local until their scope is approved. */
-interface Source {
+export interface Source {
   source?: SourceKey;
   story_name?: string | null;
   story_id?: string | null;
@@ -308,11 +308,36 @@ export class AiOperationSession {
   };
   private progress = new Map<string, AiProgress>();
 
+  /** Keep ordered text private between paints. Closing a task also revokes its pending callback. */
+  private readonly queued = new Map<string, { progress: AiProgress; frame: number }>();
+
+  /** Coalesce only provisional updates. Changes of phase, warnings and terminal events publish now. */
+  private enqueue(key: string, next: AiProgress) {
+    const pending = this.queued.get(key);
+    if (pending) {
+      pending.progress = next;
+      return;
+    }
+    const entry = { progress: next, frame: 0 };
+    this.queued.set(key, entry);
+    entry.frame = window.requestAnimationFrame(() => {
+      if (this.queued.get(key) !== entry) return;
+      this.queued.delete(key);
+      if (this.progress.get(key)?.operationId === entry.progress.operationId)
+        this.publish(key, entry.progress);
+    });
+  }
+
   /** Subscribe to progress independently of modal state, with no per-token live announcement. */
   progressSnapshot = () => this.progress;
 
   /** Copy on update so React can select the owning tab without stale mutable state. */
   private publish(key: string, value?: AiProgress) {
+    const pending = this.queued.get(key);
+    if (pending) {
+      this.queued.delete(key);
+      window.cancelAnimationFrame(pending.frame);
+    }
     this.progress = new Map(this.progress);
     if (value) this.progress.set(key, value);
     else this.progress.delete(key);
@@ -491,10 +516,13 @@ export class AiOperationSession {
     let unlisten: (() => void) | undefined;
     try {
       unlisten = await listenForOperation((event) => {
-        const current = this.progress.get(key);
+        const current = this.queued.get(key)?.progress ?? this.progress.get(key);
         if (!current || this.find(id) !== task) return;
         const next = acceptAiEvent(current, event);
-        if (next !== current) this.publish(key, next);
+        if (next === current) return;
+        if ((event.kind === 'delta' || event.kind === 'progress') && current.phase === next.phase)
+          this.enqueue(key, next);
+        else this.publish(key, next);
       });
       if (this.find(id) !== task) return;
       task.awaitingDispatch = undefined;

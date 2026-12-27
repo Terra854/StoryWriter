@@ -2,6 +2,7 @@
  * Builds the editor extension for Formatted markdown editing. Isolating CodeMirror behavior
  * here keeps document editing rules reusable across views.
  */
+import { editorText } from '../../shared/components/editor-text';
 import {
   EditorState,
   Transaction,
@@ -121,7 +122,7 @@ function buildFormattedMarkdownDecorations(view: EditorView): DecorationSet {
   const ranges: Range<Decoration>[] = [];
   for (const { from, to } of view.visibleRanges) {
     let position = from;
-    let inCodeBlock = codeBlockOpenBefore(view.state.doc.toString(), from);
+    let inCodeBlock = codeBlockOpenBefore(editorText(view.state.doc), from);
     while (position <= to) {
       const line = view.state.doc.lineAt(position);
       const trimmed = line.text.trim();

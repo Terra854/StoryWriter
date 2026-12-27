@@ -2,8 +2,11 @@
 import { expect, test, type Page } from '@playwright/test';
 
 /** Only mock the desktop boundary. Use the actual tab manager, editor and asynchronous components. */
-async function memoryWorkspace(page: Page) {
-  await page.addInitScript(() => {
+async function memoryWorkspace(
+  page: Page,
+  sample?: { blocks: number; mark: string; entries: number },
+) {
+  await page.addInitScript((sample) => {
     const project = {
       id: 'project',
       project_id: 'project',
@@ -27,7 +30,13 @@ async function memoryWorkspace(page: Page) {
       title: 'Opening',
       content:
         story.id === 'First'
-          ? 'The winter ferry.\r\n\r\n---\r\n\r\nThe crossing.'
+          ? sample
+            ? 'The winter ferry. ' +
+              sample.mark +
+              ('A small brown dog ran past the open door today.\n\n'.repeat(10) + '---\n\n').repeat(
+                sample.blocks,
+              )
+            : 'The winter ferry.\r\n\r\n---\r\n\r\nThe crossing.'
           : '😀 İ e\u0301 The quartz compass was lost.',
       kind: 'chapter',
       status: 'draft',
@@ -63,7 +72,13 @@ async function memoryWorkspace(page: Page) {
       documents: drafts,
       active_story_id: 'First',
       active_document_id: 'opening',
-      world_entries: [entry],
+      world_entries: sample
+        ? Array.from({ length: sample.entries }, (_, i) => ({
+            ...entry,
+            id: 'entry' + i,
+            name: 'FictionalPlace' + i,
+          }))
+        : [entry],
       world_categories: [category],
       open_tabs: [],
       tabs_initialized: false,
@@ -267,7 +282,7 @@ async function memoryWorkspace(page: Page) {
         },
       },
     });
-  });
+  }, sample);
 }
 
 /** Reach a visible control through actual sequential focus, including the compact panel layout. */
@@ -370,4 +385,82 @@ test('review a scene reorder and adopt only the confirmed result', async ({ page
   await expect(page.getByText('Scene change saved.')).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).press('Enter');
   await expect(editor.locator('.cm-line').first()).toHaveText('The crossing.');
+});
+
+/** Keep machine timing out of the smoke suite. Duplicate the audit's frame proxy with
+ * independent pages and a verified edit. The config repeats each case three times. */
+for (const [blocks, mark, entries] of [
+  [500, "'", 1],
+  [500, '’', 1],
+  [2000, "'", 1],
+  [2000, '’', 1],
+  [500, "'", 500],
+] as const) {
+  test(
+    'editor benchmark ' + blocks + ' blocks ' + mark + ' ' + entries + ' entries',
+    async ({ page }, info) => {
+      test.skip(!info.config.metadata.editorBenchmark, 'Use npm run bench:editor');
+      await memoryWorkspace(page, { blocks, mark, entries });
+      await page.goto('/');
+      await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+      const editor = page.locator('.cm-content').first();
+      await expect(editor).toContainText('winter ferry');
+      await editor.focus();
+      await page.keyboard.press('Control+Home');
+      const samples: number[] = [];
+      for (let i = 0; i < 105; i++) {
+        await page.evaluate(() => {
+          const host = window as Window & { interval?: Promise<number> };
+          host.interval = new Promise<number>((resolve) => {
+            document.addEventListener(
+              'keydown',
+              () => {
+                const start = window.performance.now();
+                window.requestAnimationFrame(() =>
+                  window.requestAnimationFrame(() => resolve(window.performance.now() - start)),
+                );
+              },
+              { once: true, capture: true },
+            );
+          });
+        });
+        await page.keyboard.press('a');
+        const ms = await page.evaluate(
+          () => (window as Window & { interval: Promise<number> }).interval,
+        );
+        if (i >= 5) samples.push(ms);
+      }
+      await expect(editor).toContainText('a'.repeat(105));
+      samples.sort((a, b) => a - b);
+      console.log(
+        'EDITOR',
+        JSON.stringify({
+          words: blocks * 100,
+          mark,
+          entries,
+          run: info.repeatEachIndex + 1,
+          n: samples.length,
+          p50: samples[49],
+          p95: samples[94],
+          max: samples[99],
+        }),
+      );
+    },
+  );
+}
+
+/** Exercise native keyboard focus and raw activation on the last bounded outline page. */
+test('reach a distant scene with the keyboard', async ({ page }) => {
+  await memoryWorkspace(page, { blocks: 125, mark: '’', entries: 1 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await expect(page.locator('.cm-content').first()).toContainText('winter ferry');
+  await page.getByRole('button', { name: 'Story outline', exact: true }).press('Enter');
+  await expect(page.locator('.scene-jump')).toHaveCount(50);
+  await page.getByRole('button', { name: 'Last page' }).press('Enter');
+  await expect(page.locator('.scene-jump').last()).toBeFocused();
+  await expect(page.locator('.scene-jump').last().locator('span')).toHaveText('125');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.story-outline')).toHaveCount(0);
+  await expect(page.locator('.cm-content').first()).toBeFocused();
 });

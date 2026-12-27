@@ -2,6 +2,7 @@
  * Connects the root React component to the StoryWriter shell. It keeps the entry point stable
  * while the workspace implementation evolves underneath.
  */
+import { readSessionTabs } from './features/editor/session-reads';
 import {
   countManuscriptWords as countWords,
   countManuscriptScenes as countScenes,
@@ -329,8 +330,10 @@ async function loadProjectWorkspace(path: string) {
   const unavailable: UnavailableTab[] = [];
   let tabs: OpenDocumentTab[];
   if (workspace.tabs_initialized) {
-    const reads = await Promise.all(
-      (workspace.open_tabs ?? []).map(async (tab, index) => {
+    const reads = await readSessionTabs(
+      workspace.open_tabs ?? [],
+      workspace.active_tab_id,
+      async (tab, index) => {
         try {
           return await readSessionTab(path, tab);
         } catch (error) {
@@ -342,7 +345,7 @@ async function loadProjectWorkspace(path: string) {
           });
           return null;
         }
-      }),
+      },
     );
     unavailable.sort((a, b) => a.index - b.index);
     tabs = reads.filter((tab): tab is OpenDocumentTab => tab !== null);

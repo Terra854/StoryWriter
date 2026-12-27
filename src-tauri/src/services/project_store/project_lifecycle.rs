@@ -95,7 +95,15 @@ pub fn open_project(root: impl AsRef<Path>) -> Result<Project, String> {
 
 /// Implements the read workspace operation for Project lifecycle.
 pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String> {
-    let root = root.as_ref();
+    read_workspace_with_check(root.as_ref(), &|| Ok(()))
+}
+
+/// Use the same inventory and identity rules for interruptible desktop searches.
+pub(crate) fn read_workspace_with_check(
+    root: &Path,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<ProjectWorkspace, String> {
+    check()?;
     let manifest = read_manifest(root)?;
     let mut stories = Vec::new();
     let mut documents = Vec::new();
@@ -112,7 +120,7 @@ pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String
                 let content = fs::read_to_string(&story_file).map_err(|error| error.to_string())?;
                 let story: Story =
                     serde_json::from_str(&content).map_err(|error| error.to_string())?;
-                documents.extend(read_story_documents(root, &story.id)?);
+                documents.extend(read_story_documents(root, &story.id, check)?);
                 stories.push(story);
             }
         }
@@ -135,7 +143,8 @@ pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String
         }
     }
     let world_categories = read_world_categories(root)?;
-    let world_entries = read_world_entries(root)?;
+    let world_entries =
+        crate::services::world_store::create_world_entries::read_entries_with_check(root, check)?;
     // Projecting links is read-only. Never rewrite author files during a refresh.
     for document in documents.iter_mut().filter(|doc| !doc.entity_links.is_empty()) {
         let body =
@@ -255,6 +264,17 @@ pub fn save_workspace_open_tabs(
     open_tabs: Vec<ProjectOpenDocumentTab>,
     active_tab_id: Option<String>,
 ) -> Result<ProjectWorkspace, String> {
+    persist_open_tabs(root.as_ref(), open_tabs, active_tab_id)?;
+    read_workspace(root)
+}
+
+/// Acknowledge the normalized active tab after both session and manifest writes succeed.
+/// The desktop caller already holds a workspace and doesn't need another full catalog scan.
+pub fn persist_open_tabs(
+    root: impl AsRef<Path>,
+    open_tabs: Vec<ProjectOpenDocumentTab>,
+    active_tab_id: Option<String>,
+) -> Result<Option<String>, String> {
     let root = root.as_ref();
     // Tab changes share the project manifest with chapter operations. Hold the editor lock
     // across both session and manifest updates so another writer cannot lose its selection.
@@ -354,7 +374,7 @@ pub fn save_workspace_open_tabs(
 
     let mut manifest = read_manifest(root)?;
     let previous = (manifest.active_story_id.clone(), manifest.active_document_id.clone());
-    if let Some(active_tab_id) = normalized_active_tab_id {
+    if let Some(active_tab_id) = &normalized_active_tab_id {
         if let Some(tab) = normalized_tabs
             .iter()
             .find(|tab| workspace_tab_id(tab).as_deref() == Some(active_tab_id.as_str()))
@@ -375,7 +395,7 @@ pub fn save_workspace_open_tabs(
         write_manifest(root, &manifest)?;
     }
 
-    read_workspace(root)
+    Ok(normalized_active_tab_id)
 }
 
 /// Implements the focus document operation for Project lifecycle.
@@ -739,7 +759,11 @@ fn write_initial_story(
 }
 
 /// Implements the read story documents operation for Project lifecycle.
-fn read_story_documents(root: &Path, story_id: &str) -> Result<Vec<ManuscriptDocument>, String> {
+fn read_story_documents(
+    root: &Path,
+    story_id: &str,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<ManuscriptDocument>, String> {
     let mut documents = Vec::new();
     let manuscript_root = root.join("stories").join(story_id).join("manuscript");
     if !manuscript_root.exists() {
@@ -747,6 +771,7 @@ fn read_story_documents(root: &Path, story_id: &str) -> Result<Vec<ManuscriptDoc
     }
 
     for entry in fs::read_dir(manuscript_root).map_err(|error| error.to_string())? {
+        check()?;
         let entry = entry.map_err(|error| error.to_string())?;
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
             continue;

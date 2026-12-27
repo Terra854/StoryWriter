@@ -19,8 +19,20 @@ struct Group {
     story: String,
     created: String,
     kind: String,
-    before: Vec<Chapter>,
+    before: Vec<BeforeImage>,
     after: Vec<String>,
+}
+
+/// Full legacy images remain readable. When only metadata changed, the exact
+/// unchanged body is available from the guarded chapter during reversal.
+#[derive(Serialize, Deserialize)]
+struct BeforeImage {
+    id: String,
+    raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_version: Option<String>,
 }
 
 const DAMAGED: &str =
@@ -44,7 +56,54 @@ fn load_group(root: &Path, id: &str) -> Result<Group, String> {
     if row.before.len() != row.after.len() || !(1..=2).contains(&row.before.len()) {
         return Err(DAMAGED.into());
     }
+    if row.before.iter().any(|image| image.body.is_some() == image.body_version.is_some()) {
+        return Err(DAMAGED.into());
+    }
     Ok(row)
+}
+
+/// Read at most 20 immutable records per page. File time is only a navigation
+/// hint. The digest and the qualified owners still gate every displayed action.
+pub fn history_page(
+    root: &Path,
+    project: &str,
+    story: &str,
+    offset: usize,
+) -> Result<Value, String> {
+    super::scenes::verify_story(root, project, story)?;
+    let folder = root.join("revisions/patches");
+    if folder.is_symlink() || root.join("revisions").is_symlink() {
+        return Err(DAMAGED.into());
+    }
+    let mut files = vec![];
+    if folder.exists() {
+        for file in fs::read_dir(folder).map_err(|_| DAMAGED)? {
+            let file = file.map_err(|_| DAMAGED)?;
+            let name = file.file_name();
+            if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".scene.json")) {
+                files.push((file.metadata().and_then(|m| m.modified()).ok(), id.to_owned()));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let mut rows = vec![];
+    let mut warning = None;
+    for (_, id) in files.iter().skip(offset).take(20) {
+        match load_group(root, id) {
+            Ok(group) if group.project == project && group.story == story => {
+                rows.push(summary(id, &group))
+            }
+            Ok(_) => {}
+            Err(_) => warning = Some(DAMAGED),
+        }
+    }
+    let next = offset.saturating_add(20);
+    Ok(json!({"history":rows,"warning":warning,"next":(next<files.len()).then_some(next)}))
+}
+
+/// Summaries exclude manuscript bodies and private plan fields.
+fn summary(id: &str, group: &Group) -> Value {
+    json!({"id":id,"kind":group.kind,"created":group.created,"owners":group.before.iter().map(|c|&c.id).collect::<Vec<_>>(),"versions":group.after})
 }
 
 /// Only return summaries, keeping historic prose out of unrelated view models.
@@ -62,7 +121,7 @@ pub(super) fn history(root: &Path, project: &str, story: &str) -> Result<Vec<Val
         let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".scene.json")) else { continue };
         let group = load_group(root, id)?;
         if group.project == project && group.story == story {
-            rows.push(json!({"id":id,"kind":group.kind,"created":group.created,"owners":group.before.iter().map(|c|&c.id).collect::<Vec<_>>(),"versions":group.after}));
+            rows.push(summary(id, &group));
         }
     }
     rows.sort_by(|a, b| b["created"].as_str().cmp(&a["created"].as_str()));
@@ -84,7 +143,16 @@ fn publish(
         story: story.into(),
         kind: kind.into(),
         created: now_rfc3339(),
-        before: before.to_vec(),
+        before: before
+            .iter()
+            .zip(after)
+            .map(|(old, new)| BeforeImage {
+                id: old.id.clone(),
+                raw: old.raw.clone(),
+                body: (old.body != new.body).then(|| old.body.clone()),
+                body_version: (old.body == new.body).then(|| disk_version(&[Some(&old.body)])),
+            })
+            .collect(),
         after: after.iter().map(Chapter::version).collect(),
     };
     let raw = serde_json::to_string(&group).map_err(|e| e.to_string())?;
@@ -151,19 +219,30 @@ pub fn review(root: &Path, request: &Value, approval: Option<&str>) -> Result<Va
             {
                 return Err(DAMAGED.into());
             }
-            for ((old, current), expected) in group.before.iter().zip(&before).zip(&group.after) {
+            after.clear();
+            for ((old, current), expected) in
+                group.before.into_iter().zip(&before).zip(&group.after)
+            {
                 if old.id != current.id || current.version() != *expected {
                     return Err("A chapter changed after this operation. Review its current version before reversing.".into());
                 }
-                let prev = metadata(old)?;
+                let body = match (old.body, old.body_version) {
+                    (Some(body), None) => body,
+                    (None, Some(version)) if version == disk_version(&[Some(&current.body)]) => {
+                        current.body.clone()
+                    }
+                    _ => return Err(DAMAGED.into()),
+                };
+                let restored = Chapter { id: old.id, raw: old.raw, body };
+                let prev = metadata(&restored)?;
                 let now = metadata(current)?;
                 for field in ["id", "story_id", "content_path", "metadata_path"] {
                     if prev[field] != now[field] {
                         return Err(DAMAGED.into());
                     }
                 }
+                after.push(restored);
             }
-            after = group.before;
         }
         _ => super::scene_edits::transform(&mut after, action, &seed, &workspace, story)?,
     }

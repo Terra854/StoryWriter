@@ -2,6 +2,7 @@
  * Builds the editor extension for Inline suggestion review. Isolating CodeMirror behavior here
  * keeps document editing rules reusable across views.
  */
+import { editorText } from '../../shared/components/editor-text';
 import type { Extension } from '@codemirror/state';
 import {
   Decoration,
@@ -66,7 +67,7 @@ function buildSuggestionDecorations(
 ): DecorationSet {
   if (!suggestion) return Decoration.none;
 
-  const resolvedSuggestion = resolveInlineSuggestionReview(view.state.doc.toString(), suggestion);
+  const resolvedSuggestion = resolveInlineSuggestionReview(editorText(view.state.doc), suggestion);
   if (!resolvedSuggestion) return Decoration.none;
 
   const decorations = [];

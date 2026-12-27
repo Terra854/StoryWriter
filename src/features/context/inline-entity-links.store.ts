@@ -15,24 +15,39 @@ export interface EntityMention {
   replaceLinkId?: string;
 }
 
-/** Fold each scalar separately and map every emitted unit back to its original
- * UTF-16 span. This also handles a lowercase expansion before the actual match. */
+/** Default Unicode lowercasing expands dotted I. Only the extra units need
+ * mapping. Normalize sigma first to preserve the previous scalar semantics. */
 function foldOriginal(text: string) {
-  const starts: number[] = [];
-  const ends: number[] = [];
-  let offset = 0;
-  let folded = '';
-  for (const scalar of text) {
-    const lower = scalar.toLowerCase();
-    for (let i = 0; i < lower.length; i++) {
-      starts.push(offset);
-      ends.push(offset + scalar.length);
-    }
-    offset += scalar.length;
-    folded += lower;
+  const folded = (text.includes('Σ') ? text.replace(/Σ/g, 'σ') : text).toLowerCase();
+  const extra: number[] = [];
+  if (folded.length !== text.length) {
+    for (let i = text.indexOf('İ'); i !== -1; i = text.indexOf('İ', i + 1))
+      extra.push(i + extra.length + 1);
   }
-  return { folded, starts, ends };
+  /** Count expansion units at or before this folded UTF-16 position. */
+  function original(at: number) {
+    let low = 0,
+      high = extra.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (extra[mid] <= at) low = mid + 1;
+      else high = mid;
+    }
+    return at - low;
+  }
+  return { folded, original };
 }
+
+/** Immutable workspace snapshots own at most two projections, so a selection or
+ * question can coexist with the active chapter without retaining a closed project. */
+const projections = new WeakMap<
+  WorkspaceWorldEntry[],
+  Array<{
+    text: string;
+    links: InlineEntityLink[];
+    result: EntityMention[];
+  }>
+>();
 
 /** A diacritic attached to a letter is part of that word, including at astral boundaries. */
 function wordAt(text: string, index: number): boolean {
@@ -68,10 +83,18 @@ export function resolveEntityMentions(
   links: InlineEntityLink[] = [],
 ): EntityMention[] {
   if (!text || (!entries.length && !links.length)) return [];
-  // ASCII lowercasing preserves every UTF-16 position. Avoid two per-character
-  // offset arrays on the hot path while retaining scalar mapping for expansions.
-  const mapping = /[^\p{ASCII}]/u.test(text) ? foldOriginal(text) : null;
-  const folded = mapping?.folded ?? text.toLowerCase();
+  const recent = projections.get(entries) ?? [];
+  const hit = recent.findIndex(
+    (row) =>
+      row.text === text &&
+      row.links.length === links.length &&
+      row.links.every((link, i) => link === links[i]),
+  );
+  if (hit >= 0) {
+    if (hit > 0) recent.unshift(...recent.splice(hit, 1));
+    return recent[0].result;
+  }
+  const { folded, original } = foldOriginal(text);
   const spans = new Map<string, { start: number; end: number; owners: Map<string, string> }>();
   const allowed = new Set(entries.map((entry) => entry.id));
   for (const entry of entries) {
@@ -81,8 +104,8 @@ export function resolveEntityMentions(
       const needle = Array.from(label, (scalar) => scalar.toLowerCase()).join('');
       let index = folded.indexOf(needle);
       while (index >= 0) {
-        const start = mapping ? mapping.starts[index] : index;
-        const end = mapping ? mapping.ends[index + needle.length - 1] : index + needle.length;
+        const start = original(index);
+        const end = original(index + needle.length - 1) + 1;
         if (!wordAt(text, start - 1) && !wordAt(text, end)) {
           const key = `${start}:${end}`;
           const span = spans.get(key) ?? { start, end, owners: new Map<string, string>() };
@@ -138,7 +161,11 @@ export function resolveEntityMentions(
       unresolved: false,
     });
   }
-  return result.sort((a, b) => a.start - b.start);
+  result.sort((a, b) => a.start - b.start);
+  recent.unshift({ text, links: links.slice(), result });
+  recent.length = Math.min(recent.length, 2);
+  projections.set(entries, recent);
+  return result;
 }
 
 /** Only verified or unique mentions may open a peek card. The panel handles ambiguity. */

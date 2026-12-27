@@ -256,3 +256,66 @@ fn planned_work_requires_explicit_assignment_and_stays_private() -> Result<(), S
     assert_eq!(damaged["chapters"][0]["body"], "An unrelated scene");
     Ok(())
 }
+
+/// The first page excludes history and rejects foreign, repeated and oversized owner batches.
+#[test]
+fn bounded_scene_batches_and_verified_history() -> Result<(), String> {
+    use storytelling_ai_canvas_lib::services::document_store::{
+        scene_history::history_page, scenes::read_batch,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let p = create_project(tmp.path(), "Batch")?.path;
+    let root = Path::new(&p);
+    let project = read_workspace(root)?.project_id;
+    let story = "story-main";
+    let ids = vec![String::from("chapter-1")];
+    let body = "The quiet harbor.\r\n".repeat(3000);
+    std::fs::write(root.join("stories/story-main/manuscript/chapter-1.md"), &body).unwrap();
+    assert!(read_batch(root, "foreign", story, &ids, true).is_err());
+    assert!(read_batch(root, &project, story, &[ids[0].clone(), ids[0].clone()], true).is_err());
+    assert!(read_batch(
+        root,
+        &project,
+        story,
+        &(0..25).map(|n| n.to_string()).collect::<Vec<_>>(),
+        false
+    )
+    .is_err());
+    let page = read_batch(root, &project, story, &ids, true)?;
+    assert_eq!(page["chapters"][0]["body"], body);
+    assert_eq!(page["owners"][0], ids[0]);
+    assert!(page.get("history").is_none());
+    let req =
+        request(root, json!({"kind":"plan","index":0,"plan":{"title":"Arrival"}}), &["chapter-1"]);
+    apply(root, &req)?;
+    let page = history_page(root, &project, story, 0)?;
+    let id = page["history"][0]["id"].as_str().unwrap();
+    let patches = root.join("revisions/patches");
+    let raw = std::fs::read_to_string(patches.join(format!("{id}.scene.json"))).unwrap();
+    assert!(raw.len() < body.len() / 2);
+    assert!(serde_json::from_str::<Value>(&raw).unwrap()["before"][0].get("body").is_none());
+    // A legacy full image remains reversible alongside a damaged unrelated record.
+    let mut legacy: Value = serde_json::from_str(&raw).unwrap();
+    legacy["before"][0]["body"] = json!(body);
+    legacy["before"][0].as_object_mut().unwrap().remove("body_version");
+    let encoded = legacy.to_string();
+    let old =
+        storytelling_ai_canvas_lib::services::project_store::atomic_write::disk_version(&[Some(
+            &encoded,
+        )]);
+    std::fs::write(patches.join(format!("{old}.scene.json")), encoded).unwrap();
+    for n in 0..21 {
+        std::fs::write(patches.join(format!("{n}.scene.json")), "bad").unwrap();
+    }
+    let page = history_page(root, &project, story, 0)?;
+    assert!(page["warning"].is_string());
+    assert_eq!(page["next"], 20);
+    let tail = history_page(root, &project, story, 20)?;
+    assert_eq!(
+        page["history"].as_array().unwrap().len() + tail["history"].as_array().unwrap().len(),
+        2
+    );
+    apply(root, &request(root, json!({"kind":"undo","group":old}), &["chapter-1"]))?;
+    assert_eq!(Chapter::load(root, story, "chapter-1")?.body, body);
+    Ok(())
+}

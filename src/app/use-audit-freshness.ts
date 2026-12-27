@@ -1,6 +1,9 @@
 /** Keep review actions bound to the exact audit and all supporting open or saved fields. */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { validateContinuityIssue } from '../features/continuity/continuity-audit.api';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  validateContinuityIssue,
+  validateContinuityIssues,
+} from '../features/continuity/continuity-audit.api';
 import type { ContinuityIssue } from '../features/continuity/continuity-audit.types';
 import type { SearchLoadedDocument } from '../features/search/project-search.types';
 
@@ -12,9 +15,10 @@ export function useAuditFreshness(
   metadata?: object,
 ) {
   const [outdated, setOutdated] = useState<Set<ContinuityIssue>>(new Set());
-  const staleIssueIds = (audit?.issues ?? [])
-    .filter((issue) => outdated.has(issue))
-    .map((issue) => issue.id);
+  const staleIssueIds = useMemo(
+    () => (audit?.issues ?? []).filter((issue) => outdated.has(issue)).map((issue) => issue.id),
+    [audit, outdated],
+  );
   const current = useRef({ path, audit, documents, metadata });
   useLayoutEffect(() => {
     current.current = { path, audit, documents, metadata };
@@ -27,9 +31,10 @@ export function useAuditFreshness(
         issues.some((issue) => issue.verification !== 'verified' || !audit.issues?.includes(issue))
       )
         return false;
-      const valid = await Promise.all(
-        issues.map((issue) => validateContinuityIssue(path, issue, documents).catch(() => false)),
-      );
+      const valid =
+        issues.length === 1
+          ? [await validateContinuityIssue(path, issues[0], documents).catch(() => false)]
+          : await validateContinuityIssues(path, issues, documents).catch(() => []);
       const latest = current.current;
       if (
         latest.path !== path ||

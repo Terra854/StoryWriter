@@ -496,3 +496,50 @@ fn plan_changes_invalidate_identical_prose_without_indexing_private_notes() {
     assert!(!validate_story_evidence(check).unwrap().dependencies_current);
     assert!(search_story_memory(query(&p, "UnpublishedTwist")).unwrap().results.is_empty());
 }
+
+/// A cancelled refresh rolls back its index. A restricted sibling cannot borrow a permitted anchor.
+#[test]
+fn cancelled_search_and_independent_evidence_groups() {
+    use super::memory::{search_with_check, validate_groups};
+    let temp = tempfile::tempdir().unwrap();
+    let p = create_project(temp.path(), "Grouped evidence").unwrap();
+    save_document(&p.path, "story-main", "chapter-1", "Silver map").unwrap();
+    let request = query(&p.path, "map");
+    let steps = std::cell::Cell::new(0);
+    let cancelled = search_with_check(request.clone(), &|| {
+        steps.set(steps.get() + 1);
+        if steps.get() >= 5 {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(cancelled.unwrap_err(), "cancelled");
+    let current = search_story_memory(request).unwrap();
+    assert_eq!(current.coverage.reused, 0);
+    let a = &current.results[0].anchor;
+    let valid = ValidateStoryEvidenceRequest {
+        project_path: p.path.clone(),
+        anchors: vec![a.clone()],
+        ..Default::default()
+    };
+    let mut restricted = valid.clone();
+    restricted.allowed_sources = Some(vec![]);
+    let mut stale = valid.clone();
+    stale.dependencies.push(SourceDependency {
+        source: a.source.clone(),
+        field: a.field.clone(),
+        version: "old".into(),
+    });
+    let groups = vec![valid, restricted, stale];
+    let batch = validate_groups(p.path, vec![], &groups).unwrap();
+    for (single, group) in groups.into_iter().zip(&batch) {
+        assert_eq!(
+            serde_json::to_value(validate_story_evidence(single).unwrap()).unwrap(),
+            serde_json::to_value(group).unwrap()
+        );
+    }
+    assert_eq!(batch[0].results[0].status, "current");
+    assert_eq!(batch[1].results[0].status, "missing");
+    assert!(!batch[2].dependencies_current);
+}

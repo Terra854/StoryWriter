@@ -14,6 +14,14 @@ pub fn edit_manuscript_text(
 
 /// Reject legacy renderer requests that never observed the current document version.
 #[tauri::command(rename = "edit_manuscript_text")]
+pub async fn dispatch_manuscript_edit(
+    request: EditManuscriptTextRequest,
+    guard: Option<crate::models::document_store_edit_manuscript_text::SaveGuard>,
+) -> Result<EditManuscriptTextResponse, String> {
+    crate::cmd::project::project_io(move || edit_manuscript_text_checked(request, guard)).await
+}
+
+/// Enforce the same precondition for the desktop adapter and direct contract tests.
 pub fn edit_manuscript_text_checked(
     request: EditManuscriptTextRequest,
     guard: Option<crate::models::document_store_edit_manuscript_text::SaveGuard>,
@@ -26,12 +34,15 @@ pub fn edit_manuscript_text_checked(
 
 /// Manage only editor recovery data under the private application data directory.
 #[tauri::command]
-pub fn recover_editor_draft(
+pub async fn recover_editor_draft(
     project_path: String,
     action: String,
     draft: crate::services::document_store::draft_recovery::EditorDraft,
 ) -> Result<Option<crate::services::document_store::draft_recovery::EditorDraft>, String> {
-    crate::services::document_store::draft_recovery::recover(&project_path, &action, draft)
+    crate::cmd::project::project_io(move || {
+        crate::services::document_store::draft_recovery::recover(&project_path, &action, draft)
+    })
+    .await
 }
 
 /// Write only a fresh Markdown file chosen in the recovery dialog. Never replace an existing file.

@@ -7,7 +7,7 @@
  */
 import { expect, it } from 'vitest';
 
-import { buildInlineEntityLinks } from './inline-entity-links.store';
+import { buildInlineEntityLinks, resolveEntityMentions } from './inline-entity-links.store';
 
 /**
  * Covers the behavior where the app detects manuscript mentions for world entry names and aliases without overlapping
@@ -72,4 +72,38 @@ it('preserves the original alias range on fast and Unicode paths', () => {
     ]);
   }
   expect(buildInlineEntityLinks('Rae', [], 'c')).toEqual([]);
+});
+
+/** A filtered link array may be recreated on every render, but owner edits invalidate the projection. */
+it('shares exact content and owners while preserving expanded and astral offsets', () => {
+  const owners = [
+    {
+      id: 'a',
+      project_id: 'p',
+      category_id: 'c',
+      name: 'Rae',
+      aliases: ['ΟΣ', '𐐀'],
+      status: 'draft',
+      summary: '',
+      notes_path: '',
+      pinned: false,
+    },
+  ];
+  const source = 'İİ ’ ΟΣ 𐐨 Rae';
+  const first = resolveEntityMentions(source, owners, []);
+  expect(first.map((hit) => source.slice(hit.start, hit.end))).toEqual(['ΟΣ', '𐐨', 'Rae']);
+  expect(resolveEntityMentions(source, owners, [])).toBe(first);
+  expect(resolveEntityMentions(source + '!', owners)).not.toBe(first);
+  expect(resolveEntityMentions(source, [{ ...owners[0], aliases: [] }])).toHaveLength(1);
+  const links = buildInlineEntityLinks(source, owners, 'doc');
+  const linked = resolveEntityMentions(source, owners, links);
+  expect(linked).not.toBe(first);
+  expect(resolveEntityMentions(source, owners, links.slice())).toBe(linked);
+  expect(
+    resolveEntityMentions(
+      source,
+      owners,
+      links.map((l) => ({ ...l, status: 'verified' as const })),
+    )[0].explicit,
+  ).toBe(true);
 });

@@ -8,8 +8,8 @@ use crate::models::{
     story_memory::{check_anchor, make_anchor, source_version, SourceKey},
 };
 use crate::services::{
-    ai_harness::operations::checkpoint, project_store::project_lifecycle::read_workspace,
-    world_store::fact_policy,
+    ai_harness::operations::checkpoint,
+    project_store::project_lifecycle::read_workspace_with_check, world_store::fact_policy,
 };
 use std::{collections::HashSet, path::Path};
 
@@ -34,9 +34,16 @@ fn selected(filters: &[String], value: &str) -> bool {
 fn collect(
     request: &StoryMemoryRequest,
     validation: bool,
+    check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(Vec<Field>, SearchCoverage), String> {
     let root = Path::new(&request.project_path);
-    let workspace = read_workspace(root).map_err(|_| "workspace_unavailable")?;
+    let workspace = match read_workspace_with_check(root, check) {
+        Ok(value) => value,
+        Err(_) => {
+            check()?;
+            return Err("workspace_unavailable".into());
+        }
+    };
     let filters = &request.filters;
     let mut fields = vec![];
     let mut coverage = SearchCoverage::default();
@@ -47,9 +54,10 @@ fn collect(
         story_id: story,
         document_id: id.into(),
     };
+    let allowed = request.allowed_sources.as_ref().map(|keys| keys.iter().collect::<HashSet<_>>());
     let permitted = |k: &SourceKey| {
         selected(&filters.content_types, &k.kind)
-            && request.allowed_sources.as_ref().is_none_or(|list| list.contains(k))
+            && allowed.as_ref().is_none_or(|list| list.contains(k))
     };
     let mut open = std::collections::HashMap::new();
     for draft in &request.loaded_documents {
@@ -68,7 +76,7 @@ fn collect(
     }
     if filters.category_ids.is_empty() {
         for doc in &workspace.documents {
-            checkpoint()?;
+            check()?;
             let owner = key("manuscript", Some(doc.story_id.clone()), &doc.id);
             if !permitted(&owner)
                 || !selected(&filters.story_ids, &doc.story_id)
@@ -124,7 +132,7 @@ fn collect(
     }
     if filters.story_ids.is_empty() {
         for entry in &workspace.world_entries {
-            checkpoint()?;
+            check()?;
             if !selected(&filters.category_ids, &entry.category_id) {
                 continue;
             }
@@ -204,6 +212,7 @@ fn collect(
             for (fact, state) in
                 facts.iter().zip(fact_policy::classify_facts(&facts, request.temporal.as_ref()))
             {
+                check()?;
                 if fact.entry_id != entry.id {
                     coverage.failed.push(format!("{title} (unresolved fact)"));
                     continue;
@@ -242,6 +251,7 @@ fn collect(
                 .cloned()
                 .collect();
             for event in &chronology {
+                check()?;
                 let owner = key("timeline_event", None, &event.id);
                 if !event.project_id.is_empty() && event.project_id != workspace.project_id {
                     coverage.failed.push("Timeline event belongs to another project".into());
@@ -291,7 +301,7 @@ fn collect(
 pub(super) fn scoped_manuscripts(
     request: &StoryMemoryRequest,
 ) -> Result<Vec<super::retrieval::RankedSource>, String> {
-    let (fields, coverage) = collect(request, false)?;
+    let (fields, coverage) = collect(request, false, &checkpoint)?;
     if !coverage.failed.is_empty() {
         return Err("incomplete_fixture".into());
     }
@@ -311,13 +321,21 @@ pub(super) fn scoped_manuscripts(
 
 /// Rank fields before enumerating ranges so pagination needs only one page of hydrated anchors.
 pub fn search_story_memory(request: StoryMemoryRequest) -> Result<StoryMemoryResponse, String> {
+    search_with_check(request, &checkpoint)
+}
+
+/// Cooperative cancellation drops the uncommitted cache transaction on every early return.
+pub(crate) fn search_with_check(
+    request: StoryMemoryRequest,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<StoryMemoryResponse, String> {
     let query = fold(request.query.trim());
     let page = request.page.max(1);
     let size = if request.page_size == 0 { 50 } else { request.page_size.min(200) };
     let offset = (page - 1).saturating_mul(size);
     let mut results = vec![];
     let mut total = 0usize;
-    let (mut fields, mut coverage) = collect(&request, false)?;
+    let (mut fields, mut coverage) = collect(&request, false, check)?;
     let cache = PassageCache::open(Path::new(&request.project_path));
     for f in &mut fields {
         if request.current_story_id.is_some() && f.owner.story_id == request.current_story_id {
@@ -333,7 +351,7 @@ pub fn search_story_memory(request: StoryMemoryRequest) -> Result<StoryMemoryRes
     let mut intact = true;
     let mut retained = HashSet::new();
     for field in fields {
-        checkpoint()?;
+        check()?;
         if field.overlay && retained.insert(field.owner.clone()) {
             intact &= cache.as_ref().and_then(|db| db.retain_saved_owner(&field.owner)).is_some();
         }
@@ -361,6 +379,7 @@ pub fn search_story_memory(request: StoryMemoryRequest) -> Result<StoryMemoryRes
             .skip(offset.saturating_sub(total))
             .take(size.saturating_sub(results.len()))
         {
+            check()?;
             let Some(exact) = field.text.get(*a..*b) else {
                 return Err("invalid_match".into());
             };
@@ -388,6 +407,7 @@ pub fn search_story_memory(request: StoryMemoryRequest) -> Result<StoryMemoryRes
         }
         total = total.saturating_add(matches.len());
     }
+    check()?;
     if let Some(db) = cache {
         db.finish(
             intact
@@ -411,53 +431,125 @@ pub fn search_story_memory(request: StoryMemoryRequest) -> Result<StoryMemoryRes
 pub fn validate_story_evidence(
     request: ValidateStoryEvidenceRequest,
 ) -> Result<EvidenceValidation, String> {
-    let keys: HashSet<_> = request
-        .anchors
-        .iter()
-        .map(|a| &a.source)
-        .chain(request.dependencies.iter().map(|d| &d.source))
-        .filter(|key| request.allowed_sources.as_ref().is_none_or(|s| s.contains(key)))
-        .cloned()
-        .collect();
-    let (fields, _) = collect(
-        &StoryMemoryRequest {
-            project_path: request.project_path,
-            loaded_documents: request.loaded_documents,
-            allowed_sources: Some(keys.into_iter().collect()),
-            ..Default::default()
-        },
-        true,
-    )?;
-    let lookup = |key: &SourceKey, field: &str| -> Result<&Field, String> {
-        let mut matching = fields.iter().filter(|f| &f.owner == key && f.field == field);
-        let found = matching.next().ok_or("missing")?;
-        if matching.next().is_some() {
-            return Err("ambiguous".into());
-        }
-        Ok(found)
+    let ValidateStoryEvidenceRequest {
+        project_path,
+        loaded_documents,
+        anchors,
+        dependencies,
+        allowed_sources,
+    } = request;
+    let group = ValidateStoryEvidenceRequest {
+        anchors,
+        dependencies,
+        allowed_sources,
+        ..Default::default()
     };
-    let dependencies_current = request.dependencies.iter().all(|dep| {
-        lookup(&dep.source, &dep.field).is_ok_and(|f| source_version(&f.text) == dep.version)
-    });
-    let results = request
-        .anchors
-        .iter()
-        .map(|a| {
-            let checked = lookup(&a.source, &a.field).and_then(|f| {
-                let mut anchor = check_anchor(a, &f.text)?;
-                anchor.title = f.title.clone();
-                anchor.story_name = f.story.clone();
-                Ok(anchor)
-            });
-            match checked {
-                Ok(anchor) => AnchorValidation {
-                    status: if anchor.version == a.version { "current" } else { "relocated" }
-                        .into(),
-                    anchor: Some(anchor),
-                },
-                Err(status) => AnchorValidation { status, anchor: None },
+    validate_groups(project_path, loaded_documents, &[group])?.pop().ok_or_else(|| "missing".into())
+}
+
+/// Share current reads across findings. Keep permissions and decisions local to each group.
+pub fn validate_groups(
+    project_path: String,
+    loaded_documents: Vec<SearchLoadedDocument>,
+    groups: &[ValidateStoryEvidenceRequest],
+) -> Result<Vec<EvidenceValidation>, String> {
+    use std::collections::HashMap;
+    let mut keys = HashSet::new();
+    for group in groups {
+        for key in group
+            .anchors
+            .iter()
+            .map(|a| &a.source)
+            .chain(group.dependencies.iter().map(|d| &d.source))
+        {
+            if group.allowed_sources.as_ref().is_none_or(|s| s.contains(key)) {
+                keys.insert(key.clone());
             }
+        }
+    }
+    let request = StoryMemoryRequest {
+        project_path,
+        loaded_documents,
+        allowed_sources: Some(keys.into_iter().collect()),
+        ..Default::default()
+    };
+    let (fields, _) = match collect(&request, true, &checkpoint) {
+        Ok(value) => value,
+        // A duplicate overlay on one source must not poison another independent group.
+        Err(e) if e == "ambiguous_open_buffer" && groups.len() > 1 => {
+            return Ok(groups
+                .iter()
+                .map(|g| {
+                    validate_groups(
+                        request.project_path.clone(),
+                        request.loaded_documents.clone(),
+                        std::slice::from_ref(g),
+                    )
+                    .ok()
+                    .and_then(|mut v| v.pop())
+                    .unwrap_or_else(|| EvidenceValidation {
+                        dependencies_current: false,
+                        results: vec![],
+                    })
+                })
+                .collect());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut index: HashMap<&SourceKey, HashMap<&str, Option<&Field>>> = HashMap::new();
+    for f in &fields {
+        index
+            .entry(&f.owner)
+            .or_default()
+            .entry(&f.field)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(f));
+    }
+    let mut versions = HashMap::new();
+    Ok(groups
+        .iter()
+        .map(|request| {
+            let lookup = |key: &SourceKey, field: &str| -> Result<&Field, String> {
+                if request.allowed_sources.as_ref().is_some_and(|s| !s.contains(key)) {
+                    return Err("missing".into());
+                }
+                index
+                    .get(key)
+                    .and_then(|m| m.get(field))
+                    .ok_or("missing")?
+                    .ok_or_else(|| "ambiguous".into())
+            };
+            let dependencies_current = request.dependencies.iter().all(|dep| {
+                lookup(&dep.source, &dep.field).is_ok_and(|f| {
+                    *versions.entry((&f.owner, &f.field)).or_insert_with(|| source_version(&f.text))
+                        == dep.version
+                })
+            });
+            let results = request
+                .anchors
+                .iter()
+                .map(|a| {
+                    let checked = lookup(&a.source, &a.field).and_then(|f| {
+                        let mut anchor = check_anchor(a, &f.text)?;
+                        anchor.title = f.title.clone();
+                        anchor.story_name = f.story.clone();
+                        Ok(anchor)
+                    });
+                    match checked {
+                        Ok(anchor) => AnchorValidation {
+                            status: if anchor.version == a.version {
+                                "current"
+                            } else {
+                                "relocated"
+                            }
+                            .into(),
+                            anchor: Some(anchor),
+                        },
+                        Err(status) => AnchorValidation { status, anchor: None },
+                    }
+                })
+                .collect();
+            EvidenceValidation { results, dependencies_current }
         })
-        .collect();
-    Ok(EvidenceValidation { results, dependencies_current })
+        .collect())
 }

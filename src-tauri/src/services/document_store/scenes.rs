@@ -45,6 +45,86 @@ impl Chapter {
     }
 }
 
+/// Check the project and story independently of renderer-provided chapter identifiers.
+pub(super) fn verify_story(root: &Path, project: &str, story: &str) -> Result<(), String> {
+    use crate::services::project_store::manifest_repository::read_manifest;
+    manuscript_metadata_path(root, story, "owner")?;
+    let dir = root.join("stories").join(story);
+    let path = dir.join("story.json");
+    if root.join("stories").is_symlink()
+        || dir.is_symlink()
+        || path.is_symlink()
+        || dir.join("manuscript").is_symlink()
+    {
+        return Err("Unsafe story path.".into());
+    }
+    let owner: crate::models::story::Story =
+        serde_json::from_slice(&fs::read(path).map_err(|_| "Unavailable story.")?)
+            .map_err(|_| "Invalid story.")?;
+    if read_manifest(root)?.id != project || owner.id != story || owner.project_id != project {
+        return Err("The project or story changed. Reopen the outline.".into());
+    }
+    Ok(())
+}
+
+/// Read a small ordered group. Enumerate filenames once for fresh membership without
+/// parsing the rest of the project or touching history on the first navigation.
+pub fn read_batch(
+    root: &Path,
+    project: &str,
+    story: &str,
+    ids: &[String],
+    catalog: bool,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    verify_story(root, project, story)?;
+    if ids.len() > 24 || ids.iter().collect::<std::collections::HashSet<_>>().len() != ids.len() {
+        return Err("Invalid outline batch.".into());
+    }
+    let mut result = json!({});
+    if catalog {
+        let mut owners = Vec::new();
+        let dir = root.join("stories").join(story).join("manuscript");
+        if dir.exists() {
+            for file in fs::read_dir(dir).map_err(|_| "Could not enumerate chapters.")? {
+                let name = file.map_err(|_| "Could not identify chapter.")?.file_name();
+                if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".json")) {
+                    owners.push(id.to_owned());
+                }
+            }
+        }
+        owners.sort();
+        result["owners"] = json!(owners);
+    }
+    let mut rows = Vec::new();
+    for id in ids {
+        let path = manuscript_metadata_path(root, story, id)?;
+        let mut row = json!({"id":id,"title":id,"records":[]});
+        let chapter = if path.is_symlink() || path.with_extension("md").is_symlink() {
+            Err("Unsafe chapter path.".into())
+        } else {
+            Chapter::load(root, story, id)
+        };
+        match chapter {
+            Ok(c) => {
+                let raw = super::scene_records::metadata(&c)?;
+                row["title"] = raw["title"].clone();
+                row["order"] = raw["display_order"].clone();
+                row["version"] = c.version().into();
+                match super::scene_records::Collection::read(&raw, &c.body) {
+                    Ok(data) => row["records"] = json!(data.records),
+                    Err(error) => row["warning"] = error.into(),
+                }
+                row["body"] = c.body.into();
+            }
+            Err(error) => row["error"] = error.into(),
+        }
+        rows.push(row);
+    }
+    result["chapters"] = rows.into();
+    Ok(result)
+}
+
 /// One unavailable chapter must not prevent navigation through healthy passages.
 pub fn read_story(root: &Path, project: &str, story: &str) -> Result<serde_json::Value, String> {
     let workspace = read_workspace(root)?;

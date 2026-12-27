@@ -195,3 +195,12 @@ fn count_words(content: &str) -> usize {
         .filter(|word| word.chars().any(|character| character.is_alphanumeric()))
         .count()
 }
+
+/// Publish an observation without turning a particular machine's latency into a failure.
+#[allow(dead_code)]
+pub fn observe<T>(label: &str, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let value = work();
+    eprintln!("PERF {label}: {}ms", start.elapsed().as_millis());
+    value
+}

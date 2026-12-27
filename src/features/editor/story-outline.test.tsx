@@ -96,3 +96,40 @@ it('checks the destination draft before offering a reviewed move', async () => {
   expect(screen.getByLabelText('Destination chapter')).toHaveValue('two');
   expect(publish).not.toHaveBeenCalled();
 });
+
+/** A refresh supersedes slow pages and paging keeps raw scene indices and keyboard focus. */
+it('bounds rows, reaches the final passage and loads history only on expansion', async () => {
+  const jump = vi.fn();
+  let finish!: (value: unknown) => void;
+  const body = Array.from({ length: 2500 }, (_, i) => 'Passage ' + i).join('\r\n---\r\n');
+  const invoke = vi
+    .mocked(invokeCommand)
+    .mockReset()
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    )
+    .mockResolvedValueOnce({ chapters: [{ ...chapters[0], body }] })
+    .mockResolvedValue({ history: [], warning: 'Damaged history' });
+  const { container } = render(
+    <StoryOutline workspace={workspace} storyId="s" tabs={[]} onJump={jump} onClose={vi.fn()} />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await screen.findByText(/2500 scenes/);
+  finish({ chapters });
+  expect(container.querySelectorAll('.scene-jump')).toHaveLength(50);
+  fireEvent.click(screen.getByRole('button', { name: 'Last page' }));
+  const last = await screen.findByRole('button', { name: /Passage 2499/ });
+  expect(last).toHaveFocus();
+  fireEvent.click(last);
+  expect(jump).toHaveBeenCalledWith('one', body, body.indexOf('Passage 2499'), body.length);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByText('Scene history'));
+  expect(await screen.findByText('Damaged history')).toBeVisible();
+  expect(invoke).toHaveBeenLastCalledWith(
+    'read_scene_history',
+    expect.objectContaining({ offset: 0 }),
+  );
+});

@@ -17,7 +17,7 @@ use crate::services::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
@@ -178,10 +178,16 @@ fn selected_keys(
                 return Err("invalid_scope".into());
             }
         }
+        let mut by_id = HashMap::new();
+        for document in catalog {
+            by_id
+                .entry(&document.document_id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(document));
+        }
         for id in &scope.document_ids {
-            let mut matches = catalog.iter().filter(|d| d.document_id == *id);
-            let doc = matches.next().ok_or("invalid_scope")?;
-            if matches.next().is_some() || !selected.insert(owner(project, &doc.story_id, id)) {
+            let doc = by_id.get(id).copied().flatten().ok_or("invalid_scope")?;
+            if !selected.insert(owner(project, &doc.story_id, id)) {
                 return Err("invalid_scope".into());
             }
         }
@@ -196,42 +202,14 @@ fn selected_keys(
 /// buffer winning over the saved file. Do not build the UI details response per document.
 fn load_body(
     root: &Path,
-    workspace: &ProjectWorkspace,
     doc: &AssistantAvailableDocument,
     open: Option<&Value>,
+    metadata: Option<(&str, usize, usize)>,
 ) -> Result<Value, String> {
-    let owned = if doc.story_id == "world-entry" {
-        workspace
-            .world_entries
-            .iter()
-            .any(|e| e.id == doc.document_id && e.project_id == workspace.project_id)
-    } else {
-        workspace
-            .stories
-            .iter()
-            .any(|s| s.id == doc.story_id && s.project_id == workspace.project_id)
-    };
-    if !owned {
-        return Err("invalid_source_owner".into());
-    }
+    let (path, word_count, scene_count) = metadata.ok_or("invalid_source_owner")?;
     if let Some(draft) = open {
         return Ok(draft.clone());
     }
-    let (path, word_count, scene_count) = if doc.story_id == "world-entry" {
-        let entry = workspace
-            .world_entries
-            .iter()
-            .find(|e| e.id == doc.document_id)
-            .ok_or("missing_source")?;
-        (entry.notes_path.as_str(), 0, 0)
-    } else {
-        let d = workspace
-            .documents
-            .iter()
-            .find(|d| d.story_id == doc.story_id && d.id == doc.document_id)
-            .ok_or("missing_source")?;
-        (d.content_path.as_str(), d.word_count, d.scene_count)
-    };
     let content = read_owned_text(root, path, &doc.story_id, &doc.document_id)?;
     Ok(json!(AssistantLoadedDocument {
         story_id: doc.story_id.clone(),
@@ -309,13 +287,38 @@ pub(super) fn freeze(
     let mut ranked = Vec::new();
     let mut classifications = BTreeMap::new();
 
+    // Index immutable metadata and input once per approval, never across author decisions.
+    let stories: HashMap<_, _> = workspace
+        .stories
+        .iter()
+        .filter(|s| s.project_id == project)
+        .map(|s| (s.id.as_str(), s.name.as_str()))
+        .collect();
+    let entries: HashMap<_, _> = workspace
+        .world_entries
+        .iter()
+        .filter(|e| e.project_id == project)
+        .map(|e| (e.id.as_str(), e))
+        .collect();
+    let documents: HashMap<_, _> =
+        workspace.documents.iter().map(|d| ((d.story_id.as_str(), d.id.as_str()), d)).collect();
+    let exclusions: HashSet<_> = scope.excluded_sources.iter().collect();
+    let mut drafts = HashMap::new();
+    for overlay in std::iter::once(&input["loaded_document"])
+        .chain(input["loaded_context_documents"].as_array().into_iter().flatten())
+    {
+        if let (Some(s), Some(id)) = (overlay["story_id"].as_str(), overlay["document_id"].as_str())
+        {
+            drafts.entry((s, id)).or_insert_with(Vec::new).push(overlay);
+        }
+    }
     let mut required_pin_bytes = 0usize;
     for mut doc in catalog {
         let key = owner(project, &doc.story_id, &doc.document_id);
         let is_target = doc.story_id == story && doc.document_id == target;
         let explicit_pin = pins.remove(&key);
         doc.pinned |= explicit_pin;
-        let excluded = scope.excluded_sources.contains(&key);
+        let excluded = exclusions.contains(&key);
         let permitted = is_target
             || scope.mode == "project"
             || selected.contains(&key)
@@ -332,15 +335,13 @@ pub(super) fn freeze(
             // This row only populates the author's local scope selector. It is never
             // copied to the approved catalog, rendered prompt or retrieval corpus.
             result.omitted.push(json!({"source":key,"story_id":doc.story_id,"document_id":doc.document_id,
-                "story_name":workspace.stories.iter().find(|s|s.id==doc.story_id).map(|s|&s.name),"title":doc.title,
+                "story_name":stories.get(doc.story_id.as_str()),"title":doc.title,
                 "pinned":doc.pinned,"status":"omitted","reason":if doc.pinned{"excluded pin"}else if excluded{"excluded"}else{"outside scope"}}));
             continue;
         }
-        let story_name =
-            workspace.stories.iter().find(|s| s.id == doc.story_id).map(|s| s.name.clone());
-        let mut overlays = std::iter::once(&input["loaded_document"])
-            .chain(input["loaded_context_documents"].as_array().into_iter().flatten())
-            .filter(|v| v["story_id"] == doc.story_id && v["document_id"] == doc.document_id);
+        let story_name = stories.get(doc.story_id.as_str()).map(|name| name.to_string());
+        let identity = (doc.story_id.as_str(), doc.document_id.as_str());
+        let mut overlays = drafts.get(&identity).into_iter().flatten().copied();
         let open = overlays.next();
         if let Some(first) = open {
             if overlays.any(|other| {
@@ -349,7 +350,20 @@ pub(super) fn freeze(
                 return Err("ambiguous_open_buffer".into());
             }
         }
-        let snapshot = match load_body(root, workspace, &doc, open) {
+        let entry = if doc.story_id == "world-entry" {
+            entries.get(doc.document_id.as_str()).copied()
+        } else {
+            None
+        };
+        let record = documents.get(&identity).copied();
+        let metadata = if doc.story_id == "world-entry" {
+            entry.map(|e| (e.notes_path.as_str(), 0, 0))
+        } else {
+            record
+                .filter(|_| story_name.is_some())
+                .map(|d| (d.content_path.as_str(), d.word_count, d.scene_count))
+        };
+        let snapshot = match load_body(root, &doc, open, metadata) {
             Ok(snapshot) => snapshot,
             Err(_) if is_target => return Err("stale_source".into()),
             Err(_) => {
@@ -377,11 +391,7 @@ pub(super) fn freeze(
         let pair = (doc.story_id.clone(), doc.document_id.clone());
         result.allowed.insert(pair.clone());
         result.evidence.body_sizes.insert(pair, text.len());
-        let aliases = if let Some(entry) = workspace
-            .world_entries
-            .iter()
-            .find(|e| doc.story_id == "world-entry" && e.id == doc.document_id)
-        {
+        let aliases = if let Some(entry) = entry {
             // Freeze aliases and authority even when the note is first used on a
             // follow-up. A later workspace read cannot vouch for an earlier prompt.
             result.evidence.depend(
@@ -399,11 +409,7 @@ pub(super) fn freeze(
             result.world.push(item);
             entry.aliases.clone()
         } else {
-            let record = workspace
-                .documents
-                .iter()
-                .find(|d| d.story_id == doc.story_id && d.id == doc.document_id)
-                .ok_or("invalid_metadata")?;
+            let record = record.ok_or("invalid_metadata")?;
             if is_target {
                 let binding = crate::services::document_store::scenes::structure_context(
                     root, record, workspace,
@@ -622,17 +628,18 @@ fn collect_records(
     result: &mut Snapshot,
 ) -> Result<(), String> {
     let project = workspace.project_id.as_str();
+    let exclusions: HashSet<_> = scope.excluded_sources.iter().collect();
     // A note and its facts are independent choices. Excluding the owner closes both.
     for entry in &workspace.world_entries {
         let note = owner(project, "world-entry", &entry.id);
         let key = SourceKey { kind: "world_fact".into(), ..note.clone() };
         let mut row = json!({"source":key,"story_id":"world-fact","document_id":entry.id,"title":format!("{} — facts",entry.name),
             "reason":"outside scope","status":"omitted","pinned":false});
-        if scope.excluded_sources.contains(&note) || scope.excluded_sources.contains(&key) {
+        if exclusions.contains(&note) || exclusions.contains(&key) {
             row["reason"] = json!("excluded");
         }
-        if scope.excluded_sources.contains(&note)
-            || scope.excluded_sources.contains(&key)
+        if exclusions.contains(&note)
+            || exclusions.contains(&key)
             || (scope.mode != "project" && !selected.contains(&key))
         {
             result.omitted.push(row);
@@ -700,7 +707,7 @@ fn collect_records(
                 document_id: event.id.clone(),
             };
             event.project_id == project
-                && !scope.excluded_sources.contains(&key)
+                && !exclusions.contains(&key)
                 && (scope.mode == "project" || selected.contains(&key))
         })
         .cloned()
@@ -714,12 +721,10 @@ fn collect_records(
         };
         let mut row = json!({"source":key,"story_id":"timeline-event","document_id":event.id,"title":event.title,
             "reason":"outside scope","status":"omitted","pinned":false});
-        if scope.excluded_sources.contains(&key) {
+        if exclusions.contains(&key) {
             row["reason"] = json!("excluded");
         }
-        if scope.excluded_sources.contains(&key)
-            || (scope.mode != "project" && !selected.contains(&key))
-        {
+        if exclusions.contains(&key) || (scope.mode != "project" && !selected.contains(&key)) {
             result.omitted.push(row);
             continue;
         }

@@ -72,5 +72,9 @@ where
             // Events may contain provisional prose. Only the authorizing window may see them.
             let _ = window.emit_to(window.label(), "storywriter://ai-operation", event);
         })?;
-    operation.run(disclosure::within(approved, work(request))).await
+    // Keep the provider state machine out of the IPC future constructed on the
+    // Windows main stack. Allocate only after admission and keep the same task-local
+    // scopes, so Stop and deadlines still drop the in-flight provider future.
+    let provider = Box::pin(work(request));
+    operation.run(disclosure::within(approved, provider)).await
 }

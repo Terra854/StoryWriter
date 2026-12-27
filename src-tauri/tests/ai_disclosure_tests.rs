@@ -230,7 +230,25 @@ async fn qualified_disclosure_checks(root: &std::path::Path) {
         preview(json!({"mode":"selected","source_keys":[foreign]}), &input).unwrap_err(),
         "invalid_scope"
     );
+    assert_eq!(
+        preview(json!({"mode":"selected","source_keys":[key,key]}), &input).unwrap_err(),
+        "invalid_scope"
+    );
     let choice = json!({"mode":"selected","source_keys":[key]});
+    // Ambiguous overlays outside the approved set cannot affect disclosure or reveal their text.
+    let mut alternate = input.clone();
+    alternate["loaded_context_documents"] = json!([
+        {"story_id":denied.story.id,"document_id":"chapter-1","title":"A","content":"FORBIDDEN_ALPHA","word_count":1,"scene_count":1},
+        {"story_id":denied.story.id,"document_id":"chapter-1","title":"B","content":"FORBIDDEN_BETA","word_count":1,"scene_count":1}
+    ]);
+    let restricted = preview(choice.clone(), &alternate).unwrap();
+    assert!(restricted["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["source"] == excluded));
+    assert!(!restricted.to_string().contains("FORBIDDEN_ALPHA"));
+    assert!(preview(json!({"mode":"project"}), &alternate).is_err());
     let view = preview(choice.clone(), &input).unwrap();
     assert_eq!(view["included"].as_array().unwrap().len(), 2);
     assert_eq!(view["evidence"][0]["anchor"]["source"], key);

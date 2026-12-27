@@ -9,7 +9,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest';
 
 import { ProjectSearchPanel } from './project-search';
-import { loadProjectSearchFilters, searchProject } from './project-search.api';
+import { loadProjectSearchFilters, searchProject, cancelProjectSearch } from './project-search.api';
 import type { ProjectSearchResult } from './project-search.types';
 
 vi.mock('./project-search.api', () => ({
@@ -21,6 +21,7 @@ vi.mock('./project-search.api', () => ({
   }),
   loadProjectSearchFilters: vi.fn(),
   searchProject: vi.fn(),
+  cancelProjectSearch: vi.fn(async () => {}),
 }));
 
 /**
@@ -272,8 +273,11 @@ it('discards a reply if the project changes before matching finishes', async () 
   );
   fireEvent.change(screen.getByLabelText('Search project'), { target: { value: 'private' } });
   await waitFor(() => expect(searchProject).toHaveBeenLastCalledWith('/old', expect.anything()));
+  const token = vi.mocked(searchProject).mock.calls.slice(-1)[0][1].requestId;
+  expect(token).toBeTruthy();
   rerender(<ProjectSearchPanel projectPath="/new" loadedDocuments={[]} onOpenResult={vi.fn()} />);
   await act(async () => {
+    expect(cancelProjectSearch).toHaveBeenCalledWith(token);
     release();
     await gate;
   });

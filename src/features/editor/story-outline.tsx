@@ -31,6 +31,7 @@ function describePlan(plan: ScenePlan, workspace: ProjectWorkspace) {
 
 /** The desktop projection retains a missing chapter as an unavailable row. */
 interface Chapter {
+  order?: number;
   id: string;
   title: string;
   body?: string;
@@ -43,6 +44,9 @@ interface Chapter {
 interface Snapshot {
   chapters: Chapter[];
   warning?: string;
+  owners?: string[];
+  total?: number;
+  next?: number;
   history: { id: string; kind: string; created: string; owners: string[]; versions: string[] }[];
 }
 /** The shell alone owns tab activation and the verified editor jump. */
@@ -55,21 +59,54 @@ interface Props {
   onPublish?: (request: SceneRequest, token: string) => Promise<void>;
 }
 
+/** Chapter objects survive subsequent page arrivals. A changed draft invalidates only its own analysis. */
+const projections = new WeakMap<
+  Chapter,
+  {
+    body: string;
+    words: number;
+    ranges: ReturnType<typeof sceneRanges>;
+    plans: Map<number | null, SceneRecord>;
+  }
+>();
+
 /** Keep a deliberately empty draft and count each qualified owner only once. */
 function projectChapters(snapshot: Snapshot | null, tabs: OpenDocumentTab[], storyId: string) {
   const drafts = new Map(tabs.filter((t) => t.storyId === storyId).map((t) => [t.documentId, t]));
   return (snapshot?.chapters ?? []).map((chapter) => {
     const tab = drafts.get(chapter.id);
     const body = tab?.content ?? chapter.body ?? '';
+    let projection = projections.get(chapter);
+    const records = tab && tab.content !== chapter.body ? [] : chapter.records;
+    if (!projection || projection.body !== body) {
+      projection = {
+        body,
+        words: countManuscriptWords(body),
+        ranges: sceneRanges(body),
+        plans: new Map(records.map((r) => [r.index, r])),
+      };
+      projections.set(chapter, projection);
+    }
     return {
       ...chapter,
-      records: tab && tab.content !== chapter.body ? [] : chapter.records,
+      records,
       tab,
       title: tab?.title ?? chapter.title,
-      body,
-      words: countManuscriptWords(body),
-      ranges: sceneRanges(body),
+      ...projection,
     };
+  });
+}
+
+/** Page by actual scene rows, reserving a place for an empty or unavailable chapter. */
+function pageRows(chapters: ReturnType<typeof projectChapters>, page: number) {
+  let offset = 0;
+  return chapters.flatMap((chapter) => {
+    const size = Math.max(1, chapter.ranges.length);
+    const start = page * 50 - offset;
+    offset += size;
+    if (start >= size || start + 50 <= 0) return [];
+    const first = Math.max(0, start);
+    return [{ chapter, first, ranges: chapter.ranges.slice(first, start + 50) }];
   });
 }
 
@@ -88,6 +125,31 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
   const { root_path: path, project_id: project } = workspace;
+  const [page, setPage] = useState(0);
+  const pendingFocus = useRef<'first' | 'last' | null>(null);
+  const [historyOffset, setHistoryOffset] = useState<number | null>(null);
+  const [history, setHistory] = useState<Pick<Snapshot, 'history' | 'warning' | 'next'> | null>(
+    null,
+  );
+  useEffect(() => {
+    if (historyOffset === null) return;
+    let current = true;
+    void invokeCommand<Snapshot>('read_scene_history', {
+      path,
+      project,
+      story: storyId,
+      offset: historyOffset,
+    })
+      .then((result) => {
+        if (current) setHistory(result);
+      })
+      .catch((reason) => {
+        if (current) setHistory({ history: [], warning: String(reason) });
+      });
+    return () => {
+      current = false;
+    };
+  }, [historyOffset, path, project, storyId, refresh]);
   useEffect(() => {
     const node = dialog.current!;
     if (node.showModal) node.showModal();
@@ -97,22 +159,95 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
   useEffect(() => {
     let current = true;
 
-    void invokeCommand<Snapshot>('read_story_scenes', { path, project, story: storyId })
-      .then((value) => {
-        if (current && Array.isArray(value?.chapters)) setSnapshot(value);
-        else if (current) setError('Could not load this outline. Refresh to retry.');
-      })
-      .catch((e) => {
-        if (current) setError(String(e));
-      });
+    // Start with the workspace order, then discover files added since it opened.
+    // Only one batch can be outstanding. Cleanup stops both publication and the next read.
+    async function load() {
+      const known = (workspace.documents ?? []).filter((d) => d.story_id === storyId);
+      const owners = new Set(known.map((d) => d.id));
+      if (owners.size !== known.length)
+        throw Error('Ambiguous chapter owners. Repair the story before continuing.');
+      const queue = [...owners];
+      const chapters: Chapter[] = [];
+      let catalog = true;
+      do {
+        const ids = queue.splice(0, catalog ? 10 : 24);
+        const value = await invokeCommand<Snapshot>('read_story_scenes', {
+          path,
+          project,
+          story: storyId,
+          ids,
+          catalog,
+        });
+        if (!current) return;
+        if (!Array.isArray(value?.chapters))
+          throw Error('Could not load this outline. Refresh to retry.');
+        if (catalog)
+          for (const id of value.owners ?? []) {
+            if (!owners.has(id)) {
+              queue.push(id);
+              owners.add(id);
+            }
+          }
+        catalog = false;
+        if (
+          ids.length &&
+          (ids.length !== value.chapters.length || ids.some((id, i) => value.chapters[i].id !== id))
+        )
+          throw Error('Chapter owners changed. Refresh the outline.');
+        chapters.push(...value.chapters);
+        if (!queue.length) chapters.sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity));
+        setSnapshot({
+          ...value,
+          chapters: chapters.slice(),
+          total: chapters.length + queue.length,
+        });
+      } while (current && queue.length);
+    }
+    void load().catch((e) => {
+      if (current) setError(String(e));
+    });
     return () => {
       current = false;
     };
-  }, [path, project, storyId, refresh]);
+  }, [path, project, storyId, refresh, workspace.documents]);
   const chapters = useMemo(
     () => projectChapters(snapshot, tabs, storyId),
     [snapshot, tabs, storyId],
   );
+  const pending = !!snapshot && chapters.length < (snapshot.total ?? 0);
+  const rows = chapters.reduce((sum, c) => sum + Math.max(1, c.ranges.length), 0);
+  const lastPage = Math.max(0, Math.ceil(rows / 50) - 1);
+  const currentPage = Math.min(page, lastPage);
+  const visible = pageRows(chapters, currentPage);
+  /** Focus a real passage after paging, or the section when an entire page is unavailable. */
+  function navigate(next: number, focus: 'first' | 'last' = 'first') {
+    pendingFocus.current = focus;
+    setPage(next);
+  }
+  useEffect(() => {
+    const node = dialog.current;
+    if (!node || !pendingFocus.current) return;
+    const buttons = node.querySelectorAll<HTMLButtonElement>('.scene-jump');
+    const target =
+      buttons[pendingFocus.current === 'last' ? buttons.length - 1 : 0] ??
+      node.querySelector<HTMLElement>('.story-outline-list');
+    pendingFocus.current = null;
+    target?.focus();
+    target?.scrollIntoView?.({ block: 'nearest' });
+  }, [currentPage]);
+  /** Reset the page and any history lookup together when explicitly replacing a snapshot. */
+  function reload() {
+    setPage(0);
+    showHistory(null);
+    setSnapshot(null);
+    setError('');
+    setRefresh((x) => x + 1);
+  }
+  /** Clear obsolete results before issuing a different history request. */
+  function showHistory(offset: number | null) {
+    setHistory(null);
+    setHistoryOffset(offset);
+  }
   // A form change replaces the focused button. Put keyboard navigation in the new view.
   useEffect(() => {
     const node = dialog.current;
@@ -159,8 +294,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
       setReview(null);
       setEditing(null);
       setNotice('Scene change saved.');
-      setSnapshot(null);
-      setRefresh((x) => x + 1);
+      reload();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -192,9 +326,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
           className="btn-ghost"
           disabled={busy || !!review || !!editing}
           onClick={() => {
-            setSnapshot(null);
-            setError('');
-            setRefresh((x) => x + 1);
+            reload();
           }}
         >
           Refresh
@@ -321,18 +453,52 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
           <>
             <p className="scene-total" role="status">
               {words.toLocaleString()} words · {scenes} {scenes === 1 ? 'scene' : 'scenes'}
-              {chapters.some((c) => c.error) ? ' · Incomplete' : ''}
+              {pending
+                ? ' · Reading ' + chapters.length + ' of ' + snapshot.total + ' chapters'
+                : ''}
+              {pending || chapters.some((c) => c.error) ? ' · Incomplete' : ''}
             </p>
-            <div className="story-outline-list">
+            {lastPage > 0 && (
+              <nav className="scene-pages" aria-label="Story outline pages">
+                <button className="btn-ghost" disabled={!currentPage} onClick={() => navigate(0)}>
+                  First page
+                </button>
+                <button
+                  className="btn-ghost"
+                  disabled={!currentPage}
+                  onClick={() => navigate(currentPage - 1)}
+                >
+                  Previous page
+                </button>
+                <span>
+                  {currentPage + 1} / {lastPage + 1}
+                </span>
+                <button
+                  className="btn-ghost"
+                  disabled={currentPage === lastPage}
+                  onClick={() => navigate(currentPage + 1)}
+                >
+                  Next page
+                </button>
+                <button
+                  className="btn-ghost"
+                  disabled={pending || currentPage === lastPage}
+                  onClick={() => navigate(lastPage, 'last')}
+                >
+                  Last page
+                </button>
+              </nav>
+            )}
+            <div className="story-outline-list" tabIndex={-1}>
               {chapters.length === 0 && <p>Create a chapter to begin this story.</p>}
-              {chapters.map((chapter) => (
+              {visible.map(({ chapter, first, ranges }) => (
                 <section key={chapter.id}>
                   <h3>
                     {chapter.title}
                     {onPublish && (
                       <button
                         className="btn-ghost"
-                        disabled={busy || !!chapter.error || !!chapter.warning}
+                        disabled={busy || pending || !!chapter.error || !!chapter.warning}
                         onClick={() => setEditing({ id: chapter.id, index: -1, organize: true })}
                       >
                         Add scene
@@ -358,52 +524,58 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                     ))}
                   {chapter.error && <p role="alert">{chapter.error}</p>}
                   {!chapter.ranges.length && !chapter.error && <p>Empty chapter</p>}
-                  {chapter.ranges.map(({ start, end }, index) => (
-                    <div key={start} className="scene-row">
-                      <button
-                        className="scene-jump"
-                        onClick={() => onJump(chapter.id, chapter.body, start, end)}
-                      >
-                        <span>{index + 1}</span>
-                        {chapter.records.find((r) => r.index === index)?.plan.title ||
-                          chapter.body
-                            .slice(start, Math.min(start + 85, end))
-                            .trim()
-                            .replace(/\s+/g, ' ')}
-                      </button>
-                      {onPublish && (
+                  {ranges.map(({ start, end }, localIndex) => {
+                    const index = first + localIndex;
+                    return (
+                      <div key={start} className="scene-row">
                         <button
-                          className="btn-ghost"
-                          disabled={busy || !!chapter.warning || !!chapter.error}
-                          onClick={() => {
-                            setNotice('');
-                            setEditing({ id: chapter.id, index });
-                          }}
+                          className="scene-jump"
+                          onClick={() => onJump(chapter.id, chapter.body, start, end)}
                         >
-                          Details
+                          <span>{index + 1}</span>
+                          {chapter.plans.get(index)?.plan.title ||
+                            chapter.body
+                              .slice(start, Math.min(start + 85, end))
+                              .trim()
+                              .replace(/\s+/g, ' ')}
                         </button>
-                      )}
-                      {onPublish && (
-                        <button
-                          className="btn-ghost"
-                          disabled={busy || !!chapter.warning || !!chapter.error}
-                          onClick={() => {
-                            setNotice('');
-                            setEditing({ id: chapter.id, index, organize: true });
-                          }}
-                        >
-                          Organize
-                        </button>
-                      )}
-                    </div>
-                  ))}
+                        {onPublish && (
+                          <button
+                            className="btn-ghost"
+                            disabled={busy || pending || !!chapter.warning || !!chapter.error}
+                            onClick={() => {
+                              setNotice('');
+                              setEditing({ id: chapter.id, index });
+                            }}
+                          >
+                            Details
+                          </button>
+                        )}
+                        {onPublish && (
+                          <button
+                            className="btn-ghost"
+                            disabled={busy || pending || !!chapter.warning || !!chapter.error}
+                            onClick={() => {
+                              setNotice('');
+                              setEditing({ id: chapter.id, index, organize: true });
+                            }}
+                          >
+                            Organize
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </section>
               ))}
               {snapshot.warning && <p role="alert">{snapshot.warning}</p>}
-              {!!snapshot.history?.length && (
-                <details>
+              {!pending && (
+                <details onToggle={(e) => showHistory(e.currentTarget.open ? 0 : null)}>
                   <summary>Scene history</summary>
-                  {snapshot.history.map((group) => {
+                  {historyOffset !== null && !history && <p role="status">Checking history…</p>}
+                  {history?.warning && <p role="alert">{history.warning}</p>}
+                  {history && !history.history.length && <p>No verified changes on this page.</p>}
+                  {history?.history.map((group) => {
                     const available = group.owners.every(
                       (id, i) => chapters.find((c) => c.id === id)?.version === group.versions[i],
                     );
@@ -426,6 +598,21 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                       </div>
                     );
                   })}
+                  <div className="scene-pages">
+                    {!!historyOffset && (
+                      <button
+                        className="btn-ghost"
+                        onClick={() => showHistory(Math.max(0, historyOffset - 20))}
+                      >
+                        Newer changes
+                      </button>
+                    )}
+                    {history?.next != null && (
+                      <button className="btn-ghost" onClick={() => showHistory(history.next!)}>
+                        Older changes
+                      </button>
+                    )}
+                  </div>
                 </details>
               )}
             </div>

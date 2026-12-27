@@ -2,6 +2,7 @@
  * Renders the Outline navigation interface for the editor feature. Components here translate
  * props and store state into author-facing controls.
  */
+import { memo } from 'react';
 import type { OutlineNavigationItem, OutlineNavigationModel } from './outline-navigation.types';
 
 /**
@@ -16,7 +17,11 @@ interface OutlineNavigationViewProps {
 /**
  * Renders or coordinates Outline Navigation View for the Outline navigation UI flow.
  */
-export function OutlineNavigationView({ model, onJump, onStory }: OutlineNavigationViewProps) {
+export const OutlineNavigationView = memo(function OutlineNavigationView({
+  model,
+  onJump,
+  onStory,
+}: OutlineNavigationViewProps) {
   const emptyTitle = model.enabled ? 'No outline yet' : 'No manuscript open';
   const emptyMessage = model.enabled
     ? 'Headings and scene breaks in the active manuscript will appear here.'
@@ -60,4 +65,4 @@ export function OutlineNavigationView({ model, onJump, onStory }: OutlineNavigat
       )}
     </div>
   );
-}
+});

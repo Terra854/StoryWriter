@@ -2,6 +2,7 @@
  * Builds the editor extension for Inline entity links. Isolating CodeMirror behavior here
  * keeps document editing rules reusable across views.
  */
+import { editorText } from '../../shared/components/editor-text';
 import type { Extension } from '@codemirror/state';
 import {
   Decoration,
@@ -81,7 +82,8 @@ function buildDecorations(
   documentId: string,
   links: InlineEntityLink[],
 ): DecorationSet {
-  const decorations = buildInlineEntityLinks(view.state.doc.toString(), entries, documentId, links)
+  if (!entries.length && !links.length) return Decoration.none;
+  const decorations = buildInlineEntityLinks(editorText(view.state.doc), entries, documentId, links)
     .filter((link) => link.range_end <= view.state.doc.length)
     .map((link) =>
       Decoration.mark({

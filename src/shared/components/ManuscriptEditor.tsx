@@ -2,6 +2,12 @@
  * Renders the Manuscript Editor interface for the shared frontend feature. Components here
  * translate props and store state into author-facing controls.
  */
+import {
+  editorStateCacheKey,
+  persistHistorySnapshot,
+  persistedHistorySnapshotFor,
+} from './editor-state-cache';
+import { editorText } from './editor-text';
 import { useCallback, useEffect, useRef } from 'react';
 import { markdown } from '@codemirror/lang-markdown';
 import {
@@ -94,34 +100,6 @@ interface ManuscriptEditorProps {
  */
 const NO_EXTENSIONS: Extension[] = [];
 /**
- * Stores the DEFAULT DOCUMENT KEY value used by the Manuscript Editor workflow.
- */
-const DEFAULT_DOCUMENT_KEY = '__default__';
-/**
- * Stores the DEFAULT HISTORY SCOPE KEY value used by the Manuscript Editor workflow.
- */
-const DEFAULT_HISTORY_SCOPE_KEY = '__default__';
-/**
- * Stores the MAX PERSISTED HISTORY SNAPSHOTS value used by the Manuscript Editor workflow.
- */
-const MAX_PERSISTED_HISTORY_SNAPSHOTS = 64;
-
-/**
- * Describes the Persisted History Snapshot shape used by the Manuscript Editor workflow.
- */
-interface PersistedHistorySnapshot {
-  doc: string;
-  history: unknown;
-  selection: EditorSelection;
-  lastUsed: number;
-}
-
-/**
- * Stores the persisted History Snapshots value used by the Manuscript Editor workflow.
- */
-const persistedHistorySnapshots = new Map<string, PersistedHistorySnapshot>();
-
-/**
  * Renders or coordinates Manuscript Editor for the Manuscript Editor UI flow.
  */
 export function ManuscriptEditor({
@@ -132,7 +110,7 @@ export function ManuscriptEditor({
   scrollTarget = null,
   externalValueRevision = 0,
   externalValueAddsToHistory = false,
-  historyScopeKey = DEFAULT_HISTORY_SCOPE_KEY,
+  historyScopeKey,
   ariaLabel = 'Manuscript editor',
   className,
   extensions = NO_EXTENSIONS,
@@ -143,7 +121,6 @@ export function ManuscriptEditor({
   const viewRef = useRef<EditorView | null>(null);
   const contentAttributesCompartmentRef = useRef(new Compartment());
   const externalExtensionsCompartmentRef = useRef(new Compartment());
-  const stateCacheRef = useRef(new Map<string, EditorState>());
   const documentKeyRef = useRef(editorStateCacheKey(historyScopeKey, documentKey));
   const onChangeRef = useRef(onChange);
   const onCursorPositionChangeRef = useRef(onCursorPositionChange);
@@ -223,11 +200,11 @@ export function ManuscriptEditor({
       // CodeMirror normalizes existing line endings at construction. Comparing a raw CRLF
       // prop to that document would insert another line break and dirty it on open.
       const nextValue = rawValue.replace(/\r\n?/g, '\n');
-      if (view.state.doc.toString() === nextValue) {
+      if (editorText(view.state.doc) === nextValue) {
         valueRef.current = rawValue;
         return;
       }
-      const currentValue = view.state.doc.toString();
+      const currentValue = editorText(view.state.doc);
       const change = minimalTextChange(currentValue, nextValue);
       valueRef.current = rawValue;
       view.dispatch({
@@ -274,13 +251,10 @@ export function ManuscriptEditor({
 
   useEffect(() => {
     if (!hostRef.current) return undefined;
-    const stateCache = stateCacheRef.current;
 
     const view = new EditorView({
       parent: hostRef.current,
-      state:
-        stateCache.get(documentKeyRef.current) ??
-        createEditorState(valueRef.current, documentKeyRef.current),
+      state: createEditorState(valueRef.current, documentKeyRef.current),
     });
     viewRef.current = view;
     onEditorViewChangeRef.current?.(view);
@@ -288,7 +262,7 @@ export function ManuscriptEditor({
     reportHistoryDepth(view);
 
     return () => {
-      cacheEditorState(stateCache, documentKeyRef.current, view.state);
+      persistHistorySnapshot(documentKeyRef.current, view.state);
       view.destroy();
       viewRef.current = null;
       onEditorViewChangeRef.current?.(null);
@@ -317,9 +291,9 @@ export function ManuscriptEditor({
 
     const nextKey = editorStateCacheKey(historyScopeKey, documentKey);
     if (documentKeyRef.current !== nextKey) {
-      cacheEditorState(stateCacheRef.current, documentKeyRef.current, view.state);
-      const cachedState = stateCacheRef.current.get(nextKey);
-      view.setState(cachedState ?? createEditorState(value, nextKey));
+      // Save just history and selection. EditorState also retains plugins and closed workspace callbacks.
+      persistHistorySnapshot(documentKeyRef.current, view.state);
+      view.setState(createEditorState(value, nextKey));
       documentKeyRef.current = nextKey;
       lastExternalValueRevisionRef.current = externalValueRevision;
       updateEditorValueFromProp(view, value, false);
@@ -394,7 +368,7 @@ export function ManuscriptEditor({
 
 /** Project edits back onto the raw text. CodeMirror counts every line separator as one unit. */
 function editedSource(raw: string, update: ViewUpdate): string {
-  const next = update.state.doc.toString();
+  const next = editorText(update.state.doc);
   if (!raw.includes('\r')) return next;
   // An externally supplied replacement already contains the intended separators.
   if (raw.replace(/\r\n?/g, '\n') === next) return raw;
@@ -416,69 +390,6 @@ function editedSource(raw: string, update: ViewUpdate): string {
     advance(to);
   });
   return result + raw.slice(at);
-}
-
-/**
- * Renders or coordinates editor State Cache Key for the Manuscript Editor UI flow.
- */
-function editorStateCacheKey(
-  historyScopeKey: string | null | undefined,
-  documentKey: string | null | undefined,
-) {
-  return `${historyScopeKey || DEFAULT_HISTORY_SCOPE_KEY}\u0000${documentKey || DEFAULT_DOCUMENT_KEY}`;
-}
-
-/**
- * Renders or coordinates cache Editor State for the Manuscript Editor UI flow.
- */
-function cacheEditorState(cache: Map<string, EditorState>, cacheKey: string, state: EditorState) {
-  cache.set(cacheKey, state);
-  persistHistorySnapshot(cacheKey, state);
-}
-
-/**
- * Renders or coordinates persist History Snapshot for the Manuscript Editor UI flow.
- */
-function persistHistorySnapshot(cacheKey: string, state: EditorState) {
-  const historyState = state.field(historyField, false);
-  if (!historyState) return;
-
-  persistedHistorySnapshots.set(cacheKey, {
-    doc: state.doc.toString(),
-    history: historyState,
-    selection: state.selection,
-    lastUsed: Date.now(),
-  });
-  prunePersistedHistorySnapshots();
-}
-
-/**
- * Renders or coordinates persisted History Snapshot For for the Manuscript Editor UI flow.
- */
-function persistedHistorySnapshotFor(
-  cacheKey: string,
-  doc: string,
-): PersistedHistorySnapshot | null {
-  const snapshot = persistedHistorySnapshots.get(cacheKey);
-  if (!snapshot || snapshot.doc !== doc) return null;
-  snapshot.lastUsed = Date.now();
-  return snapshot;
-}
-
-/**
- * Renders or coordinates prune Persisted History Snapshots for the Manuscript Editor UI flow.
- */
-function prunePersistedHistorySnapshots() {
-  if (persistedHistorySnapshots.size <= MAX_PERSISTED_HISTORY_SNAPSHOTS) return;
-  const snapshots = [...persistedHistorySnapshots.entries()].sort(
-    (left, right) => left[1].lastUsed - right[1].lastUsed,
-  );
-  for (const [key] of snapshots.slice(
-    0,
-    persistedHistorySnapshots.size - MAX_PERSISTED_HISTORY_SNAPSHOTS,
-  )) {
-    persistedHistorySnapshots.delete(key);
-  }
 }
 
 /**

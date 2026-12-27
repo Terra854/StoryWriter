@@ -32,6 +32,8 @@ export interface SearchLoadedDocument {
  * Describes the Project Search Request shape used by the Project search workflow.
  */
 export interface ProjectSearchRequest {
+  /** Opaque operation identity for superseded desktop reads. */
+  requestId?: string;
   query: string;
   filters: ProjectSearchFilters;
   limit?: number;

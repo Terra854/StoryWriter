@@ -2,12 +2,20 @@
  * Renders the Context selection transparency interface for the ai feature. Components here
  * translate props and store state into author-facing controls.
  */
-import { type ComponentRef, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  type ComponentRef,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   manageCapture,
   sourceIdentity,
   type AiOperationSession,
   type AiScope,
+  type Source,
   type CaptureStatus,
 } from './ai-operation';
 
@@ -111,6 +119,74 @@ function sourceLabel(item: { source?: SourceKey; story_name?: string | null; tit
   return [qualifier, item.title].filter(Boolean).join(' · ');
 }
 
+/** Limit DOM work without dropping choices. Reopen on a moved owner after a scope change. */
+function PagedSources({
+  items,
+  label,
+  restore,
+  children,
+}: {
+  items: Source[];
+  label: string;
+  restore?: string;
+  children: (item: Source, index: number) => ReactNode;
+}) {
+  const [filter, setFilter] = useState('');
+  const [page, setPage] = useState(() => {
+    const position = restore
+      ? items.findIndex((item) => item.source && sourceIdentity(item.source) === restore)
+      : -1;
+    return Math.max(0, Math.floor(position / 30));
+  });
+  const query = filter.trim().toLowerCase();
+  const matches = query
+    ? items.filter((item) => sourceLabel(item).toLowerCase().includes(query))
+    : items;
+  const last = Math.max(0, Math.ceil(matches.length / 30) - 1);
+  const current = Math.min(page, last);
+  return (
+    <>
+      {items.length > 30 && (
+        <nav aria-label={label + ' pages'} className="scene-pages">
+          <input
+            type="search"
+            aria-label={'Filter ' + label}
+            placeholder={'Filter ' + label}
+            value={filter}
+            onChange={(e) => {
+              setPage(0);
+              setFilter(e.target.value);
+            }}
+          />
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={!current}
+            onClick={() => setPage(current - 1)}
+          >
+            Previous
+          </button>
+          <span role="status">
+            {matches.length ? current * 30 + 1 : 0}–{Math.min(matches.length, (current + 1) * 30)}{' '}
+            of {matches.length}
+          </span>
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={current === last}
+            onClick={() => setPage(current + 1)}
+          >
+            Next
+          </button>
+        </nav>
+      )}
+      {matches
+        .slice(current * 30, (current + 1) * 30)
+        .map((item, i) => children(item, current * 30 + i))}
+    </>
+  );
+}
+
 /** Render author approval on top of the workspace without remounting its editor. */
 export function AiOperationReview({
   session,
@@ -126,6 +202,7 @@ export function AiOperationReview({
   const dialog = useRef<ComponentRef<'dialog'>>(null);
   const [clock, setClock] = useState(0);
   const restoreControl = useRef<string | null>(null);
+  const [restoreSource, setRestoreSource] = useState<{ id: string; identity: string } | null>(null);
   const visible = !!review;
   useEffect(() => {
     const element = dialog.current;
@@ -197,6 +274,9 @@ export function AiOperationReview({
       ...scope,
       [list]: without.length === current.length ? [...current, source] : without,
     });
+    // Refresh assigns a fresh operation identity before its asynchronous preview begins.
+    const renewed = session.snapshot();
+    if (renewed) setRestoreSource({ id: renewed.id, identity: sourceIdentity(source) });
   };
   return (
     <dialog
@@ -306,41 +386,48 @@ export function AiOperationReview({
             {scope.mode !== 'active' && choices.length > 0 && (
               <fieldset className="story-memory-sources" disabled={!!draft}>
                 <legend>Additional sources</legend>
-                {choices.map((item) => {
-                  const source = item.source!;
-                  const identity = sourceIdentity(source);
-                  const label = sourceLabel(item);
-                  return (
-                    <div key={identity} className="story-memory-source">
-                      <span>{label}</span>
-                      {(['source_keys', 'pinned_sources', 'excluded_sources'] as const).map(
-                        (list) => {
-                          if (list === 'source_keys' && scope.mode !== 'selected') return null;
-                          const action =
-                            list === 'source_keys'
-                              ? 'Include'
-                              : list === 'pinned_sources'
-                                ? 'Pin'
-                                : 'Exclude';
-                          return (
-                            <label key={list}>
-                              <input
-                                type="checkbox"
-                                data-source-control={list + identity}
-                                aria-label={action + ' ' + label}
-                                checked={scope[list].some(
-                                  (key) => sourceIdentity(key) === identity,
-                                )}
-                                onChange={() => toggleSource(list, source)}
-                              />
-                              {action}
-                            </label>
-                          );
-                        },
-                      )}
-                    </div>
-                  );
-                })}
+                <PagedSources
+                  key={scope.revision}
+                  items={choices}
+                  label="additional sources"
+                  restore={restoreSource?.id === id ? restoreSource.identity : undefined}
+                >
+                  {(item) => {
+                    const source = item.source!;
+                    const identity = sourceIdentity(source);
+                    const label = sourceLabel(item);
+                    return (
+                      <div key={identity} className="story-memory-source">
+                        <span>{label}</span>
+                        {(['source_keys', 'pinned_sources', 'excluded_sources'] as const).map(
+                          (list) => {
+                            if (list === 'source_keys' && scope.mode !== 'selected') return null;
+                            const action =
+                              list === 'source_keys'
+                                ? 'Include'
+                                : list === 'pinned_sources'
+                                  ? 'Pin'
+                                  : 'Exclude';
+                            return (
+                              <label key={list}>
+                                <input
+                                  type="checkbox"
+                                  data-source-control={list + identity}
+                                  aria-label={action + ' ' + label}
+                                  checked={scope[list].some(
+                                    (key) => sourceIdentity(key) === identity,
+                                  )}
+                                  onChange={() => toggleSource(list, source)}
+                                />
+                                {action}
+                              </label>
+                            );
+                          },
+                        )}
+                      </div>
+                    );
+                  }}
+                </PagedSources>
               </fieldset>
             )}
             <SourceEvidence
@@ -370,9 +457,15 @@ export function AiOperationReview({
             {(['included', 'omitted'] as const).map((group) => (
               <section key={group} className="context-selection-group">
                 <h3>{group === 'included' ? 'Included' : 'Excluded'}</h3>
-                {preview[group].length === 0
-                  ? 'None'
-                  : preview[group].map((item, index) => (
+                {preview[group].length === 0 ? (
+                  'None'
+                ) : (
+                  <PagedSources
+                    key={scope.revision}
+                    items={preview[group]}
+                    label={group === 'included' ? 'included sources' : 'excluded sources'}
+                  >
+                    {(item, index) => (
                       <div key={group + index} className="context-selection-item">
                         <span>{sourceLabel(item)}</span>
                         <small>
@@ -381,7 +474,9 @@ export function AiOperationReview({
                             .join(' · ')}
                         </small>
                       </div>
-                    ))}
+                    )}
+                  </PagedSources>
+                )}
               </section>
             ))}
             {preview.blockers.map((blocker, index) => (

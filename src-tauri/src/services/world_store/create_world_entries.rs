@@ -89,13 +89,22 @@ pub(super) fn retired_ids(root: &Path) -> Result<std::collections::BTreeSet<Stri
 
 /// Implements the read world entries operation for Create world entries.
 pub fn read_world_entries(root: impl AsRef<Path>) -> Result<Vec<WorldEntry>, String> {
-    let entries_root = root.as_ref().join("world").join("entries");
+    read_entries_with_check(root.as_ref(), &|| Ok(()))
+}
+
+/// Interrupt large directory scans between files when the consumer has been superseded.
+pub(crate) fn read_entries_with_check(
+    root: &Path,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<WorldEntry>, String> {
+    let entries_root = root.join("world").join("entries");
     if !entries_root.exists() {
         return Ok(Vec::new());
     }
 
     let mut entries = Vec::new();
     for entry in fs::read_dir(entries_root).map_err(|error| error.to_string())? {
+        check()?;
         let entry = entry.map_err(|error| error.to_string())?;
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
@@ -105,11 +114,7 @@ pub fn read_world_entries(root: impl AsRef<Path>) -> Result<Vec<WorldEntry>, Str
         }
     }
 
-    entries.sort_by(|left, right| {
-        let left_key = (slugify(&left.category_id), slugify(&left.name));
-        let right_key = (slugify(&right.category_id), slugify(&right.name));
-        left_key.cmp(&right_key)
-    });
+    entries.sort_by_cached_key(|entry| (slugify(&entry.category_id), slugify(&entry.name)));
     Ok(entries)
 }
 

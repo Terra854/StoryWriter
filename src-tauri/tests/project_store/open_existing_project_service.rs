@@ -202,3 +202,26 @@ fn unavailable_tabs_survive_session_updates() {
     assert_eq!(changed.open_tabs, original.open_tabs);
     assert_eq!(changed.active_tab_id.as_deref(), Some("story-main:chapter-1"));
 }
+
+/// Session receipts acknowledge only committed identities. Unknown new owners fail before writing.
+#[test]
+fn tab_receipt_keeps_invalid_changes_off_disk() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Tab receipt").unwrap();
+    let root = std::path::Path::new(&project.path);
+    let mut tab = ProjectOpenDocumentTab {
+        id: "story-main:chapter-1".into(),
+        kind: "manuscript".into(),
+        story_id: "story-main".into(),
+        document_id: "chapter-1".into(),
+        entry_id: None,
+    };
+    let receipt =
+        project_lifecycle::persist_open_tabs(root, vec![tab.clone()], Some(tab.id.clone()))
+            .unwrap();
+    assert_eq!(receipt, Some(tab.id.clone()));
+    let before = std::fs::read(root.join("workspace-state.json")).unwrap();
+    tab.document_id = "missing".into();
+    assert!(project_lifecycle::persist_open_tabs(root, vec![tab], None).is_err());
+    assert_eq!(before, std::fs::read(root.join("workspace-state.json")).unwrap());
+}

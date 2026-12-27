@@ -2,11 +2,15 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import type { ContinuityIssue } from '../features/continuity/continuity-audit.types';
-import { validateContinuityIssue } from '../features/continuity/continuity-audit.api';
+import {
+  validateContinuityIssue,
+  validateContinuityIssues,
+} from '../features/continuity/continuity-audit.api';
 import { useAuditFreshness } from './use-audit-freshness';
 
 vi.mock('../features/continuity/continuity-audit.api', () => ({
   validateContinuityIssue: vi.fn(),
+  validateContinuityIssues: vi.fn(),
 }));
 
 it('blocks disputed evidence, edited support, and a late result after changing the audit', async () => {
@@ -38,4 +42,22 @@ it('blocks disputed evidence, edited support, and a late result after changing t
   rerender({ snapshot: { issues: [] } });
   resume(true);
   expect(await pending).toBe(false);
+});
+
+/** One expired dependency marks only its own finding and a later action performs another check. */
+it('keeps overlapping evidence decisions separate in a batch', async () => {
+  const issues = ['a', 'b'].map((id) => ({ id, verification: 'verified' }) as ContinuityIssue);
+  const audit = { issues };
+  const docs: never[] = [];
+  const batch = vi.mocked(validateContinuityIssues).mockResolvedValue([true, false]);
+  const { result } = renderHook(() => useAuditFreshness('book', audit, docs));
+  await act(async () => {
+    expect(await result.current.check(issues)).toBe(false);
+  });
+  expect(result.current.staleIssueIds).toEqual(['b']);
+  expect(batch).toHaveBeenCalledWith('book', issues, docs);
+  await act(async () => {
+    await result.current.check(issues);
+  });
+  expect(batch).toHaveBeenCalledTimes(2);
 });

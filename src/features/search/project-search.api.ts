@@ -35,6 +35,7 @@ export function searchProject(
   const pageSize = input.limit ?? 20;
   const overlays = input.loadedDocuments ?? [];
   return invokeCommand<StorySearchPage>('search_story_memory', {
+    ...(input.requestId ? { requestId: input.requestId } : {}),
     request: {
       project_path: projectPath,
       query: input.query,
@@ -90,6 +91,11 @@ export function searchProject(
       };
     }),
   }));
+}
+
+/** Release a running occurrence search as soon as its input is superseded. */
+export function cancelProjectSearch(requestId: string) {
+  return invokeCommand<void>('cancel_story_search', { requestId });
 }
 
 /** The native page uses anchors as the sole authority for identity and location. */

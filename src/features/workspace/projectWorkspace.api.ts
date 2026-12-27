@@ -81,8 +81,8 @@ export function saveWorkspaceOpenTabs(
     entryId?: string | null;
   }>,
   activeTabId: string | null,
-): Promise<ProjectWorkspace> {
-  return invokeCommand<ProjectWorkspace>('save_workspace_open_tabs', {
+): Promise<string | null> {
+  return invokeCommand<string | null>('save_workspace_open_tabs', {
     path,
     openTabs: tabs.map((tab) => ({
       id:

@@ -33,8 +33,15 @@ export function parseOutlineNavigationItems(content: string): OutlineNavigationI
   return parseOutline(content).items;
 }
 
+/** Keep only the most recent raw source. Counts and navigation consume the
+ * same immutable projection, including the original CRLF offsets. */
+let latest:
+  | { content: string; items: OutlineNavigationItem[]; scenes: ReturnType<typeof sceneRanges> }
+  | undefined;
+
 /** Build landmarks and actual passage ranges together in a single pass. */
-function parseOutline(content: string) {
+export function parseOutline(content: string) {
+  if (latest?.content === content) return { items: latest.items, scenes: latest.scenes };
   const items: OutlineNavigationItem[] = [];
   let sceneNumber = 0;
   const scenes = sceneRanges(content, (text, line, position, separator) => {
@@ -77,6 +84,7 @@ function parseOutline(content: string) {
       }
     }
   });
+  latest = { content, items, scenes };
   return { items, scenes };
 }
 

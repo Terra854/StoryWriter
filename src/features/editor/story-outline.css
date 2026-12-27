@@ -178,3 +178,16 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Keep navigation reachable outside the scrolling scene list on compact windows. */
+.scene-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 10px;
+}
+.scene-pages span {
+  font-variant-numeric: tabular-nums;
+}

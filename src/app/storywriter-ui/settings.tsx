@@ -6,14 +6,10 @@
 // @ts-nocheck
 import * as React from 'react';
 import { shortcutLabel } from '../../shared/platformShortcuts';
+import { keyboardShortcutDefinitions } from '../../features/workspace/keyboard-shortcuts.store';
 import { ModelConnectionProfilesView } from '../../features/ai/model-connection-profiles';
 import { APP_VERSION_LABEL } from '../sourceConfig';
-import {
-  loadAppSettingsValues,
-  loadLocalSettingsValues,
-  persistAppSettingsValues,
-  persistLocalSettingsValues,
-} from '../../features/settings/settings-management.api';
+import { settingsStore } from '../../features/settings/settings-management.store';
 import { Icon } from './icons';
 import { applyTweaks, lighten, PALETTE_OPTIONS, TWEAK_DEFAULTS } from './workspaceTheme';
 
@@ -30,7 +26,7 @@ const SETTINGS_SCHEMA = [
       {
         id: 'general.autosave',
         label: 'Autosave',
-        desc: 'Save changes automatically as you write.',
+        desc: 'After delay saves after one idle second. On focus change saves when you leave the editor. Manual and Off keep private crash recovery but do not save to your project automatically.',
         kind: 'select',
         value: 'after-delay',
         options: [
@@ -39,42 +35,6 @@ const SETTINGS_SCHEMA = [
           ['focus-change', 'On focus change'],
           ['manual', `Manual (${shortcutLabel('save')} only)`],
         ],
-      },
-      {
-        id: 'general.confirmDelete',
-        label: 'Confirm before deleting files',
-        desc: 'Show a dialog when a manuscript or world entry is deleted.',
-        kind: 'toggle',
-        value: true,
-      },
-      {
-        id: 'general.recentCount',
-        label: 'Recent project count',
-        desc: 'How many projects to keep in the File → Open Recent list.',
-        kind: 'slider',
-        value: 8,
-        min: 0,
-        max: 20,
-        step: 1,
-      },
-      {
-        id: 'general.startup',
-        label: 'On launch',
-        desc: 'What to open when StoryWriter starts.',
-        kind: 'select',
-        value: 'last',
-        options: [
-          ['last', 'Reopen last project'],
-          ['welcome', 'Show welcome screen'],
-          ['empty', 'Empty workspace'],
-        ],
-      },
-      {
-        id: 'general.checkUpdates',
-        label: 'Check for updates automatically',
-        desc: 'Look for new versions weekly. Updates are never installed without your confirmation.',
-        kind: 'toggle',
-        value: true,
       },
     ],
   },
@@ -130,13 +90,6 @@ const SETTINGS_SCHEMA = [
         suffix: '%',
       },
       { id: 'appearance.statusBar', label: 'Show status bar', kind: 'toggle', value: true },
-      {
-        id: 'appearance.minimap',
-        label: 'Show minimap',
-        desc: 'Tiny scrolling preview alongside the manuscript.',
-        kind: 'toggle',
-        value: false,
-      },
     ],
   },
 
@@ -189,48 +142,6 @@ const SETTINGS_SCHEMA = [
         step: 1,
         suffix: 'ch',
       },
-      {
-        id: 'editor.typewriter',
-        label: 'Typewriter scrolling',
-        desc: 'Keep the active line in the vertical center of the page.',
-        kind: 'toggle',
-        value: false,
-      },
-      { id: 'editor.lineNumbers', label: 'Show line numbers', kind: 'toggle', value: true },
-      {
-        id: 'editor.sceneMarkers',
-        label: 'Show scene markers',
-        desc: 'Ornaments above each # heading.',
-        kind: 'toggle',
-        value: true,
-      },
-      {
-        id: 'editor.invisibles',
-        label: 'Show invisibles',
-        desc: 'Render whitespace, paragraph marks, and non-breaking spaces.',
-        kind: 'toggle',
-        value: false,
-      },
-      { id: 'editor.smartQuotes', label: 'Smart quotes', kind: 'toggle', value: true },
-      { id: 'editor.emDash', label: "Auto em-dash on '--'", kind: 'toggle', value: true },
-      { id: 'editor.wikiLinks', label: 'Auto-link [[wiki]] syntax', kind: 'toggle', value: true },
-      { id: 'editor.spellcheck', label: 'Spellcheck', kind: 'toggle', value: true },
-      {
-        id: 'editor.dictionary',
-        label: 'Dictionary',
-        desc: 'Used for spellcheck and AI prompts.',
-        kind: 'select',
-        value: 'en-us',
-        options: [
-          ['en-us', 'English (US)'],
-          ['en-gb', 'English (UK)'],
-          ['en-au', 'English (AU)'],
-          ['fr', 'French'],
-          ['de', 'German'],
-          ['es', 'Spanish'],
-          ['custom', 'Custom word list…'],
-        ],
-      },
     ],
   },
 
@@ -238,218 +149,54 @@ const SETTINGS_SCHEMA = [
 
   {
     group: 'canon',
-    label: 'Canon & Continuity',
+    label: 'Continuity',
     icon: 'shield',
-    settings: [
-      { id: 'canon.autoAudit', label: 'Run continuity audit on save', kind: 'toggle', value: true },
-      {
-        id: 'canon.inlineWarnings',
-        label: 'Inline warnings',
-        desc: 'Highlight contradictions directly in the manuscript.',
-        kind: 'toggle',
-        value: true,
-      },
-      {
-        id: 'canon.warnLevel',
-        label: 'Warning threshold',
-        kind: 'radio',
-        value: 'medium',
-        options: [
-          ['low', 'Show all'],
-          ['medium', 'Medium & high'],
-          ['high', 'High only'],
-        ],
-      },
-      {
-        id: 'canon.honorEra',
-        label: 'Honor view-era when AI generates',
-        desc: 'AI will not reference entries born after the active view year.',
-        kind: 'toggle',
-        value: true,
-      },
-      {
-        id: 'canon.promoteOnAccept',
-        label: 'Promote AI drafts to canon on accept',
-        kind: 'toggle',
-        value: false,
-      },
-    ],
+    settings: [],
+    note: 'Continuity audits start only when you request them. Automatic audits on save and automatic promotion of facts are unavailable.',
   },
 
   {
     group: 'shortcuts',
     label: 'Keyboard shortcuts',
+    note: 'Shortcuts are read-only. Shortcut customization is unavailable.',
     icon: 'command',
-    settings: [
-      {
-        id: 'kb.continue',
-        label: 'Continue from cursor',
-        kind: 'shortcut',
-        value: shortcutLabel('aiContinue'),
-      },
-      {
-        id: 'kb.rewrite',
-        label: 'Rewrite selection',
-        kind: 'shortcut',
-        value: shortcutLabel('aiRewrite'),
-      },
-      {
-        id: 'kb.palette',
-        label: 'Command palette',
-        kind: 'shortcut',
-        value: shortcutLabel('commandPalette'),
-      },
-      { id: 'kb.find', label: 'Find in chapter', kind: 'shortcut', value: shortcutLabel('find') },
-      {
-        id: 'kb.findProj',
-        label: 'Find in project',
-        kind: 'shortcut',
-        value: shortcutLabel('findProject'),
-      },
-      {
-        id: 'kb.audit',
-        label: 'Run continuity audit',
-        kind: 'shortcut',
-        value: shortcutLabel('runAudit'),
-      },
-      {
-        id: 'kb.pin',
-        label: 'Pin to AI context',
-        kind: 'shortcut',
-        value: shortcutLabel('pinContext'),
-      },
-      { id: 'kb.focus', label: 'Focus mode', kind: 'shortcut', value: shortcutLabel('focusMode') },
-      {
-        id: 'kb.split',
-        label: 'Split editor',
-        kind: 'shortcut',
-        value: shortcutLabel('splitEditor'),
-      },
-    ],
+    // Only advertise shortcuts actually registered in the key handler.
+    settings: keyboardShortcutDefinitions.map(({ id, title, labelId }) => ({
+      id: 'kb.' + id,
+      label: title,
+      kind: 'shortcut',
+      value: shortcutLabel(labelId),
+    })),
   },
 
   {
     group: 'backup',
     label: 'Backup & Sync',
     icon: 'history',
-    settings: [
-      {
-        id: 'backup.local',
-        label: 'Local snapshots',
-        desc: 'Every accepted edit creates an immutable snapshot.',
-        kind: 'toggle',
-        value: true,
-      },
-      {
-        id: 'backup.snapInterval',
-        label: 'Snapshot interval',
-        kind: 'select',
-        value: '5m',
-        options: [
-          ['1m', 'Every 1 minute'],
-          ['5m', 'Every 5 minutes'],
-          ['15m', 'Every 15 minutes'],
-          ['60m', 'Hourly'],
-          ['save', 'On save only'],
-        ],
-      },
-      {
-        id: 'backup.retain',
-        label: 'Retain snapshots for',
-        kind: 'select',
-        value: '90',
-        options: [
-          ['7', '7 days'],
-          ['30', '30 days'],
-          ['90', '90 days'],
-          ['365', 'One year'],
-          ['forever', 'Forever'],
-        ],
-      },
-      {
-        id: 'backup.git',
-        label: 'Git integration',
-        desc: 'Auto-commit accepted AI edits to the active branch.',
-        kind: 'toggle',
-        value: false,
-      },
-      {
-        id: 'backup.cloud',
-        label: 'Cloud sync',
-        kind: 'select',
-        value: 'off',
-        options: [
-          ['off', 'Disabled'],
-          ['icloud', 'iCloud Drive'],
-          ['dropbox', 'Dropbox'],
-          ['s3', 'S3-compatible'],
-        ],
-      },
-    ],
+    settings: [],
+    note: 'Use the File menu in an open project to create or restore a local backup. Save history stays inside the project. Scheduled backups, retention rules, automatic commits and cloud sync are unavailable.',
   },
-
   {
     group: 'privacy',
     label: 'Privacy',
     icon: 'shield',
+    note: 'Telemetry and crash reporting are unavailable. No reports are sent.',
     settings: [
-      {
-        id: 'privacy.telemetry',
-        label: 'Anonymous usage telemetry',
-        desc: 'Helps us prioritise features. Never includes your manuscript or world data.',
-        kind: 'toggle',
-        value: false,
-      },
-      { id: 'privacy.crash', label: 'Send crash reports', kind: 'toggle', value: true },
       {
         id: 'privacy.localOnly',
         label: 'Local-only mode',
-        desc: 'Block all outbound network calls (including AI). Useful for sensitive drafts.',
         kind: 'toggle',
         value: false,
+        desc: 'Block model requests and connection checks, including servers on this computer. The change applies to new requests after it is saved.',
       },
     ],
   },
-
   {
     group: 'advanced',
     label: 'Advanced',
     icon: 'wand',
-    settings: [
-      { id: 'adv.devTools', label: 'Show developer tools menu', kind: 'toggle', value: false },
-      {
-        id: 'adv.experimental',
-        label: 'Enable experimental features',
-        kind: 'toggle',
-        value: false,
-      },
-      {
-        id: 'adv.logLevel',
-        label: 'Log level',
-        kind: 'select',
-        value: 'info',
-        options: [
-          ['error', 'Error'],
-          ['warn', 'Warn'],
-          ['info', 'Info'],
-          ['debug', 'Debug'],
-          ['trace', 'Trace'],
-        ],
-      },
-      {
-        id: 'adv.workspaceJson',
-        label: 'Open workspace settings (storywriter.json)',
-        kind: 'action',
-        value: 'Open file',
-      },
-      {
-        id: 'adv.reset',
-        label: 'Reset all settings to defaults',
-        kind: 'action',
-        value: 'Reset…',
-        danger: true,
-      },
-    ],
+    settings: [],
+    note: 'These application preferences apply across projects on this device. Each project also contains its own settings.json file. Editing that file here is unavailable.',
   },
 ];
 
@@ -460,40 +207,22 @@ function createSettingsDefaultValues() {
   const values = {};
   SETTINGS_SCHEMA.forEach((group) =>
     group.settings.forEach((setting) => {
-      values[setting.id] = setting.value;
+      if (setting.kind !== 'shortcut') values[setting.id] = setting.value;
     }),
   );
   return values;
 }
 
-/**
- * Renders or coordinates load Settings Values for the Settings UI flow.
- */
+/** The desktop never paints an independent browser copy, even while startup is pending. */
 function loadSettingsValues() {
-  return loadLocalSettingsValues(createSettingsDefaultValues());
+  return settingsStore.getState().acknowledged?.values ?? createSettingsDefaultValues();
 }
 
-/** Loads persisted settings through the app command path instead of local fallback storage. */
-async function loadSettingsValuesFromApp() {
-  return loadAppSettingsValues(createSettingsDefaultValues());
-}
-
-/**
- * Renders or coordinates persist Settings Values for the Settings UI flow.
- */
-function persistSettingsValues(values) {
-  persistLocalSettingsValues(values);
-  void persistAppSettingsValues(values);
-}
-
-/**
- * Renders or coordinates update Stored Settings Values for the Settings UI flow.
- */
+/** Share the serialized settings queue with commands in both workspace menus. */
 function updateStoredSettingsValues(edits) {
-  const next = { ...loadSettingsValues(), ...edits };
-  persistSettingsValues(next);
-  applySettingsValues(next);
-  return next;
+  const store = settingsStore.getState();
+  if (store.phase === 'idle') store.initialize(createSettingsDefaultValues());
+  settingsStore.getState().edit(edits);
 }
 
 /**
@@ -515,7 +244,7 @@ function paletteForSetting(theme) {
  * Renders or coordinates prose Font For Setting for the Settings UI flow.
  */
 function proseFontForSetting(font) {
-  if (font === 'spectral' || font === 'lora') return 'humanist';
+  if (['spectral', 'lora', 'iowan', 'georgia'].includes(font)) return font;
   if (font === 'jetbrains') return 'mono';
   return 'serif';
 }
@@ -570,7 +299,13 @@ function renderControl(s, value, onChange) {
   switch (s.kind) {
     case 'toggle':
       return (
-        <button className={'swc' + (value ? ' on' : '')} onClick={() => onChange(!value)}>
+        <button
+          role="switch"
+          aria-label={s.label}
+          aria-checked={Boolean(value)}
+          className={'swc' + (value ? ' on' : '')}
+          onClick={() => onChange(!value)}
+        >
           <span className="swc-knob" />
           <span className="swc-label">{value ? 'On' : 'Off'}</span>
         </button>
@@ -581,6 +316,7 @@ function renderControl(s, value, onChange) {
           {s.options.map(([v, l]) => (
             <button
               key={v}
+              aria-pressed={value === v}
               className={'set-seg-btn' + (value === v ? ' on' : '')}
               onClick={() => onChange(v)}
             >
@@ -591,7 +327,12 @@ function renderControl(s, value, onChange) {
       );
     case 'select':
       return (
-        <select className="set-select" value={value} onChange={(e) => onChange(e.target.value)}>
+        <select
+          aria-label={s.label}
+          className="set-select"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        >
           {s.options.map(([v, l]) => (
             <option key={v} value={v}>
               {l}
@@ -605,6 +346,8 @@ function renderControl(s, value, onChange) {
           {s.options.map((c) => (
             <button
               key={c}
+              aria-label={s.label + ' ' + c}
+              aria-pressed={value === c}
               className={'swatch' + (value === c ? ' on' : '')}
               style={{ background: c }}
               onClick={() => onChange(c)}
@@ -618,6 +361,7 @@ function renderControl(s, value, onChange) {
         <div className="slider-row">
           <input
             type="range"
+            aria-label={s.label}
             min={s.min}
             max={s.max}
             step={s.step || 1}
@@ -630,35 +374,11 @@ function renderControl(s, value, onChange) {
           </span>
         </div>
       );
-    case 'text':
-      return (
-        <input className="set-text" value={value} onChange={(e) => onChange(e.target.value)} />
-      );
-    case 'secret':
-      return (
-        <input
-          className="set-text"
-          type="password"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="••••••••"
-        />
-      );
     case 'shortcut':
       return (
         <div className="kb-row">
-          <kbd className="kb">{value}</kbd>
-          <button className="link">Change…</button>
+          <kbd className="kb">{s.value}</kbd>
         </div>
-      );
-    case 'action':
-      return (
-        <button
-          className={'btn-action' + (s.danger ? ' danger' : '')}
-          onClick={() => onChange(value)}
-        >
-          {value}
-        </button>
       );
     default:
       return null;
@@ -668,59 +388,68 @@ function renderControl(s, value, onChange) {
 /**
  * Renders or coordinates Settings Modal for the Settings UI flow.
  */
-function SettingsModal({ open, onClose, initialGroup, onValuesChange, modelProfilesConfig }) {
+function SettingsModal({
+  open,
+  onClose,
+  initialGroup = null,
+  onValuesChange = undefined,
+  modelProfilesConfig = undefined,
+}) {
   const [activeGroup, setActiveGroup] = useState(initialGroup || 'general');
   React.useEffect(() => {
     if (open && initialGroup) setActiveGroup(initialGroup);
   }, [open, initialGroup]);
   const [query, setQuery] = useState('');
-  const [values, setValues] = useState(loadSettingsValues);
-  const settingsEditRevisionRef = React.useRef(0);
-
-  const resetSettings = () => {
-    settingsEditRevisionRef.current += 1;
-    const defaults = createSettingsDefaultValues();
-    persistSettingsValues(defaults);
-    applySettingsValues(defaults);
-    setValues(defaults);
-    onValuesChange?.(defaults);
-  };
+  const {
+    acknowledged,
+    pending,
+    phase,
+    error,
+    warnings,
+    retry,
+    discard,
+    dismissWarnings,
+    initialize,
+    edit,
+  } = settingsStore();
+  const values = { ...acknowledged?.values, ...pending };
 
   useEffect(() => {
-    if (open) {
-      let cancelled = false;
-      const revisionAtStart = settingsEditRevisionRef.current;
-      const loaded = loadSettingsValues();
-      setValues(loaded);
-      applySettingsValues(loaded);
-      onValuesChange?.(loaded);
-      void loadSettingsValuesFromApp().then((appValues) => {
-        if (cancelled || settingsEditRevisionRef.current !== revisionAtStart) return;
-        setValues(appValues);
-        applySettingsValues(appValues);
-        onValuesChange?.(appValues);
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [open, onValuesChange]);
+    if (open) initialize(createSettingsDefaultValues());
+  }, [open, initialize]);
 
-  const updateSetting = (id, value) => {
-    if (id === 'adv.reset') {
-      resetSettings();
-      return;
-    }
-    if (id === 'adv.workspaceJson') return;
-    settingsEditRevisionRef.current += 1;
-    setValues((previous) => {
-      const next = { ...previous, [id]: value };
-      persistSettingsValues(next);
-      applySettingsValues(next);
-      onValuesChange?.(next);
-      return next;
-    });
-  };
+  // Acknowledgements also arrive while the dialog is closed, including at startup.
+  useEffect(() => {
+    if (!acknowledged) return;
+    applySettingsValues(acknowledged.values);
+    onValuesChange?.(acknowledged.values);
+  }, [acknowledged, onValuesChange]);
+
+  const notice = error ? (
+    <div role="alert" className="setting-desc">
+      <span>
+        {acknowledged
+          ? 'Changes not saved. The previous settings still apply.'
+          : 'Settings unavailable. Autosave is paused. Model requests require readable privacy settings.'}{' '}
+        {error}{' '}
+        {acknowledged && 'privacy.localOnly' in pending && (
+          <strong>
+            {acknowledged.values['privacy.localOnly']
+              ? 'Local-only is still on. Model requests are blocked.'
+              : 'Local-only is still off. Model requests may leave this device.'}
+          </strong>
+        )}
+      </span>
+      <button className="btn-action" onClick={retry}>
+        Retry
+      </button>
+      {acknowledged && (
+        <button className="btn-action" onClick={discard}>
+          Discard pending changes
+        </button>
+      )}
+    </div>
+  ) : null;
 
   const groups = useMemo(() => {
     if (!query.trim()) return SETTINGS_SCHEMA;
@@ -733,12 +462,39 @@ function SettingsModal({ open, onClose, initialGroup, onValuesChange, modelProfi
           s.id.toLowerCase().includes(q) ||
           (s.desc || '').toLowerCase().includes(q),
       ),
-    })).filter((g) => g.settings.length > 0 || g.label.toLowerCase().includes(q));
+    })).filter(
+      (g) =>
+        g.settings.length > 0 ||
+        g.label.toLowerCase().includes(q) ||
+        g.note?.toLowerCase().includes(q),
+    );
   }, [query]);
 
   const shown = query.trim() ? groups : groups.filter((g) => g.group === activeGroup);
 
-  if (!open) return null;
+  if (!open)
+    return notice || warnings.length ? (
+      <div
+        className="modal"
+        style={{
+          position: 'fixed',
+          right: 12,
+          bottom: 30,
+          maxWidth: 440,
+          zIndex: 500,
+          padding: 12,
+        }}
+      >
+        {notice || (
+          <>
+            <p role="alert">{warnings.join(' ')}</p>
+            <button className="btn-action" onClick={dismissWarnings}>
+              Dismiss warnings
+            </button>
+          </>
+        )}
+      </div>
+    ) : null;
 
   return (
     <div className="modal-backdrop">
@@ -757,7 +513,17 @@ function SettingsModal({ open, onClose, initialGroup, onValuesChange, modelProfi
             <Icon name="gear" size={18} />
           </span>
           <h2 id="settings-title">Settings</h2>
-          <span className="sub">{Object.keys(values).length} settings · stored locally</span>
+          <span className="sub" role="status">
+            {phase === 'saving'
+              ? 'Saving application settings…'
+              : phase === 'ready'
+                ? warnings.length
+                  ? 'Application settings · review warnings'
+                  : 'Application settings · saved on this device'
+                : phase === 'error'
+                  ? 'Application settings · unsaved'
+                  : 'Loading application settings…'}
+          </span>
           <div className="modal-head-search">
             <Icon name="search" size={12} />
             <input
@@ -781,6 +547,16 @@ function SettingsModal({ open, onClose, initialGroup, onValuesChange, modelProfi
           </button>
         </div>
 
+        {(notice || warnings.length > 0) && (
+          <div style={{ padding: '8px 16px' }}>
+            {notice}
+            {warnings.map((warning) => (
+              <p className="setting-desc" role="alert" key={warning}>
+                {warning}
+              </p>
+            ))}
+          </div>
+        )}
         <div className="settings-body">
           {!query.trim() && (
             <aside className="settings-nav">
@@ -801,8 +577,8 @@ function SettingsModal({ open, onClose, initialGroup, onValuesChange, modelProfi
                   <span className="snav-foot-v">{APP_VERSION_LABEL}</span>
                 </div>
                 <div className="snav-foot-line muted">
-                  <span>Profile</span>
-                  <span>Default</span>
+                  <span>Scope</span>
+                  <span>This device</span>
                 </div>
               </div>
             </aside>
@@ -820,19 +596,23 @@ function SettingsModal({ open, onClose, initialGroup, onValuesChange, modelProfi
                 <header className="settings-group-head">
                   <Icon name={g.icon} size={14} />
                   <h3>{g.label}</h3>
-                  <span className="settings-group-count">{g.customCount ?? g.settings.length}</span>
+                  {g.settings.length > 0 && (
+                    <span className="settings-group-count">{g.settings.length}</span>
+                  )}
                 </header>
+                {g.note && <p className="setting-desc">{g.note}</p>}
                 {g.group === 'ai' && modelProfilesConfig && (
                   <ModelConnectionProfilesView {...modelProfilesConfig} />
                 )}
-                {g.settings.map((s) => (
-                  <Setting
-                    key={s.id}
-                    s={s}
-                    value={values[s.id]}
-                    onChange={(v) => updateSetting(s.id, v)}
-                  />
-                ))}
+                {acknowledged &&
+                  g.settings.map((s) => (
+                    <Setting
+                      key={s.id}
+                      s={s}
+                      value={values[s.id]}
+                      onChange={(v) => edit({ [s.id]: v })}
+                    />
+                  ))}
               </div>
             ))}
           </section>
@@ -847,7 +627,6 @@ export {
   applySettingsValues,
   createSettingsDefaultValues,
   loadSettingsValues,
-  persistSettingsValues,
   tweaksFromSettings,
   updateStoredSettingsValues,
 };

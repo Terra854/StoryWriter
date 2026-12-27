@@ -36,6 +36,8 @@ export interface RevisionRecord {
   summary: string;
   patch_path?: string | null;
   snapshot_path: string;
+  /** Only new records bind their source and contents to a checksum. */
+  integrity?: string | null;
   word_count: number;
   created_at: string;
 }
@@ -44,6 +46,8 @@ export interface RevisionRecord {
  * Describes the List Revisions Result shape used by the Revision history workflow.
  */
 export interface ListRevisionsResult {
+  damaged_lines?: number[];
+  manifest_version?: string;
   revisions: RevisionRecord[];
 }
 

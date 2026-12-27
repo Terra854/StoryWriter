@@ -38,7 +38,8 @@ fn snapshot(root: &Path, id: &str) -> Result<EntrySnapshot, String> {
     if id.is_empty() || id.contains(['/', '\\', ':']) {
         return Err("Invalid world entry id.".into());
     }
-    let metadata = fs::read_to_string(entry_path(root, id)).map_err(|e| e.to_string())?;
+    let metadata = fs::read_to_string(entry_path(root, id))
+        .map_err(|e| format!("Could not read the world entry metadata. {e}"))?;
     let entry: WorldEntry = serde_json::from_str(&metadata).map_err(|e| e.to_string())?;
     if entry.id != id
         || join_project_path(root, &entry.notes_path)? != entry_path(root, id).with_extension("md")
@@ -183,17 +184,24 @@ fn publish_entry(
         )?;
         tx.stage(&entry_path(root, &entry.id), Some(current.metadata.clone()), metadata)?;
         tx.stage(&facts_path(root, &entry.id), current.raw_facts.clone(), raw_facts)?;
-        let revision = stage_world_revision(
-            &mut tx,
-            root,
-            world_entry_target(&entry.id, &current.entry.name),
-            source,
-            summary,
-            &current.notes,
-            WorldRevisionSnapshot { metadata: current.metadata, raw_facts: current.raw_facts },
-        )?;
+        let target = world_entry_target(&entry.id, &current.entry.name);
+        let revision = if crate::services::revisions::revision_history::milestone_due(
+            root, &target, source,
+        )? {
+            Some(stage_world_revision(
+                &mut tx,
+                root,
+                target,
+                source,
+                summary,
+                &current.notes,
+                WorldRevisionSnapshot { metadata: current.metadata, raw_facts: current.raw_facts },
+            )?)
+        } else {
+            None
+        };
         tx.commit()?;
-        Some(revision)
+        revision
     } else {
         None
     };

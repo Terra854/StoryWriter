@@ -2,7 +2,7 @@
  * Tests App behavior for the StoryWriter feature. The cases describe the expected contract for
  * future changes to preserve.
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 
 import App from './App';
@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   listModelProfiles: vi.fn(),
   onCloseRequested: vi.fn(),
   openExistingProject: vi.fn(),
+  chooseFolder: vi.fn(),
   readActiveDocument: vi.fn(),
   readProjectDocument: vi.fn(),
   saveModelProfile: vi.fn(),
@@ -37,7 +38,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
-  open: vi.fn(),
+  open: (...args: unknown[]) => mocks.chooseFolder(...args),
   confirm: (...args: unknown[]) => mocks.confirmRecovery(...args),
 }));
 
@@ -112,7 +113,11 @@ vi.mock('./app/StoryWriterUI', () => ({
     documentTitle: string;
     openDocumentTabs: Array<{ id: string }>;
     onCloseProject: () => void;
+    onOpenProject: () => void;
+    onOpenRecentProject: (path: string) => void;
+    onCloseDocumentTab: (id: string) => void;
     onDocumentChange: (content: string) => void;
+    recoveryStatus?: import('react').ReactNode;
     onEditorHistoryDepthChange: (depth: { undoDepth: number; redoDepth: number }) => void;
     onOpenDocument: (storyId: string, documentId: string) => void;
     onAskAssistant: (input: {
@@ -126,6 +131,13 @@ vi.mock('./app/StoryWriterUI', () => ({
   }) => (
     <section>
       <h1>Workspace</h1>
+      {props.recoveryStatus}
+      <button
+        type="button"
+        onClick={() => props.onEditorHistoryDepthChange({ undoDepth: 0, redoDepth: 0 })}
+      >
+        New history
+      </button>
       <p>Draft: {props.documentContent}</p>
       <p>Dirty tabs: {props.dirtyDocumentCount}</p>
       <button type="button" onClick={() => props.onDocumentTitleChange('Newer title')}>
@@ -204,6 +216,21 @@ vi.mock('./app/StoryWriterUI', () => ({
       </button>
       <button type="button" onClick={props.onCloseProject}>
         Close project
+      </button>
+      <button type="button" onClick={() => props.onOpenRecentProject('/tmp/other')}>
+        Open recent
+      </button>
+      <button type="button" onClick={() => props.onOpenRecentProject('/tmp/project')}>
+        Reopen
+      </button>
+      <button type="button" onClick={props.onOpenProject}>
+        Open folder
+      </button>
+      <button type="button" onClick={() => props.onOpenDocument('story-main', 'chapter-3')}>
+        Open Chapter 3
+      </button>
+      <button type="button" onClick={() => props.onCloseDocumentTab('story-main:chapter-1')}>
+        Close Chapter 1
       </button>
       <button type="button" onClick={props.onQuit}>
         Quit
@@ -303,6 +330,7 @@ beforeEach(() => {
   useStartFromHomeStore.setState({ recentProjects: [], loading: false, error: null });
   mocks.destroyWindow.mockResolvedValue(undefined);
   mocks.onCloseRequested.mockResolvedValue(vi.fn());
+  mocks.chooseFolder.mockResolvedValue('/tmp/other');
   mocks.listRecentProjects.mockResolvedValue([]);
   mocks.removeRecentProject.mockResolvedValue([]);
   mocks.listModelProfiles.mockResolvedValue({
@@ -772,14 +800,13 @@ it.each([true, false])(
       diskVersion: 'older-version',
       revisionSource: 'ai_assisted',
     });
-    mocks.confirmRecovery.mockResolvedValueOnce(restore);
+    // The comparison is visible before the explicit choice. No native confirm can hide the draft.
     render(<App />);
     fireEvent.click(screen.getByText('Open Project'));
-    await waitFor(() =>
-      expect(mocks.confirmRecovery).toHaveBeenCalledWith(
-        expect.stringContaining('disk version changed'),
-        expect.anything(),
-      ),
+    await screen.findByText(/disk version changed/);
+    expect(screen.getByDisplayValue('Unsaved local text')).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', { name: restore ? 'Restore draft' : 'Review later' }),
     );
     await screen.findByText(restore ? 'Draft: Unsaved local text' : 'Draft: Chapter one');
     expect(screen.getByText(restore ? 'Dirty tabs: 1' : 'Dirty tabs: 0')).toBeInTheDocument();
@@ -797,3 +824,370 @@ it.each([true, false])(
     }
   },
 );
+
+/** Use two dirty manuscripts so a cancellation also protects a background tab. */
+async function editTwoChapters() {
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Open Chapter 2'));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByText('Dirty current'));
+}
+
+it.each(['Open recent', 'Reopen', 'Open folder'])(
+  'keeps both drafts, selection and recovery on cancellation of %s',
+  async (action) => {
+    await editTwoChapters();
+    fireEvent.click(screen.getByText(action));
+    await screen.findByText('Unsaved document 1 of 2');
+    fireEvent.click(screen.getByText('Discard and continue'));
+    fireEvent.click(screen.getByText('Cancel'));
+    expect(screen.getByText('Active: Chapter 2')).toBeInTheDocument();
+    expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+    expect(mocks.openExistingProject).toHaveBeenCalledTimes(1);
+    expect(mocks.recoverEditorDraft.mock.calls.some(([, action]) => action === 'clear')).toBe(
+      false,
+    );
+  },
+);
+
+it('stages the replacement before clearing discarded drafts and keeps them on load failure', async () => {
+  await editTwoChapters();
+  mocks.openExistingProject.mockResolvedValueOnce({ path: '/tmp/other', id: 'other' });
+  mocks.getWorkspaceSummary.mockRejectedValueOnce(new Error('cannot read target'));
+  fireEvent.click(screen.getByText('Open recent'));
+  fireEvent.click(await screen.findByText('Discard and continue'));
+  fireEvent.click(screen.getByText('Discard changes'));
+  await screen.findByText(/cannot read target/);
+  expect(useAppStore.getState().project?.path).toBe('/tmp/project');
+  expect(screen.getByText('Draft: Chapter two changed')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+  expect(mocks.recoverEditorDraft.mock.calls.some(([, action]) => action === 'clear')).toBe(false);
+});
+
+it('refuses to replace the workspace if the author typed while its replacement loaded', async () => {
+  const pending = pendingSave();
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  mocks.openExistingProject.mockResolvedValueOnce({ path: '/tmp/other', id: 'other' });
+  mocks.getWorkspaceSummary.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByText('Open recent'));
+  await waitFor(() => expect(mocks.getWorkspaceSummary).toHaveBeenCalledWith('/tmp/other'));
+  fireEvent.click(screen.getByText('Dirty current'));
+  await act(async () => pending.finish({ ...workspace, root_path: '/tmp/other' }));
+  expect(useAppStore.getState().project?.path).toBe('/tmp/project');
+  expect(screen.getByText('Draft: Chapter one changed')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+});
+
+it('ignores a chapter response for the previous project, even with identical tab ids', async () => {
+  const pending = pendingSave();
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  mocks.focusProjectDocument.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByText('Open Chapter 2'));
+  mocks.openExistingProject.mockResolvedValueOnce({ path: '/tmp/other', id: 'other' });
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({ ...workspace, root_path: '/tmp/other' });
+  mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, content: 'Other project' });
+  fireEvent.click(screen.getByText('Open recent'));
+  await screen.findByText('Draft: Other project');
+  await act(async () => pending.finish(chapterTwo));
+  expect(screen.getByText('Draft: Other project')).toBeInTheDocument();
+  expect(screen.getByText('Open tabs: story-main:chapter-1')).toBeInTheDocument();
+});
+
+it('checkpoints every dirty tab first and reports the conflict and unattempted tab for retry', async () => {
+  await editTwoChapters();
+  mocks.focusProjectDocument.mockResolvedValueOnce({
+    ...chapterTwo,
+    document_id: 'chapter-3',
+    content: 'Three',
+    title: 'Chapter 3',
+  });
+  fireEvent.click(screen.getByText('Open Chapter 3'));
+  await screen.findByText('Active: Chapter 3');
+  fireEvent.click(screen.getByText('Dirty current'));
+  mocks.saveManuscriptText
+    .mockResolvedValueOnce({ activeDocument: { ...chapterOne, content: 'Chapter one changed' } })
+    .mockRejectedValueOnce(new Error('save_conflict'));
+  fireEvent.click(screen.getByText('Save every draft'));
+  await screen.findByText('Chapter 2 — conflicted');
+  expect(screen.getByText('Chapter 1 — saved')).toBeInTheDocument();
+  expect(screen.getByText('Chapter 3 — skipped')).toBeInTheDocument();
+  const firstWrite = mocks.saveManuscriptText.mock.invocationCallOrder[0];
+  const protectedIds = mocks.recoverEditorDraft.mock.calls
+    .filter(
+      ([, action], i) =>
+        action === 'write' && mocks.recoverEditorDraft.mock.invocationCallOrder[i] < firstWrite,
+    )
+    .map(([, , tab]) => tab.documentId);
+  expect(new Set(protectedIds)).toEqual(new Set(['chapter-1', 'chapter-2', 'chapter-3']));
+  expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Review Chapter 2'));
+  expect(screen.getByText('Active: Chapter 2')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Retry unsaved documents'));
+  await screen.findByText('Chapter 3 — saved');
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(4);
+});
+
+it('retries unreadable tabs in the saved order without replacing a draft or losing selection', async () => {
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    tabs_initialized: true,
+    active_tab_id: 'story-main:chapter-1',
+    open_tabs: workspace.documents.map(({ id }) => ({
+      id: 'story-main:' + id,
+      story_id: 'story-main',
+      document_id: id,
+    })),
+  });
+  mocks.readProjectDocument.mockRejectedValueOnce(new Error('locked'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByRole('button', { name: /Retry.*story-main:chapter-1/ }));
+  await screen.findByText('Open tabs: story-main:chapter-1, story-main:chapter-2');
+  expect(screen.getByText('Active: Chapter 1')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  expect(mocks.saveWorkspaceOpenTabs).not.toHaveBeenCalled();
+});
+
+it('persists a changed tab projection once and ignores six spaced text edits', async () => {
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  await waitFor(() => expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledTimes(1));
+  vi.useFakeTimers();
+  try {
+    for (let i = 0; i < 6; i++) {
+      fireEvent.click(screen.getByText('Dirty current'));
+      await act(async () => vi.advanceTimersByTimeAsync(220));
+    }
+    expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not write any project document when one batch checkpoint fails', async () => {
+  await editTwoChapters();
+  mocks.recoverEditorDraft.mockImplementation((_path, action, tab) =>
+    action === 'write' && tab.documentId === 'chapter-2'
+      ? Promise.reject(new Error('Recovery storage full'))
+      : Promise.resolve(null),
+  );
+  fireEvent.click(screen.getByText('Save every draft'));
+  await screen.findByText('Chapter 2 — failed');
+  expect(screen.getByText('Chapter 1 — skipped')).toBeInTheDocument();
+  expect(mocks.saveManuscriptText).not.toHaveBeenCalled();
+  expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+});
+
+it('preserves newer typing during an asynchronous tab discard', async () => {
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  const pending = pendingSave();
+  mocks.recoverEditorDraft.mockImplementation((_path, action) =>
+    action === 'clear' ? pending.promise : Promise.resolve(null),
+  );
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Close Chapter 1'));
+  fireEvent.click(screen.getByText('Discard changes'));
+  await waitFor(() =>
+    expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+      '/tmp/project',
+      'clear',
+      expect.anything(),
+    ),
+  );
+  fireEvent.click(screen.getByText('Dirty current'));
+  await act(async () => pending.finish(null));
+  await screen.findByText(/New edits were made/);
+  expect(screen.getByText('Draft: Chapter one changed changed')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+});
+
+it('keeps the full workspace if a discard cleanup fails, and reprotects cleared tabs', async () => {
+  await editTwoChapters();
+  mocks.recoverEditorDraft.mockClear();
+  mocks.recoverEditorDraft.mockImplementation((_path, action, tab) =>
+    action === 'clear' && tab.documentId === 'chapter-2'
+      ? Promise.reject(new Error('Locked private file'))
+      : Promise.resolve(null),
+  );
+  fireEvent.click(screen.getByText('Close project'));
+  fireEvent.click(screen.getByText('Discard and continue'));
+  fireEvent.click(screen.getByText('Discard changes'));
+  await screen.findByText(/Could not discard Chapter 2/);
+  expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+  expect(mocks.recoverEditorDraft).toHaveBeenLastCalledWith(
+    '/tmp/project',
+    'write',
+    expect.objectContaining({ documentId: 'chapter-1', content: 'Chapter one changed' }),
+  );
+});
+
+it('leaves an unreadable saved session alone until the tab selection changes', async () => {
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    session_warning: 'Opened without the damaged workspace session.',
+  });
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText(/Opened without the damaged/);
+  fireEvent.click(screen.getByText('Close project'));
+  await screen.findByText('Open Project');
+  expect(mocks.saveWorkspaceOpenTabs).not.toHaveBeenCalled();
+});
+
+it('keeps the newer project when an earlier open finishes late', async () => {
+  const pending = pendingSave();
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  mocks.openExistingProject.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByText('Open recent'));
+  await waitFor(() => expect(mocks.openExistingProject).toHaveBeenCalledWith('/tmp/other'));
+  mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, content: 'Reopened' });
+  fireEvent.click(screen.getByText('Reopen'));
+  await screen.findByText('Draft: Reopened');
+  await act(async () => pending.finish({ id: 'other', path: '/tmp/other' }));
+  expect(screen.getByText('Draft: Reopened')).toBeInTheDocument();
+  expect(useAppStore.getState().project?.path).toBe('/tmp/project');
+});
+
+it('keeps an unavailable world tab ahead of later chapters after closing an earlier chapter', async () => {
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    tabs_initialized: true,
+    active_tab_id: 'story-main:chapter-2',
+    open_tabs: [
+      { id: 'story-main:chapter-1', story_id: 'story-main', document_id: 'chapter-1' },
+      { id: 'world-entry:my-note', kind: 'world_entry', entry_id: 'my-note' },
+      { id: 'story-main:chapter-2', story_id: 'story-main', document_id: 'chapter-2' },
+    ],
+  });
+  mocks.readWorldEntry.mockRejectedValueOnce(new Error('temporarily missing'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByText('Close Chapter 1'));
+  await waitFor(() =>
+    expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledWith(
+      '/tmp/project',
+      [
+        expect.objectContaining({ kind: 'worldEntry', entryId: 'my-note' }),
+        expect.objectContaining({ kind: 'manuscript', documentId: 'chapter-2' }),
+      ],
+      'story-main:chapter-2',
+    ),
+  );
+});
+
+it('serializes session writes and ignores a delayed selection acknowledgement', async () => {
+  const pending = pendingSave();
+  mocks.saveWorkspaceOpenTabs.mockReturnValueOnce(pending.promise);
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await waitFor(() => expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText('Open Chapter 2'));
+  await screen.findByText('Active: Chapter 2');
+  // Force a flush while the first session write still owns the queue.
+  fireEvent.click(screen.getByText('Close project'));
+  expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledTimes(1);
+  await act(async () => pending.finish({ ...workspace, active_tab_id: 'story-main:chapter-1' }));
+  await screen.findByText('Open Project');
+  expect(mocks.saveWorkspaceOpenTabs).toHaveBeenLastCalledWith(
+    '/tmp/project',
+    expect.any(Array),
+    'story-main:chapter-2',
+  );
+  expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledTimes(2);
+});
+
+it('allows a failed session save to be retried without another document edit', async () => {
+  mocks.saveWorkspaceOpenTabs.mockRejectedValueOnce(new Error('workspace locked'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText(/workspace locked/);
+  fireEvent.click(screen.getByText('Retry saving tabs'));
+  await waitFor(() => expect(mocks.saveWorkspaceOpenTabs).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(screen.queryByText('Retry saving tabs')).not.toBeInTheDocument());
+  expect(screen.getByText('Active: Chapter 1')).toBeInTheDocument();
+});
+
+it('does not recreate an already discarded draft while another cleanup is pending', async () => {
+  await editTwoChapters();
+  const pending = pendingSave();
+  mocks.recoverEditorDraft.mockClear();
+  mocks.recoverEditorDraft.mockImplementation((_path, action, tab) =>
+    action === 'clear' && tab.documentId === 'chapter-2' ? pending.promise : Promise.resolve(null),
+  );
+  fireEvent.click(screen.getByText('Close project'));
+  fireEvent.click(screen.getByText('Discard and continue'));
+  fireEvent.click(screen.getByText('Discard changes'));
+  await waitFor(() =>
+    expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+      '/tmp/project',
+      'clear',
+      expect.objectContaining({ documentId: 'chapter-2' }),
+    ),
+  );
+  // Cross the normal checkpoint deadline while the first draft is still visible in the old session.
+  await act(async () => new Promise<void>((resolve) => window.setTimeout(resolve, 550)));
+  const firstActions = mocks.recoverEditorDraft.mock.calls
+    .filter(([, , tab]) => tab.documentId === 'chapter-1')
+    .map(([, action]) => action);
+  await act(async () => pending.finish(null));
+  await screen.findByText('Open Project');
+  expect(firstActions[firstActions.length - 1]).toBe('clear');
+});
+
+/** Replacing the editor from disk also establishes a fresh undo baseline. */
+it('keeps a reviewed external reload clean when the previous edit history disappears', async () => {
+  mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, disk_version: 'base' });
+  mocks.readProjectDocument.mockResolvedValueOnce({
+    ...chapterOne,
+    content: 'External rewrite',
+    disk_version: 'other',
+  });
+  mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByText('Retype saved text'));
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Save draft'));
+  fireEvent.click(await screen.findByText('Compare with disk'));
+  fireEvent.click(await screen.findByText('Discard edits and reload'));
+  await screen.findByText('Draft: External rewrite');
+  fireEvent.click(screen.getByText('New history'));
+  expect(screen.getByText('Dirty tabs: 0')).toBeInTheDocument();
+});
+
+/** Undoing to the persisted generation must retire a draft, including one whose write is pending. */
+it('clears the private snapshot after undo returns to the saved baseline', async () => {
+  mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, disk_version: 'base' });
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByText('Clear current'));
+  fireEvent.click(screen.getByText('Protecting draft…'));
+  await screen.findByText('Draft protected');
+  const record = mocks.recoverEditorDraft.mock.calls.find((call) => call[1] === 'write')?.[2];
+  expect(record).toMatchObject({ content: '' });
+  fireEvent.click(screen.getByText('Undo current to save point'));
+  await waitFor(() =>
+    expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+      '/tmp/project',
+      'clear',
+      expect.objectContaining({ session: record.session }),
+    ),
+  );
+});

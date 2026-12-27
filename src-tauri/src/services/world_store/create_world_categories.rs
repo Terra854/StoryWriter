@@ -8,7 +8,8 @@ use crate::models::world_store_create_world_categories::{
     CreateWorldCategoryRequest, SaveWorldCategoriesRequest, WorldCategoriesResponse,
     WorldCategoryInput, WorldCategoryResponse,
 };
-use crate::services::project_store::json_store::{read_json, write_json};
+use crate::services::document_store::structural::{ensure_folder, pretty};
+use crate::services::project_store::atomic_write::{read_optional, SaveTransaction};
 use crate::services::project_store::manifest_repository::read_manifest;
 use crate::services::project_store::project_lifecycle;
 
@@ -19,8 +20,9 @@ pub fn create_world_category(
     request: CreateWorldCategoryRequest,
 ) -> Result<WorldCategoryResponse, String> {
     let root = Path::new(&request.project_path);
+    let tx = SaveTransaction::begin(root)?;
     let manifest = read_manifest(root)?;
-    let mut categories = read_world_categories(root)?;
+    let (mut categories, raw) = category_snapshot(root)?;
     let display_order = categories.len() as i32 + 1;
     let category = WorldCategory {
         id: unique_category_id(&categories, &request.name),
@@ -39,7 +41,7 @@ pub fn create_world_category(
         default_open: true,
     };
     categories.push(category.clone());
-    write_world_categories(root, &categories)?;
+    publish_categories(root, tx, raw, &categories)?;
 
     Ok(WorldCategoryResponse { category, workspace: project_lifecycle::read_workspace(root)? })
 }
@@ -49,8 +51,9 @@ pub fn save_world_categories(
     request: SaveWorldCategoriesRequest,
 ) -> Result<WorldCategoriesResponse, String> {
     let root = Path::new(&request.project_path);
+    let tx = SaveTransaction::begin(root)?;
     let manifest = read_manifest(root)?;
-    let previous = read_world_categories(root)?;
+    let (previous, raw) = category_snapshot(root)?;
     let mut categories = Vec::new();
 
     for (index, input) in request.categories.iter().enumerate() {
@@ -68,28 +71,61 @@ pub fn save_world_categories(
         }
     }
 
-    write_world_categories(root, &categories)?;
+    publish_categories(root, tx, raw, &categories)?;
     Ok(WorldCategoriesResponse { categories, workspace: project_lifecycle::read_workspace(root)? })
 }
 
 /// Implements the read world categories operation for Create world categories.
 pub fn read_world_categories(root: impl AsRef<Path>) -> Result<Vec<WorldCategory>, String> {
-    let path = categories_path(root);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut categories: Vec<WorldCategory> = read_json(path)?;
-    categories.sort_by_key(|category| category.display_order);
-    Ok(categories)
+    Ok(category_snapshot(root.as_ref())?.0)
 }
 
-/// Implements the write world categories operation for Create world categories.
+/// Preserve the exact snapshot alongside the display order for checked read-modify-write.
+fn category_snapshot(root: &Path) -> Result<(Vec<WorldCategory>, Option<String>), String> {
+    let raw = read_optional(&categories_path(root))?;
+    let mut categories: Vec<WorldCategory> =
+        serde_json::from_str(raw.as_deref().unwrap_or("[]")).map_err(|e| e.to_string())?;
+    categories.sort_by_key(|category| category.display_order);
+    Ok((categories, raw))
+}
+
+/// A direct replacement uses the same lock and journal as category creation during import.
 pub fn write_world_categories(
     root: impl AsRef<Path>,
     categories: &[WorldCategory],
 ) -> Result<(), String> {
-    write_json(categories_path(root), &categories)
+    let root = root.as_ref();
+    let tx = SaveTransaction::begin(root)?;
+    let (_, raw) = category_snapshot(root)?;
+    publish_categories(root, tx, raw, categories)
+}
+
+/// Preserve extension fields on surviving rows. New rows must not inherit another owner's data.
+fn publish_categories(
+    root: &Path,
+    mut tx: SaveTransaction<'_>,
+    raw: Option<String>,
+    categories: &[WorldCategory],
+) -> Result<(), String> {
+    ensure_folder(root, Path::new("world"))?;
+    let prior: Vec<serde_json::Value> =
+        serde_json::from_str(raw.as_deref().unwrap_or("[]")).map_err(|e| e.to_string())?;
+    let mut updated = Vec::with_capacity(categories.len());
+    for row in categories {
+        let mut value = prior
+            .iter()
+            .find(|v| v["id"] == row.id && v["project_id"] == row.project_id)
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let fields = serde_json::to_value(row).map_err(|e| e.to_string())?;
+        value
+            .as_object_mut()
+            .ok_or("Invalid category metadata.")?
+            .extend(fields.as_object().ok_or("Invalid category fields.")?.clone());
+        updated.push(value);
+    }
+    tx.stage(&categories_path(root), raw, pretty(&updated)?)?;
+    tx.commit()
 }
 
 /// Implements the category from input operation for Create world categories.

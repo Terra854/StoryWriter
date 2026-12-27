@@ -2,9 +2,22 @@
  * Connects the root React component to the StoryWriter shell. It keeps the entry point stable
  * while the workspace implementation evolves underneath.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
-import { confirm, open } from '@tauri-apps/plugin-dialog';
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+} from 'react';
+import { useAcknowledgedAutosave } from './features/settings/settings-management.store';
+import { createAutosaveTimers } from './features/editor/autosave';
+import { useDraftProtection } from './features/editor/use-draft-protection';
+import type { EditorDraft } from './features/editor/edit-manuscript-text.api';
+import { open } from '@tauri-apps/plugin-dialog';
 import { AppShell } from './app/AppShell';
+import { PendingSaveRescue } from './features/revisions/pending-save-rescue';
 import { StoryWriterWorkspace } from './app/StoryWriterUI';
 import { StartFromHomeView } from './features/home/start-from-home';
 import { useStartFromHomeStore } from './features/home/start-from-home.store';
@@ -24,7 +37,7 @@ import type {
   RenameChapterInput,
   ReorderChaptersInput,
 } from './features/editor/rename-and-reorder-chapters.types';
-import { recoverEditorDraft, saveManuscriptText } from './features/editor/edit-manuscript-text.api';
+import { saveManuscriptText } from './features/editor/edit-manuscript-text.api';
 import { DirtyDocumentCloseDialog } from './features/editor/multiple-document-tabs';
 import { saveWorldCategories } from './features/world/create-world-categories.api';
 import type { WorldCategoryDraft } from './features/world/create-world-categories.types';
@@ -102,7 +115,7 @@ import {
   acknowledgeWorldMemory,
   markOpenDocumentTabSaved,
   openDocumentTabPersistenceInput,
-  renameOpenDocumentTabPersisted,
+  applyChapterVersionChanges,
   updateOpenDocumentTab,
   upsertOpenDocumentTab,
   worldEntryTabId,
@@ -121,6 +134,7 @@ import {
 import type {
   ProjectDocumentContent,
   ProjectWorkspace,
+  WorkspaceOpenDocumentTab,
 } from './features/workspace/projectWorkspace.types';
 import { FeedbackCenter } from './shared/components/FeedbackCenter';
 import type { ManuscriptHistoryDepth } from './shared/components/ManuscriptEditor';
@@ -129,6 +143,13 @@ import type { EvidenceAnchor } from './features/search/story-memory.types';
 import type { SearchLoadedDocument } from './features/search/project-search.types';
 import type { WorkspaceEntityLink } from './features/workspace/projectWorkspace.types';
 import { useAppStore } from './store';
+import {
+  deletedSessionTab,
+  deletionBlocked,
+  deletionWarning,
+  survivingTabs,
+  type DeleteTarget,
+} from './features/editor/deleted-work.store';
 
 /**
  * Stores the Workspace View value used by the App workflow.
@@ -138,7 +159,23 @@ const WorkspaceView = StoryWriterWorkspace as ComponentType<Record<string, unkno
 /**
  * Names the Dirty Close Intent contract so related code can share one typed shape.
  */
-type DirtyCloseIntent = 'tab' | 'project' | 'quit';
+type DirtyCloseIntent = 'tab' | 'project' | 'quit' | { path: string; createName?: string };
+
+/** Retain failed reads in the ordered session without presenting an editable blank document. */
+interface UnavailableTab {
+  tab: WorkspaceOpenDocumentTab;
+  index: number;
+  reason: string;
+  preferred: boolean;
+}
+
+/** One result per tab at the start of Save All, even after an early failure. */
+interface BatchOutcome {
+  id: string;
+  title: string;
+  status: 'saved' | 'failed' | 'conflicted' | 'skipped';
+  reason?: string;
+}
 
 /**
  * Describes the Dirty Close Flow shape used by the App workflow.
@@ -198,6 +235,7 @@ function documentContentFromTab(tab: OpenDocumentTab): ProjectDocumentContent {
     word_count: tab.wordCount,
     scene_count: tab.sceneCount,
     disk_version: tab.diskVersion,
+    reloadEpoch: tab.reloadEpoch,
     entity_links: tab.entityLinks,
     last_saved_at: tab.lastSavedAt,
   };
@@ -255,9 +293,94 @@ function countScenes(content: string): number {
   }).length;
 }
 
-/**
- * Renders or coordinates App for the App UI flow.
- */
+/** Read a qualified tab without touching workspace state until the entire replacement is ready. */
+async function readSessionTab(path: string, tab: WorkspaceOpenDocumentTab) {
+  let input: OpenDocumentTabInput;
+  if (tab.kind === 'world_entry' && tab.entry_id) {
+    input = documentInputFromWorldEntryDetails(await readWorldEntry(path, tab.entry_id));
+  } else if (tab.story_id && tab.document_id) {
+    input = documentInputFromContent(
+      await readProjectDocument(path, tab.story_id, tab.document_id),
+    );
+  } else {
+    throw new Error('The saved tab is missing its document identity.');
+  }
+  const loaded = createOpenDocumentTab(input);
+  if (loaded.id !== tab.id) throw new Error('The returned document does not match this tab.');
+  return loaded;
+}
+
+/** Keep failed identities in place while comparing only selection and ordered identities. */
+function projectTabSession(
+  tabs: OpenDocumentTab[],
+  activeTabId: string | null,
+  unavailable: UnavailableTab[],
+) {
+  const identities = tabs.map(({ kind, storyId, documentId, entryId }) => ({
+    kind,
+    storyId,
+    documentId,
+    entryId,
+  }));
+  for (const { index, tab, preferred } of unavailable) {
+    if (tabs.some((item) => item.id === tab.id)) continue;
+    identities.splice(index, 0, {
+      kind: tab.kind === 'world_entry' ? 'worldEntry' : 'manuscript',
+      storyId: tab.story_id || null,
+      documentId: tab.document_id || null,
+      entryId: tab.entry_id || null,
+    });
+    if (preferred) activeTabId = tab.id;
+  }
+  return JSON.stringify({ identities, activeTabId });
+}
+
+/** Stage all reads off-screen. Missing persisted tabs remain individually retryable. */
+async function loadProjectWorkspace(path: string) {
+  const workspace = await getWorkspaceSummary(path);
+  const unavailable: UnavailableTab[] = [];
+  let tabs: OpenDocumentTab[];
+  if (workspace.tabs_initialized) {
+    const reads = await Promise.all(
+      (workspace.open_tabs ?? []).map(async (tab, index) => {
+        try {
+          return await readSessionTab(path, tab);
+        } catch (error) {
+          unavailable.push({
+            tab,
+            index,
+            reason: String(error),
+            preferred: tab.id === workspace.active_tab_id,
+          });
+          return null;
+        }
+      }),
+    );
+    unavailable.sort((a, b) => a.index - b.index);
+    tabs = reads.filter((tab): tab is OpenDocumentTab => tab !== null);
+  } else {
+    try {
+      const document = await readActiveDocument(path);
+      tabs = document ? [createOpenDocumentTab(documentInputFromContent(document))] : [];
+    } catch (error) {
+      // When opening a damaged session, a missing last-active file should not also hide
+      // every other chapter. Leave the navigator accessible without inventing any content.
+      const { active_story_id: storyId, active_document_id: documentId } = workspace;
+      if (!workspace.session_warning || !storyId || !documentId) throw error;
+      unavailable.push({
+        index: 0,
+        preferred: true,
+        reason: String(error),
+        tab: { id: documentTabId(storyId, documentId), story_id: storyId, document_id: documentId },
+      });
+      tabs = [];
+    }
+  }
+  const active = tabs.find((tab) => tab.id === workspace.active_tab_id) ?? tabs[0] ?? null;
+  return { workspace, tabs, active, unavailable };
+}
+
+/** Coordinate application state and the workspace's local document operations. */
 function App() {
   const project = useAppStore((state) => state.project);
   const setProject = useAppStore((state) => state.setProject);
@@ -284,8 +407,21 @@ function App() {
     [],
   );
   const savingTargets = useRef(new Map<string, Promise<OpenDocumentTabInput | null>>());
-  const checkedRecovery = useRef(new Set<string>());
+  const saveFailures = useRef(new Map<string, string>());
+  const restoredGeneration = useRef(new Map<string, number>());
   const closeDecisions = useRef(new Map<string, number>());
+  const transitionEpoch = useRef(0);
+  const pendingOpen = useRef(false);
+  const [workspaceGeneration, setWorkspaceGeneration] = useState(0);
+  const batchBusy = useRef(false);
+  const [batchReport, setBatchReport] = useState<BatchOutcome[]>([]);
+  const [rescuePath, setRescuePath] = useState<string | null>(null);
+  const [unavailableTabs, setUnavailableTabs] = useState<UnavailableTab[]>([]);
+  const [sessionWarning, setSessionWarning] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const persistedSession = useRef<string | null>(null);
+  const sessionWrites = useRef(Promise.resolve(true));
+  const sessionWriteNumber = useRef(0);
   const [activeDocumentTabId, setActiveDocumentTabId] = useState<string | null>(null);
   const [dirtyCloseFlow, setDirtyCloseFlow] = useState<DirtyCloseFlow | null>(null);
   const [modelProfiles, setModelProfiles] = useState<ModelProfile[]>([]);
@@ -349,152 +485,58 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [loadAppModelProfiles]);
 
-  const loadProjectWorkspace = useCallback(
-    async (path: string) => {
-      const loadedWorkspace = await getWorkspaceSummary(path);
-      const persistedTabs = loadedWorkspace.tabs_initialized
-        ? (loadedWorkspace.open_tabs ?? [])
-        : [];
-      const restoredTabs =
-        persistedTabs.length > 0
-          ? (
-              await Promise.all(
-                persistedTabs.map((tab) =>
-                  tab.kind === 'world_entry' && tab.entry_id
-                    ? readWorldEntry(path, tab.entry_id)
-                        .then((details) =>
-                          createOpenDocumentTab(documentInputFromWorldEntryDetails(details)),
-                        )
-                        .catch(() => null)
-                    : tab.story_id && tab.document_id
-                      ? readProjectDocument(path, tab.story_id, tab.document_id)
-                          .then((document) =>
-                            createOpenDocumentTab(documentInputFromContent(document)),
-                          )
-                          .catch(() => null)
-                      : Promise.resolve(null),
-                ),
-              )
-            ).filter((tab): tab is OpenDocumentTab => tab !== null)
-          : [];
-
-      if (loadedWorkspace.tabs_initialized && restoredTabs.length === 0) {
-        setWorkspace(loadedWorkspace);
-        setActiveDocument(null);
-        setDocumentTitle('');
-        setDocumentContent('');
-        setDocumentDirty(false);
-        setOpenDocumentTabs([]);
-        setActiveDocumentTabId(null);
-        return;
-      }
-
-      if (restoredTabs.length > 0) {
-        const initialTabs = restoredTabs;
-        const initialActiveTabId =
-          loadedWorkspace.active_tab_id &&
-          initialTabs.some((tab) => tab.id === loadedWorkspace.active_tab_id)
-            ? loadedWorkspace.active_tab_id
-            : (initialTabs[0]?.id ?? null);
-        const initialActiveTab = initialTabs.find((tab) => tab.id === initialActiveTabId) ?? null;
-        const loadedDocument = initialActiveTab ? documentContentFromTab(initialActiveTab) : null;
-        setWorkspace({
-          ...loadedWorkspace,
-          active_story_id:
-            initialActiveTab?.kind === 'manuscript'
-              ? (loadedDocument?.story_id ?? loadedWorkspace.active_story_id)
-              : null,
-          active_document_id:
-            initialActiveTab?.kind === 'manuscript'
-              ? (loadedDocument?.document_id ?? loadedWorkspace.active_document_id)
-              : null,
-          active_tab_id: initialActiveTabId,
-        });
-        setActiveDocument(loadedDocument);
-        setDocumentTitle(loadedDocument?.title ?? '');
-        setDocumentContent(loadedDocument?.content ?? '');
-        setDocumentDirty(false);
-        setOpenDocumentTabs(initialTabs);
-        setActiveDocumentTabId(initialActiveTabId);
-        return;
-      }
-
-      const loadedDocument = await readActiveDocument(path);
-      setWorkspace(loadedWorkspace);
-      setActiveDocument(loadedDocument);
-      setDocumentTitle(loadedDocument?.title ?? '');
-      setDocumentContent(loadedDocument?.content ?? '');
-      setDocumentDirty(false);
-      const initialTabs = loadedDocument
-        ? [createOpenDocumentTab(documentInputFromContent(loadedDocument))]
-        : [];
-      setOpenDocumentTabs(initialTabs);
-      setActiveDocumentTabId(initialTabs[0]?.id ?? null);
+  // Recovery never writes over a changed draft. A reload adopts the reviewed disk baseline.
+  const adoptDraft = useCallback(
+    (current: OpenDocumentTab, draft: EditorDraft, reload: boolean) => {
+      // Restore is a review action. Leave the recovered generation unsaved until save or another edit.
+      if (!reload) restoredGeneration.current.set(current.id, current.generation + 1);
+      else setLaunchError(null);
+      setOpenDocumentTabs((tabs) =>
+        tabs.map((tab) =>
+          tab !== current
+            ? tab
+            : {
+                ...tab,
+                title: draft.title,
+                content: draft.content,
+                revisionSource: draft.revisionSource,
+                revisionSummary: draft.revisionSummary,
+                generation: tab.generation + 1,
+                revisionGeneration: tab.generation + 1,
+                dirty: !reload,
+                wordCount: countWords(draft.content),
+                sceneCount: countScenes(draft.content),
+                diskVersion: draft.diskVersion ?? tab.diskVersion,
+                ...(reload
+                  ? {
+                      savedContent: draft.content,
+                      savedTitle: draft.title,
+                      historyUndoDepth: 0,
+                      savedUndoDepth: 0,
+                      reloadEpoch: (tab.reloadEpoch ?? 0) + 1,
+                      entityLinks: draft.entityLinks,
+                    }
+                  : {}),
+              },
+        ),
+      );
     },
     [setOpenDocumentTabs],
   );
-
-  // Recovery stays separate from the active draft until the author explicitly chooses to restore it.
-  useEffect(() => {
-    if (!project) {
-      checkedRecovery.current.clear();
-      return;
-    }
-    for (const tab of openDocumentTabs) {
-      const key = JSON.stringify([project.path, tab.id]);
-      if (!tab.diskVersion || checkedRecovery.current.has(key)) continue;
-      checkedRecovery.current.add(key);
-      void recoverEditorDraft(project.path, 'read', tab)
-        .then(async (draft) => {
-          if (
-            !draft ||
-            useAppStore.getState().project !== project ||
-            draft.id !== tab.id ||
-            (draft.content === tab.content && draft.title === tab.title)
-          )
-            return;
-          const changed = draft.diskVersion !== tab.diskVersion;
-          const restore = await confirm(
-            (changed ? 'The disk version changed. ' : '') +
-              'Restore the unsaved draft for “' +
-              tab.title +
-              '” in the editor? The saved file will stay unchanged.',
-            {
-              title: 'Recover editor draft',
-              okLabel: 'Restore draft',
-              cancelLabel: 'Keep saved version',
-            },
-          );
-          if (!restore || useAppStore.getState().project !== project) return;
-          setOpenDocumentTabs((tabs) =>
-            tabs.map((current) =>
-              current.id === tab.id &&
-              !current.dirty &&
-              !current.saving &&
-              current.generation === tab.generation &&
-              current.diskVersion === tab.diskVersion
-                ? {
-                    ...current,
-                    title: draft.title,
-                    content: draft.content,
-                    revisionSource: draft.revisionSource,
-                    revisionSummary: draft.revisionSummary,
-                    generation: current.generation + 1,
-                    dirty: true,
-                    wordCount: countWords(draft.content),
-                    sceneCount: countScenes(draft.content),
-                    // A recovery based on different bytes must still conflict on save.
-                    diskVersion: draft.diskVersion ?? current.diskVersion,
-                  }
-                : current,
-            ),
-          );
-        })
-        .catch((error: unknown) => {
-          if (useAppStore.getState().project === project) setLaunchError(String(error));
-        });
-    }
-  }, [openDocumentTabs, project, setOpenDocumentTabs]);
+  const {
+    checkpointTab,
+    clearCheckpoint,
+    dialog: recoveryDialog,
+    status: recoveryStatus,
+  } = useDraftProtection(
+    project,
+    openDocumentTabs,
+    latestTabs,
+    activeDocumentTabId,
+    adoptDraft,
+    setLaunchError,
+    saveFailures,
+  );
 
   const activeOpenTab = openDocumentTabs.find((tab) => tab.id === activeDocumentTabId) ?? null;
   const displayedActiveDocument = useMemo(
@@ -509,68 +551,112 @@ function App() {
   const dirtyCloseCurrentTabId = dirtyCloseFlow?.tabIds[dirtyCloseFlow.index] ?? null;
   const dirtyCloseCurrentTab =
     openDocumentTabs.find((tab) => tab.id === dirtyCloseCurrentTabId) ?? null;
-  const persistedOpenDocumentTabs = useMemo(
-    () => openDocumentTabs.map(openDocumentTabPersistenceInput),
-    [openDocumentTabs],
-  );
+  const session = projectTabSession(openDocumentTabs, activeDocumentTabId, unavailableTabs);
   const workspaceRootPath = workspace?.root_path ?? null;
 
-  const persistWorkspaceOpenTabs = useCallback(
-    async (tabs = persistedOpenDocumentTabs, activeTabId = activeDocumentTabId) => {
-      if (!project || !workspaceRootPath || workspaceRootPath !== project.path) return true;
-      try {
-        const updatedWorkspace = await saveWorkspaceOpenTabs(project.path, tabs, activeTabId);
-        setWorkspace((currentWorkspace) =>
-          currentWorkspace?.root_path === updatedWorkspace.root_path
-            ? {
-                ...currentWorkspace,
-                active_story_id: updatedWorkspace.active_story_id,
-                active_document_id: updatedWorkspace.active_document_id,
-                active_tab_id: updatedWorkspace.active_tab_id,
-                open_tabs: updatedWorkspace.open_tabs,
-                tabs_initialized: updatedWorkspace.tabs_initialized,
-              }
-            : currentWorkspace,
-        );
+  // Serialize writes and drop intermediate projections. Text edits have the same session string
+  // and do not reschedule this effect. A late acknowledgement must never change editor focus.
+  const persistWorkspaceOpenTabs = useCallback(() => {
+    if (!project || workspaceRootPath !== project.path) return Promise.resolve(true);
+    const sequence = ++sessionWriteNumber.current;
+    const work = sessionWrites.current.then(async () => {
+      if (useAppStore.getState().project !== project) return false;
+      if (sequence !== sessionWriteNumber.current) return true;
+      if (session === persistedSession.current) {
+        setSessionError(null);
         return true;
-      } catch (err: unknown) {
-        setLaunchError(String(err));
+      }
+      try {
+        const { identities, activeTabId } = JSON.parse(session);
+        await saveWorkspaceOpenTabs(project.path, identities, activeTabId);
+        if (useAppStore.getState().project !== project) return false;
+        persistedSession.current = session;
+        setSessionError(null);
+        return true;
+      } catch (error) {
+        if (useAppStore.getState().project === project) setSessionError(String(error));
         return false;
       }
-    },
-    [activeDocumentTabId, persistedOpenDocumentTabs, project, workspaceRootPath],
-  );
+    });
+    sessionWrites.current = work;
+    return work;
+  }, [project, session, workspaceRootPath]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void persistWorkspaceOpenTabs();
-    }, 0);
+    const timer = window.setTimeout(() => void persistWorkspaceOpenTabs(), 75);
     return () => window.clearTimeout(timer);
   }, [persistWorkspaceOpenTabs]);
 
-  const focusOpenTab = useCallback((tab: OpenDocumentTab) => {
-    setActiveDocumentTabId(tab.id);
-    setActiveDocument(documentContentFromTab(tab));
-    setWorkspace((currentWorkspace) =>
-      currentWorkspace
-        ? {
-            ...currentWorkspace,
-            active_story_id: tab.kind === 'manuscript' ? tab.storyId : null,
-            active_document_id: tab.kind === 'manuscript' ? tab.documentId : null,
-            active_tab_id: tab.id,
-          }
-        : currentWorkspace,
+  // A deliberate new selection supersedes a missing tab's preferred selection, while
+  // its saved position and retry action survive until the document can be opened.
+  const acknowledgeTabChoice = useCallback((id: string) => {
+    setUnavailableTabs((missing) =>
+      missing.length
+        ? missing
+            .filter((row) => row.tab.id !== id)
+            .map((row) => (row.preferred ? { ...row, preferred: false } : row))
+        : missing,
     );
-    setDocumentTitle(tab.title);
-    setDocumentContent(tab.content);
-    setDocumentDirty(tab.dirty);
-    setSavingDocument(tab.saving);
   }, []);
+
+  const focusOpenTab = useCallback(
+    (tab: OpenDocumentTab) => {
+      acknowledgeTabChoice(tab.id);
+      setActiveDocumentTabId(tab.id);
+      setActiveDocument(documentContentFromTab(tab));
+      setWorkspace((currentWorkspace) =>
+        currentWorkspace
+          ? {
+              ...currentWorkspace,
+              active_story_id: tab.kind === 'manuscript' ? tab.storyId : null,
+              active_document_id: tab.kind === 'manuscript' ? tab.documentId : null,
+              active_tab_id: tab.id,
+            }
+          : currentWorkspace,
+      );
+      setDocumentTitle(tab.title);
+      setDocumentContent(tab.content);
+      setDocumentDirty(tab.dirty);
+      setSavingDocument(tab.saving);
+    },
+    [acknowledgeTabChoice],
+  );
+
+  // A retry inserts only its own identity, using current drafts rather than the original load.
+  const retrySessionTab = useCallback(
+    async (item: UnavailableTab, activate = false) => {
+      if (!project) return;
+      try {
+        const loaded = await readSessionTab(project.path, item.tab);
+        if (useAppStore.getState().project !== project) return;
+        const existing = latestTabs.current.find((tab) => tab.id === loaded.id);
+        if (!existing) {
+          const next = [...latestTabs.current];
+          const missingBefore = unavailableTabs.filter(
+            (tab) => tab.index < item.index && !next.some((open) => open.id === tab.tab.id),
+          ).length;
+          next.splice(item.index - missingBefore, 0, loaded);
+          setOpenDocumentTabs(next);
+        }
+        setUnavailableTabs((remaining) => remaining.filter((row) => row.tab.id !== loaded.id));
+        if (activate || item.preferred || !activeDocumentTabId) focusOpenTab(existing ?? loaded);
+      } catch (error) {
+        if (useAppStore.getState().project !== project) return;
+        setUnavailableTabs((remaining) =>
+          remaining.map((row) =>
+            row.tab.id === item.tab.id ? { ...row, reason: String(error) } : row,
+          ),
+        );
+      }
+    },
+    [activeDocumentTabId, focusOpenTab, project, setOpenDocumentTabs, unavailableTabs],
+  );
 
   const activateLoadedDocument = useCallback(
     (document: ProjectDocumentContent) => {
       const input = documentInputFromContent(document);
       const tab = createOpenDocumentTab(input);
+      acknowledgeTabChoice(tab.id);
       setActiveDocument(document);
       setDocumentTitle(document.title);
       setDocumentContent(document.content);
@@ -579,13 +665,14 @@ function App() {
       setOpenDocumentTabs((currentTabs) => upsertOpenDocumentTab(currentTabs, input));
       setActiveDocumentTabId(tab.id);
     },
-    [setOpenDocumentTabs],
+    [acknowledgeTabChoice, setOpenDocumentTabs],
   );
 
   const activateLoadedWorldEntry = useCallback(
     (details: WorldEntryDetails) => {
       const input = documentInputFromWorldEntryDetails(details);
       const tab = createOpenDocumentTab(input);
+      acknowledgeTabChoice(tab.id);
       const document = documentContentFromTab(tab);
       setActiveDocument(document);
       setDocumentTitle(tab.title);
@@ -601,62 +688,67 @@ function App() {
         active_tab_id: tab.id,
       });
     },
-    [setOpenDocumentTabs],
+    [acknowledgeTabChoice, setOpenDocumentTabs],
   );
 
+  // Native deletion has already committed. A missing fallback must not leave the old
+  // owner's tab on screen or discard an edit made during the asynchronous read.
   const applyWorkspaceAfterDelete = useCallback(
-    async (nextWorkspace: ProjectWorkspace, survivingTabs: OpenDocumentTab[]) => {
-      if (!project) return;
-
-      let nextTabs = survivingTabs;
-      let nextActiveTabId = nextWorkspace.active_tab_id ?? null;
-      let nextActiveTab = nextActiveTabId
-        ? (nextTabs.find((tab) => tab.id === nextActiveTabId) ?? null)
-        : (nextTabs[0] ?? null);
-
-      if (!nextActiveTab && nextActiveTabId) {
-        const persistedTab =
-          nextWorkspace.open_tabs?.find((tab) => tab.id === nextActiveTabId) ?? null;
-        if (persistedTab?.kind === 'world_entry' && persistedTab.entry_id) {
-          const details = await readWorldEntry(project.path, persistedTab.entry_id);
-          nextActiveTab = createOpenDocumentTab(documentInputFromWorldEntryDetails(details));
-        } else if (persistedTab?.story_id && persistedTab.document_id) {
-          const document = await readProjectDocument(
-            project.path,
-            persistedTab.story_id,
-            persistedTab.document_id,
-          );
-          nextActiveTab = createOpenDocumentTab(documentInputFromContent(document));
-        }
-        if (nextActiveTab) {
-          nextTabs = upsertOpenDocumentTab(nextTabs, {
-            kind: nextActiveTab.kind,
-            storyId: nextActiveTab.storyId,
-            documentId: nextActiveTab.documentId,
-            entryId: nextActiveTab.entryId,
-            title: nextActiveTab.title,
-            content: nextActiveTab.content,
-            wordCount: nextActiveTab.wordCount,
-            sceneCount: nextActiveTab.sceneCount,
-            lastSavedAt: nextActiveTab.lastSavedAt,
-          });
+    async (nextWorkspace: ProjectWorkspace, target: DeleteTarget) => {
+      if (!project || useAppStore.getState().project !== project) return;
+      const preferred = nextWorkspace.active_tab_id;
+      const story = nextWorkspace.active_story_id;
+      const document = nextWorkspace.active_document_id;
+      const fallback =
+        nextWorkspace.open_tabs?.find((tab) => tab.id === preferred) ??
+        (story && document
+          ? {
+              id: `${story}:${document}`,
+              kind: 'manuscript' as const,
+              story_id: story,
+              document_id: document,
+            }
+          : null);
+      let loaded: OpenDocumentTab | undefined;
+      let failed: UnavailableTab | undefined;
+      if (fallback && !latestTabs.current.some((tab) => tab.id === fallback.id)) {
+        try {
+          loaded = await readSessionTab(project.path, fallback);
+        } catch (error) {
+          failed = {
+            tab: fallback,
+            index: Math.max(
+              0,
+              nextWorkspace.open_tabs?.findIndex((tab) => tab.id === fallback.id) ?? 0,
+            ),
+            reason: String(error),
+            preferred: true,
+          };
         }
       }
-
-      if (!nextActiveTab && nextWorkspace.active_story_id && nextWorkspace.active_document_id) {
-        const document = await readProjectDocument(
-          project.path,
-          nextWorkspace.active_story_id,
-          nextWorkspace.active_document_id,
+      if (useAppStore.getState().project !== project) return;
+      const nextTabs = survivingTabs(latestTabs.current, target);
+      if (loaded && !nextTabs.some((tab) => tab.id === loaded.id)) nextTabs.push(loaded);
+      const nextActiveTab = nextTabs.find((tab) => tab.id === fallback?.id) ?? nextTabs[0];
+      setUnavailableTabs((rows) => {
+        const remaining = rows.filter(
+          ({ tab }) =>
+            !deletedSessionTab(tab, target) && !nextTabs.some((open) => open.id === tab.id),
         );
-        nextActiveTab = createOpenDocumentTab(documentInputFromContent(document));
-        nextActiveTabId = nextActiveTab.id;
-        nextTabs = upsertOpenDocumentTab(nextTabs, documentInputFromContent(document));
+        if (
+          failed &&
+          !remaining.some(({ tab }) => tab.id === failed.tab.id) &&
+          !nextTabs.some((tab) => tab.id === failed.tab.id)
+        )
+          remaining.push(failed);
+        return remaining;
+      });
+      if (deletionBlocked(nextTabs, target)) {
+        setLaunchError('A newer draft remains open. Restore the deleted work before saving it.');
       }
-
       setWorkspace(nextWorkspace);
       setOpenDocumentTabs(nextTabs);
-      setActiveDocumentTabId(nextActiveTab?.id ?? nextActiveTabId);
+      setActiveDocumentTabId(nextActiveTab?.id ?? null);
 
       if (nextActiveTab) {
         setActiveDocument(documentContentFromTab(nextActiveTab));
@@ -675,34 +767,6 @@ function App() {
     [setOpenDocumentTabs, project],
   );
 
-  const openProjectAtPath = useCallback(
-    async (path: string) => {
-      try {
-        setLaunchError(null);
-        const loadedProject = await openExistingProject(path);
-        await loadProjectWorkspace(loadedProject.path);
-        await loadAppModelProfiles();
-        setProject(loadedProject);
-        void loadRecentProjects();
-      } catch (err: unknown) {
-        setLaunchError(String(err));
-      }
-    },
-    [loadAppModelProfiles, loadProjectWorkspace, loadRecentProjects, setProject],
-  );
-
-  const openProject = useCallback(async () => {
-    try {
-      setLaunchError(null);
-      const selected = await open({ directory: true, multiple: false });
-      if (!selected || typeof selected !== 'string') return;
-
-      await openProjectAtPath(selected);
-    } catch (err: unknown) {
-      setLaunchError(String(err));
-    }
-  }, [openProjectAtPath]);
-
   const removeRecentProjectFromHome = useCallback(
     async (rootPath: string) => {
       try {
@@ -713,26 +777,6 @@ function App() {
       }
     },
     [removeRecentProjectEntry],
-  );
-
-  const createProject = useCallback(
-    async (name: string) => {
-      try {
-        setLaunchError(null);
-        const selected = await open({ directory: true, multiple: false });
-        if (!selected || typeof selected !== 'string') return;
-
-        const createdProject = await createProjectFromHome(name.trim(), selected);
-        await loadProjectWorkspace(createdProject.path);
-        await loadAppModelProfiles();
-        setProject(createdProject);
-        void loadRecentProjects();
-        setCreateDialogOpen(false);
-      } catch (err: unknown) {
-        setLaunchError(String(err));
-      }
-    },
-    [loadAppModelProfiles, loadProjectWorkspace, loadRecentProjects, setProject],
   );
 
   const updateDocumentContent = useCallback(
@@ -893,19 +937,13 @@ function App() {
           throw new Error('Save response belonged to a different document.');
         setOpenDocumentTabs((tabs) => markOpenDocumentTabSaved(tabs, savedInput, tabToSave));
         const current = latestTabs.current.find((tab) => tab.id === tabToSave.id);
-        if (current && (current.dirty || current.diskVersion)) {
-          try {
-            await recoverEditorDraft(project.path, current.dirty ? 'write' : 'clear', current);
-          } catch (recoveryError) {
-            setLaunchError(
-              'The document saved, but its recovery copy could not be updated. ' +
-                String(recoveryError),
-            );
-          }
-        }
+        saveFailures.current.delete(tabToSave.id);
+        if (current?.dirty) await checkpointTab(current);
+        else if (current?.diskVersion) await clearCheckpoint(current);
         return savedInput;
       } catch (err: unknown) {
         if (useAppStore.getState().project !== project) return null;
+        saveFailures.current.set(tabToSave.id, String(err));
         setLaunchError(String(err));
         setOpenDocumentTabs((tabs) =>
           tabs.map((tab) =>
@@ -915,24 +953,18 @@ function App() {
           ),
         );
         const current = latestTabs.current.find((tab) => tab.id === tabToSave.id);
-        if (current?.dirty) {
-          try {
-            await recoverEditorDraft(project.path, 'write', current);
-          } catch (recoveryError) {
-            setLaunchError(String(err) + ' Recovery copy failed. ' + String(recoveryError));
-          }
-        }
+        if (current?.dirty) await checkpointTab(current);
         return null;
       } finally {
         if (savingActiveTab && useAppStore.getState().project === project) setSavingDocument(false);
       }
     },
-    [activeDocumentTabId, project, setOpenDocumentTabs],
+    [activeDocumentTabId, project, setOpenDocumentTabs, checkpointTab, clearCheckpoint],
   );
 
   // Queue only this target. A second save uses the first acknowledgement as its disk precondition.
   const saveOpenDocumentTab = useCallback(
-    async (submitted: OpenDocumentTab, pendingClose = false) => {
+    async (submitted: OpenDocumentTab, pendingClose = false, automatic = false) => {
       if (!project) return null;
       const key = JSON.stringify([project.path, submitted.id]);
       const prior = savingTargets.current.get(key);
@@ -944,7 +976,11 @@ function App() {
         // Never enqueue a stale snapshot behind a more recent save for the same document.
         const snapshot =
           prior || current.diskVersion !== submitted.diskVersion ? current : submitted;
-        return writeSubmittedTab(snapshot, pendingClose);
+        const source =
+          automatic && !snapshot.revisionSource
+            ? { ...snapshot, revisionSource: 'autosave', revisionSummary: 'Automatic save' }
+            : snapshot;
+        return writeSubmittedTab(source, pendingClose);
       })();
       savingTargets.current.set(key, work);
       try {
@@ -956,20 +992,130 @@ function App() {
     [project, writeSubmittedTab],
   );
 
+  const [finishingClose, setFinishingClose] = useState(false);
+  const mode = useAcknowledgedAutosave();
+  const timers = useRef<ReturnType<typeof createAutosaveTimers> | null>(null);
+  const protectLatest = useEffectEvent((id: string, generation: number) => {
+    const tab = latestTabs.current.find((t) => t.id === id);
+    if (tab?.dirty && tab.generation === generation) void checkpointTab(tab);
+  });
+  const saveLatest = useEffectEvent((id: string, generation: number) => {
+    const tab = latestTabs.current.find((t) => t.id === id);
+    if (
+      !tab?.dirty ||
+      tab.generation !== generation ||
+      !tab.diskVersion ||
+      batchBusy.current ||
+      dirtyCloseFlow ||
+      finishingClose ||
+      saveFailures.current.has(id) ||
+      restoredGeneration.current.get(id) === generation ||
+      !tab.title.trim()
+    )
+      return;
+    void saveOpenDocumentTab(tab, false, true);
+  });
+  useEffect(() => {
+    const clock = createAutosaveTimers(
+      (id, generation) => protectLatest(id, generation),
+      (id, generation) => saveLatest(id, generation),
+    );
+    timers.current = clock;
+    saveFailures.current.clear();
+    restoredGeneration.current.clear();
+    return () => {
+      clock.dispose();
+      timers.current = null;
+    };
+  }, [project]);
+  useEffect(() => {
+    const dirty = new Set<string>();
+    for (const tab of openDocumentTabs) {
+      if (!tab.dirty) {
+        saveFailures.current.delete(tab.id);
+        restoredGeneration.current.delete(tab.id);
+        continue;
+      }
+      dirty.add(tab.id);
+      timers.current?.sync(
+        tab.id,
+        tab.generation,
+        dirtyCloseFlow || finishingClose ? 'manual' : mode,
+      );
+    }
+    timers.current?.retain(dirty);
+    for (const id of saveFailures.current.keys())
+      if (!dirty.has(id)) saveFailures.current.delete(id);
+    for (const id of restoredGeneration.current.keys())
+      if (!dirty.has(id)) restoredGeneration.current.delete(id);
+  }, [openDocumentTabs, mode, project, dirtyCloseFlow, finishingClose]);
+  useEffect(() => {
+    if (!activeDocumentTabId || mode !== 'focus-change') return;
+    const blur = () => timers.current?.blur(activeDocumentTabId);
+    const editorBlur = (event: InstanceType<typeof window.FocusEvent>) => {
+      if (
+        event.target instanceof window.Element &&
+        event.target.closest('.cm-content,.functional-title-input')
+      )
+        blur();
+    };
+    document.addEventListener('focusout', editorBlur);
+    window.addEventListener('blur', blur);
+    return () => {
+      document.removeEventListener('focusout', editorBlur);
+      window.removeEventListener('blur', blur);
+    };
+  }, [activeDocumentTabId, mode]);
+
   const saveActiveDocument = useCallback(async () => {
     if (!activeOpenTab) return false;
     return Boolean(await saveOpenDocumentTab(activeOpenTab));
   }, [activeOpenTab, saveOpenDocumentTab]);
 
+  // Protect the whole batch before the first project write. Stop after a failure so the author
+  // can review its cause, while later tabs remain protected and individually accounted for.
   const saveAllOpenDocuments = useCallback(async () => {
-    if (!project) return false;
+    if (!project || batchBusy.current) return false;
     const submitted = latestTabs.current.filter((tab) => tab.dirty);
-    // The shared save path owns acknowledgement. Reapplying the series would erase late edits.
-    for (const tab of submitted) {
-      if (!(await saveOpenDocumentTab(tab))) return false;
+    if (!submitted.length) return true;
+    batchBusy.current = true;
+    setBatchReport([]);
+    try {
+      const protectedTabs = await Promise.all(submitted.map((tab) => checkpointTab(tab)));
+      if (useAppStore.getState().project !== project) return false;
+      const results: BatchOutcome[] = submitted.map(({ id, title }, index) => ({
+        id,
+        title,
+        status: protectedTabs[index] ? 'skipped' : 'failed',
+        reason: protectedTabs[index] ? undefined : 'Could not protect the draft before saving.',
+      }));
+      if (protectedTabs.every(Boolean)) {
+        for (const [index, tab] of submitted.entries()) {
+          const current = latestTabs.current.find((open) => open.id === tab.id);
+          if (!current || current.generation !== tab.generation) {
+            results[index].reason = 'Draft changed during Save All. Review and retry.';
+            continue;
+          }
+          const saved = await saveOpenDocumentTab(current);
+          if (useAppStore.getState().project !== project) return false;
+          if (!saved) {
+            const reason = saveFailures.current.get(tab.id) ?? 'Could not save the document.';
+            results[index].status = /conflict/i.test(reason) ? 'conflicted' : 'failed';
+            results[index].reason = reason;
+            break;
+          }
+          results[index].status = 'saved';
+          if (latestTabs.current.find((open) => open.id === tab.id)?.dirty) {
+            results[index].reason = 'Newer changes are still unsaved.';
+          }
+        }
+      }
+      setBatchReport(results);
+      return results.every((result) => result.status === 'saved' && !result.reason);
+    } finally {
+      batchBusy.current = false;
     }
-    return true;
-  }, [project, saveOpenDocumentTab]);
+  }, [checkpointTab, project, saveOpenDocumentTab]);
 
   const createProjectStory = useCallback(
     async (input: CreateStoryInput) => {
@@ -978,11 +1124,12 @@ function App() {
       try {
         setLaunchError(null);
         const result = await createStory(project.path, input);
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
         activateLoadedDocument(result.activeDocument);
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -995,7 +1142,12 @@ function App() {
 
       try {
         setLaunchError(null);
-        const result = await updateStoryMetadata(project.path, input);
+        const result = await updateStoryMetadata(
+          project.path,
+          input,
+          workspace?.stories.find((story) => story.id === input.storyId),
+        );
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
         void loadRecentProjects();
       } catch (err: unknown) {
@@ -1003,48 +1155,38 @@ function App() {
         throw err;
       }
     },
-    [loadRecentProjects, project],
+    [loadRecentProjects, project, workspace],
+  );
+
+  // Recheck the current tab generation after confirmation, immediately before dispatch.
+  const deleteProjectItem = useCallback(
+    async (target: DeleteTarget, remove: (path: string) => Promise<ProjectWorkspace>) => {
+      if (!project || useAppStore.getState().project !== project) return;
+      if (deletionBlocked(latestTabs.current, target)) throw new Error(deletionWarning);
+      try {
+        setLaunchError(null);
+        const nextWorkspace = await remove(project.path);
+        await applyWorkspaceAfterDelete(nextWorkspace, target);
+        if (useAppStore.getState().project === project) void loadRecentProjects();
+      } catch (err: unknown) {
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
+        throw err;
+      }
+    },
+    [applyWorkspaceAfterDelete, loadRecentProjects, project],
   );
 
   const deleteProjectStory = useCallback(
-    async (storyId: string) => {
-      if (!project) return;
-
-      try {
-        setLaunchError(null);
-        const nextWorkspace = await deleteStory(project.path, storyId);
-        const survivingTabs = openDocumentTabs.filter(
-          (tab) => tab.kind !== 'manuscript' || tab.storyId !== storyId,
-        );
-        await applyWorkspaceAfterDelete(nextWorkspace, survivingTabs);
-        void loadRecentProjects();
-      } catch (err: unknown) {
-        setLaunchError(String(err));
-        throw err;
-      }
-    },
-    [applyWorkspaceAfterDelete, loadRecentProjects, openDocumentTabs, project],
+    (storyId: string) => deleteProjectItem({ storyId }, (path) => deleteStory(path, storyId)),
+    [deleteProjectItem],
   );
 
   const deleteProjectDocument = useCallback(
-    async (storyId: string, documentId: string) => {
-      if (!project) return;
-
-      try {
-        setLaunchError(null);
-        const nextWorkspace = await deleteDocument(project.path, storyId, documentId);
-        const survivingTabs = openDocumentTabs.filter(
-          (tab) =>
-            tab.kind !== 'manuscript' || tab.storyId !== storyId || tab.documentId !== documentId,
-        );
-        await applyWorkspaceAfterDelete(nextWorkspace, survivingTabs);
-        void loadRecentProjects();
-      } catch (err: unknown) {
-        setLaunchError(String(err));
-        throw err;
-      }
-    },
-    [applyWorkspaceAfterDelete, loadRecentProjects, openDocumentTabs, project],
+    (storyId: string, documentId: string) =>
+      deleteProjectItem({ storyId, documentId }, (path) =>
+        deleteDocument(path, storyId, documentId),
+      ),
+    [deleteProjectItem],
   );
 
   const saveProjectCalendar = useCallback(
@@ -1053,10 +1195,11 @@ function App() {
       try {
         setLaunchError(null);
         const result = await updateCalendarConfiguration(project.path, calendar);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1069,10 +1212,11 @@ function App() {
       try {
         setLaunchError(null);
         const result = await createTimelineEvent(project.path, event);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1085,10 +1229,11 @@ function App() {
       try {
         setLaunchError(null);
         const result = await updateTimelineEvent(project.path, event);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1101,10 +1246,11 @@ function App() {
       try {
         setLaunchError(null);
         const result = await deleteTimelineEvent(project.path, eventId);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1118,11 +1264,12 @@ function App() {
       try {
         setLaunchError(null);
         const result = await createChapter(project.path, input);
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
         activateLoadedDocument(result.activeDocument);
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1131,69 +1278,48 @@ function App() {
 
   const renameProjectChapter = useCallback(
     async (input: RenameChapterInput) => {
-      if (!project) return;
+      if (!project || !workspace) return;
 
       try {
         setLaunchError(null);
-        const result = await renameChapter(project.path, input);
-        const targetTabId = documentTabId(input.storyId, input.documentId);
+        const submitted = latestTabs.current;
+        const result = await renameChapter(project.path, input, workspace, submitted);
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
+        // The tab supplies the displayed title and prose, even if focus changed meanwhile.
         setOpenDocumentTabs((tabs) =>
-          renameOpenDocumentTabPersisted(
-            tabs,
-            targetTabId,
-            result.document.title,
-            result.activeDocument?.document_id === input.documentId
-              ? result.activeDocument.disk_version
-              : null,
-          ),
+          applyChapterVersionChanges(tabs, submitted, result.versions, {
+            id: documentTabId(input.storyId, input.documentId),
+            title: result.document.title,
+          }),
         );
-
-        if (activeDocumentTabId === targetTabId) {
-          const currentTab = openDocumentTabs.find((tab) => tab.id === targetTabId) ?? null;
-          if (currentTab) {
-            const nextTab = {
-              ...currentTab,
-              title: result.document.title,
-              savedTitle: result.document.title,
-              dirty: currentTab.historyUndoDepth !== currentTab.savedUndoDepth,
-            };
-            setActiveDocument(documentContentFromTab(nextTab));
-            setDocumentTitle(result.document.title);
-            setDocumentContent(nextTab.content);
-            setDocumentDirty(nextTab.dirty);
-          } else if (result.activeDocument) {
-            setActiveDocument(result.activeDocument);
-            setDocumentTitle(result.activeDocument.title);
-            setDocumentContent(result.activeDocument.content);
-            setDocumentDirty(false);
-          }
-        }
-
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
-    [setOpenDocumentTabs, activeDocumentTabId, loadRecentProjects, openDocumentTabs, project],
+    [loadRecentProjects, project, setOpenDocumentTabs, workspace],
   );
 
   const reorderProjectChapters = useCallback(
     async (input: ReorderChaptersInput) => {
-      if (!project) return;
+      if (!project || !workspace) return;
 
       try {
         setLaunchError(null);
-        const result = await reorderChapters(project.path, input);
+        const submitted = latestTabs.current;
+        const result = await reorderChapters(project.path, input, workspace, submitted);
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
+        setOpenDocumentTabs((tabs) => applyChapterVersionChanges(tabs, submitted, result.versions));
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
-    [loadRecentProjects, project],
+    [loadRecentProjects, project, setOpenDocumentTabs, workspace],
   );
 
   const saveProjectWorldCategories = useCallback(
@@ -1203,10 +1329,11 @@ function App() {
       try {
         setLaunchError(null);
         const result = await saveWorldCategories(project.path, categories);
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1220,11 +1347,12 @@ function App() {
       try {
         setLaunchError(null);
         const result = await createWorldEntry(project.path, input);
+        if (useAppStore.getState().project !== project) return;
         setWorkspace(result.workspace);
         void loadRecentProjects();
         return result.entry;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1232,23 +1360,8 @@ function App() {
   );
 
   const deleteProjectWorldEntry = useCallback(
-    async (entryId: string) => {
-      if (!project) return;
-
-      try {
-        setLaunchError(null);
-        const nextWorkspace = await deleteWorldEntry(project.path, entryId);
-        const survivingTabs = openDocumentTabs.filter(
-          (tab) => tab.kind !== 'worldEntry' || tab.entryId !== entryId,
-        );
-        await applyWorkspaceAfterDelete(nextWorkspace, survivingTabs);
-        void loadRecentProjects();
-      } catch (err: unknown) {
-        setLaunchError(String(err));
-        throw err;
-      }
-    },
-    [applyWorkspaceAfterDelete, loadRecentProjects, openDocumentTabs, project],
+    (entryId: string) => deleteProjectItem({ entryId }, (path) => deleteWorldEntry(path, entryId)),
+    [deleteProjectItem],
   );
 
   const readProjectWorldEntry = useCallback(
@@ -1257,9 +1370,10 @@ function App() {
 
       try {
         setLaunchError(null);
-        return await readWorldEntry(project.path, entryId);
+        const result = await readWorldEntry(project.path, entryId);
+        return useAppStore.getState().project === project ? result : null;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1272,9 +1386,10 @@ function App() {
 
       try {
         setLaunchError(null);
-        return await readEntityPeekCard(project.path, entryId, viewYear);
+        const result = await readEntityPeekCard(project.path, entryId, viewYear);
+        return useAppStore.getState().project === project ? result : null;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1285,6 +1400,8 @@ function App() {
     async (entryId: string) => {
       if (!project) return;
       const targetTabId = worldEntryTabId(entryId);
+      const unavailable = unavailableTabs.find((row) => row.tab.id === targetTabId);
+      if (unavailable) return retrySessionTab(unavailable, true);
       const existingTab = openDocumentTabs.find((tab) => tab.id === targetTabId);
       if (existingTab) {
         focusOpenTab(existingTab);
@@ -1294,13 +1411,22 @@ function App() {
       try {
         setLaunchError(null);
         const details = await readWorldEntry(project.path, entryId);
+        if (useAppStore.getState().project !== project) return;
         activateLoadedWorldEntry(details);
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
       }
     },
-    [activateLoadedWorldEntry, focusOpenTab, loadRecentProjects, openDocumentTabs, project],
+    [
+      activateLoadedWorldEntry,
+      focusOpenTab,
+      loadRecentProjects,
+      openDocumentTabs,
+      project,
+      retrySessionTab,
+      unavailableTabs,
+    ],
   );
 
   const saveProjectWorldEntry = useCallback(
@@ -1310,11 +1436,12 @@ function App() {
       try {
         setLaunchError(null);
         const result = await updateWorldEntry(project.path, input);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         void loadRecentProjects();
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1328,11 +1455,12 @@ function App() {
       try {
         setLaunchError(null);
         const result = await setContextEntryPin(project.path, entryId, pinned);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         void loadRecentProjects();
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1681,9 +1809,10 @@ function App() {
 
       try {
         setLaunchError(null);
-        return await proposeWorldEntryEdit(project.path, entryId, instruction, draft);
+        const result = await proposeWorldEntryEdit(project.path, entryId, instruction, draft);
+        return useAppStore.getState().project === project ? result : null;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1697,11 +1826,12 @@ function App() {
       try {
         setLaunchError(null);
         const result = await acceptWorldEntryEditProposal(project.path, proposal);
+        if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         void loadRecentProjects();
         return result;
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
@@ -1722,18 +1852,18 @@ function App() {
     async (storyId: string, documentId: string) => {
       if (!project) return;
       const targetTabId = documentTabId(storyId, documentId);
+      const unavailable = unavailableTabs.find((row) => row.tab.id === targetTabId);
+      if (unavailable) return retrySessionTab(unavailable, true);
       const existingTab = openDocumentTabs.find((tab) => tab.id === targetTabId);
       if (existingTab) {
         focusOpenTab(existingTab);
-        void focusProjectDocument(project.path, storyId, documentId).catch((err: unknown) =>
-          setLaunchError(String(err)),
-        );
         return;
       }
 
       try {
         setLaunchError(null);
         const focusedDocument = await focusProjectDocument(project.path, storyId, documentId);
+        if (useAppStore.getState().project !== project) return;
         setActiveDocument(focusedDocument);
         setWorkspace((currentWorkspace) =>
           currentWorkspace
@@ -1748,10 +1878,18 @@ function App() {
         activateLoadedDocument(focusedDocument);
         void loadRecentProjects();
       } catch (err: unknown) {
-        setLaunchError(String(err));
+        if (useAppStore.getState().project === project) setLaunchError(String(err));
       }
     },
-    [activateLoadedDocument, focusOpenTab, loadRecentProjects, openDocumentTabs, project],
+    [
+      activateLoadedDocument,
+      focusOpenTab,
+      loadRecentProjects,
+      openDocumentTabs,
+      project,
+      retrySessionTab,
+      unavailableTabs,
+    ],
   );
 
   const applyClosedDocumentTab = useCallback(
@@ -1760,6 +1898,15 @@ function App() {
         sourceTabs,
         tabId,
         activeDocumentTabId,
+      );
+      // Unavailable rows use positions in the complete list. Translate the removed
+      // visible index back to that list so later retries cannot reorder the session.
+      const removed = sourceTabs.findIndex((tab) => tab.id === tabId);
+      if (removed < 0) return;
+      setUnavailableTabs((missing) =>
+        missing.map((row, hiddenBefore) =>
+          row.index - hiddenBefore > removed ? { ...row, index: row.index - 1 } : row,
+        ),
       );
       setOpenDocumentTabs(tabs);
       setActiveDocumentTabId(nextActiveTabId);
@@ -1789,116 +1936,202 @@ function App() {
     [setOpenDocumentTabs, activeDocumentTabId, focusOpenTab, openDocumentTabs],
   );
 
-  const performCloseProject = useCallback(async () => {
-    const persisted = await persistWorkspaceOpenTabs();
-    if (!persisted) return;
-    if (
-      latestTabs.current.some(
-        (tab) => tab.dirty && closeDecisions.current.get(tab.id) !== tab.generation,
-      )
-    ) {
-      setLaunchError('New edits were made during close. Review them before closing.');
-      return;
-    }
-
-    setProject(null);
-    setWorkspace(null);
-    setActiveDocument(null);
-    setDocumentTitle('');
-    setDocumentContent('');
-    setDocumentDirty(false);
-    setSavingDocument(false);
-    setOpenDocumentTabs([]);
-    setActiveDocumentTabId(null);
-    setModelProfiles([]);
-    setActiveModelProfileId(null);
-    setModelProfileStatus(null);
-    setModelProfileError(null);
-    setModelProfileTestResult(null);
-    setDirtyCloseFlow(null);
-    setLaunchError(null);
-  }, [setOpenDocumentTabs, persistWorkspaceOpenTabs, setProject]);
-
-  const closeApplicationWindow = useCallback(async () => {
-    setDirtyCloseFlow(null);
-    if (typeof window === 'undefined') return;
-
-    try {
-      const { getCurrentWindow } = await import('@tauri-apps/api/window');
-      allowNativeWindowCloseRef.current = true;
-      await getCurrentWindow().destroy();
-    } catch (err: unknown) {
-      allowNativeWindowCloseRef.current = false;
-      setLaunchError(String(err));
-    }
-  }, []);
+  // Make project navigation a two-phase operation. Collect decisions without clearing records,
+  // then load off-screen and recheck the exact project and generations before committing.
 
   const completeDirtyCloseIntent = useCallback(
-    (intent: DirtyCloseIntent) => {
-      if (intent === 'project') {
-        void performCloseProject();
-        return;
-      }
-      if (intent === 'quit') {
-        void persistWorkspaceOpenTabs().then((persisted) => {
-          if (!persisted) return;
-          if (
-            latestTabs.current.some(
-              (tab) => tab.dirty && closeDecisions.current.get(tab.id) !== tab.generation,
-            )
-          ) {
-            setLaunchError('New edits were made during quit. Review them before quitting.');
-            return;
+    async (intent: DirtyCloseIntent, closingId?: string) => {
+      const epoch = transitionEpoch.current;
+      const current = () =>
+        epoch === transitionEpoch.current && useAppStore.getState().project === project;
+      const unresolved = () =>
+        latestTabs.current.some(
+          (tab) =>
+            (intent !== 'tab' || tab.id === closingId) &&
+            (tab.saving || (tab.dirty && closeDecisions.current.get(tab.id) !== tab.generation)),
+        );
+      const cleared: OpenDocumentTab[] = [];
+      pendingOpen.current = typeof intent === 'object' && intent.createName === undefined;
+      setFinishingClose(true);
+      try {
+        if (intent !== 'tab' && !(await persistWorkspaceOpenTabs())) return;
+        if (!current()) return;
+        const target =
+          typeof intent === 'object'
+            ? intent.createName !== undefined
+              ? await createProjectFromHome(intent.createName, intent.path)
+              : await openExistingProject(intent.path)
+            : null;
+        if (!current()) return;
+        const staged = target ? await loadProjectWorkspace(target.path) : null;
+        const windowApi = intent === 'quit' ? await import('@tauri-apps/api/window') : null;
+        if (!current()) return;
+        if (unresolved()) throw new Error('New edits were made. Review them before continuing.');
+        for (const tab of latestTabs.current) {
+          if (!tab.dirty || (intent === 'tab' && tab.id !== closingId)) continue;
+          // A later cleanup can take longer than the idle checkpoint delay. Stop this
+          // generation's timer before clearing it so the old session cannot recreate the draft.
+          timers.current?.remove(tab.id);
+          if (!(await clearCheckpoint(tab)))
+            throw new Error('Could not discard ' + tab.title + '.');
+          cleared.push(tab);
+          if (!current() || unresolved()) {
+            throw new Error('New edits were made. Review them before continuing.');
           }
-          void closeApplicationWindow();
-        });
+        }
+        if (intent === 'tab' && closingId) {
+          applyClosedDocumentTab(closingId, latestTabs.current);
+          return;
+        }
+        if (windowApi) {
+          allowNativeWindowCloseRef.current = true;
+          await windowApi.getCurrentWindow().destroy();
+          return;
+        }
+
+        const active = staged?.active ?? null;
+        const nextTabs = staged?.tabs ?? [];
+        const unavailable = staged?.unavailable ?? [];
+        const nextWorkspace = staged?.workspace ?? null;
+        // A healthy restored projection already exists on disk. Safe open leaves damaged state
+        // untouched until the author actually changes the tab list or selection.
+        persistedSession.current =
+          nextWorkspace?.tabs_initialized || nextWorkspace?.session_warning
+            ? projectTabSession(nextTabs, active?.id ?? null, unavailable)
+            : null;
+        setUnavailableTabs(unavailable);
+        setSessionWarning(nextWorkspace?.session_warning ?? null);
+        setSessionError(null);
+        setBatchReport([]);
+        setOpenDocumentTabs(nextTabs);
+        setWorkspace(
+          nextWorkspace && {
+            ...nextWorkspace,
+            active_story_id: active?.storyId ?? null,
+            active_document_id: active?.documentId ?? null,
+            active_tab_id: active?.id ?? null,
+          },
+        );
+        setWorkspaceGeneration((generation) => generation + 1);
+        setActiveDocumentTabId(active?.id ?? null);
+        setActiveDocument(active ? documentContentFromTab(active) : null);
+        setDocumentTitle(active?.title ?? '');
+        setDocumentContent(active?.content ?? '');
+        setDocumentDirty(false);
+        setSavingDocument(false);
+        setCreateDialogOpen(false);
+        setLaunchError(null);
+        // Reopening the same path creates a distinct session even when the desktop UUID matches.
+        setProject(target ? { ...target } : null);
+        void loadAppModelProfiles();
+        void loadRecentProjects();
+      } catch (error) {
+        if (!current()) return;
+        allowNativeWindowCloseRef.current = false;
+        // A failed native close or cleanup must leave even previously cleared drafts protected.
+        for (const tab of cleared) {
+          const latest = latestTabs.current.find((item) => item.id === tab.id);
+          if (latest?.dirty) await checkpointTab(latest);
+        }
+        if (!current()) return;
+        setLaunchError(String(error));
+        if (typeof intent === 'object' && /save_conflict|save journal/i.test(String(error))) {
+          setRescuePath(intent.path);
+        }
+      } finally {
+        if (epoch === transitionEpoch.current) {
+          pendingOpen.current = false;
+          setDirtyCloseFlow(null);
+          setFinishingClose(false);
+        }
       }
     },
-    [closeApplicationWindow, performCloseProject, persistWorkspaceOpenTabs],
+    [
+      applyClosedDocumentTab,
+      checkpointTab,
+      clearCheckpoint,
+      loadAppModelProfiles,
+      loadRecentProjects,
+      persistWorkspaceOpenTabs,
+      project,
+      setOpenDocumentTabs,
+      setProject,
+    ],
   );
 
   const beginDirtyCloseFlow = useCallback(
-    (intent: DirtyCloseIntent, tabIds: string[]) => {
-      closeDecisions.current.clear();
-      if (tabIds.length === 0) {
-        completeDirtyCloseIntent(intent);
+    (intent: DirtyCloseIntent, closingId?: string) => {
+      // Ordinary reads are supersedable. Never interrupt a creation, save, cleanup or quit.
+      const supersede =
+        pendingOpen.current &&
+        typeof intent === 'object' &&
+        intent.createName === undefined &&
+        !dirtyCloseFlow;
+      if (batchBusy.current || (finishingClose && !supersede) || dirtyCloseFlow) {
+        setLaunchError('Finish the current save or close request first.');
         return;
       }
-
-      const firstTab = openDocumentTabs.find((tab) => tab.id === tabIds[0]);
-      if (firstTab) focusOpenTab(firstTab);
+      transitionEpoch.current++;
+      if (supersede) {
+        pendingOpen.current = false;
+        setFinishingClose(false);
+      }
+      closeDecisions.current.clear();
       setLaunchError(null);
+      const pending = latestTabs.current.filter((tab) => intent !== 'tab' || tab.id === closingId);
+      if (
+        pending.some(
+          (tab) => tab.saving || savingTargets.current.has(JSON.stringify([project?.path, tab.id])),
+        )
+      ) {
+        setLaunchError('Wait for the current save to finish, then try again.');
+        return;
+      }
+      const tabIds = pending.filter((tab) => tab.dirty).map((tab) => tab.id);
+      if (!tabIds.length) {
+        void completeDirtyCloseIntent(intent, closingId);
+        return;
+      }
       setDirtyCloseFlow({ intent, tabIds, index: 0 });
     },
-    [completeDirtyCloseIntent, focusOpenTab, openDocumentTabs],
+    [completeDirtyCloseIntent, dirtyCloseFlow, finishingClose, project],
   );
 
-  const requestCloseProject = useCallback(() => {
-    beginDirtyCloseFlow(
-      'project',
-      openDocumentTabs.filter((tab) => tab.dirty).map((tab) => tab.id),
-    );
-  }, [beginDirtyCloseFlow, openDocumentTabs]);
-
-  const requestQuitApplication = useCallback(() => {
-    beginDirtyCloseFlow(
-      'quit',
-      openDocumentTabs.filter((tab) => tab.dirty).map((tab) => tab.id),
-    );
-  }, [beginDirtyCloseFlow, openDocumentTabs]);
-
+  const requestCloseProject = useCallback(
+    () => beginDirtyCloseFlow('project'),
+    [beginDirtyCloseFlow],
+  );
+  const requestQuitApplication = useCallback(
+    () => beginDirtyCloseFlow('quit'),
+    [beginDirtyCloseFlow],
+  );
   const closeDocumentTab = useCallback(
-    (tabId: string) => {
-      const tab = openDocumentTabs.find((candidate) => candidate.id === tabId);
-      if (!tab) return;
-      if (tab.dirty) {
-        beginDirtyCloseFlow('tab', [tabId]);
-        return;
-      }
+    (tabId: string) => beginDirtyCloseFlow('tab', tabId),
+    [beginDirtyCloseFlow],
+  );
+  const openProjectAtPath = useCallback(
+    (path: string) => beginDirtyCloseFlow({ path }),
+    [beginDirtyCloseFlow],
+  );
 
-      applyClosedDocumentTab(tabId);
+  // Ignore a delayed folder picker if another project was already opened or closed.
+  const chooseProjectFolder = useCallback(
+    async (createName?: string) => {
+      const epoch = transitionEpoch.current;
+      try {
+        const selected = await open({ directory: true, multiple: false });
+        if (epoch !== transitionEpoch.current || !selected || typeof selected !== 'string') return;
+        beginDirtyCloseFlow({ path: selected, createName });
+      } catch (error) {
+        if (epoch === transitionEpoch.current) setLaunchError(String(error));
+      }
     },
-    [applyClosedDocumentTab, beginDirtyCloseFlow, openDocumentTabs],
+    [beginDirtyCloseFlow],
+  );
+  const openProject = useCallback(() => chooseProjectFolder(), [chooseProjectFolder]);
+  const createProject = useCallback(
+    (name: string) => chooseProjectFolder(name.trim()),
+    [chooseProjectFolder],
   );
 
   const advanceDirtyCloseFlow = useCallback(
@@ -1909,7 +2142,6 @@ function App() {
           (tab) => tab.dirty && closeDecisions.current.get(tab.id) !== tab.generation,
         );
         if (changed.length) {
-          focusOpenTab(changed[0]);
           setDirtyCloseFlow({
             intent: flow.intent,
             tabIds: changed.map((tab) => tab.id),
@@ -1917,56 +2149,36 @@ function App() {
           });
           return;
         }
-        setDirtyCloseFlow(null);
-        completeDirtyCloseIntent(flow.intent);
+        void completeDirtyCloseIntent(flow.intent);
         return;
       }
-
-      const nextTab = openDocumentTabs.find((tab) => tab.id === flow.tabIds[nextIndex]);
-      if (nextTab) focusOpenTab(nextTab);
       setDirtyCloseFlow({ ...flow, index: nextIndex });
     },
-    [completeDirtyCloseIntent, focusOpenTab, openDocumentTabs],
+    [completeDirtyCloseIntent],
   );
 
   const cancelDirtyCloseFlow = useCallback(() => {
+    transitionEpoch.current++;
+    closeDecisions.current.clear();
     setDirtyCloseFlow(null);
   }, []);
 
   const discardDirtyCloseCurrentDocument = useCallback(() => {
-    if (
-      !dirtyCloseFlow ||
-      !dirtyCloseCurrentTabId ||
-      !dirtyCloseCurrentTab ||
-      dirtyCloseCurrentTab.saving
-    )
-      return;
-    closeDecisions.current.set(dirtyCloseCurrentTabId, dirtyCloseCurrentTab.generation);
-    if (project && dirtyCloseCurrentTab.diskVersion) {
-      void recoverEditorDraft(project.path, 'clear', dirtyCloseCurrentTab).catch((error: unknown) =>
-        setLaunchError(String(error)),
-      );
-    }
+    if (!dirtyCloseFlow || !dirtyCloseCurrentTab || dirtyCloseCurrentTab.saving) return;
+    closeDecisions.current.set(dirtyCloseCurrentTab.id, dirtyCloseCurrentTab.generation);
     if (dirtyCloseFlow.intent === 'tab') {
-      applyClosedDocumentTab(dirtyCloseCurrentTabId);
+      void completeDirtyCloseIntent('tab', dirtyCloseCurrentTab.id);
       return;
     }
-
     advanceDirtyCloseFlow(dirtyCloseFlow);
-  }, [
-    advanceDirtyCloseFlow,
-    applyClosedDocumentTab,
-    dirtyCloseCurrentTabId,
-    dirtyCloseCurrentTab,
-    dirtyCloseFlow,
-    project,
-  ]);
+  }, [advanceDirtyCloseFlow, completeDirtyCloseIntent, dirtyCloseCurrentTab, dirtyCloseFlow]);
 
   const saveDirtyCloseCurrentDocument = useCallback(async () => {
     if (!dirtyCloseFlow || !dirtyCloseCurrentTab) return;
 
+    const epoch = transitionEpoch.current;
     const savedInput = await saveOpenDocumentTab(dirtyCloseCurrentTab, true);
-    if (!savedInput) return;
+    if (!savedInput || transitionEpoch.current !== epoch) return;
     const acknowledged = latestTabs.current.find((tab) => tab.id === dirtyCloseCurrentTab.id);
     if (!acknowledged || acknowledged.dirty || acknowledged.saving) return;
     closeDecisions.current.set(acknowledged.id, acknowledged.generation);
@@ -2000,20 +2212,35 @@ function App() {
     }
 
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     void import('@tauri-apps/api/window')
       .then(async ({ getCurrentWindow }) => {
+        if (disposed) return;
         unlisten = await getCurrentWindow().onCloseRequested((event) => {
           if (allowNativeWindowCloseRef.current) return;
           event.preventDefault();
           requestQuitRef.current();
         });
+        if (disposed) unlisten();
       })
       .catch((err: unknown) => setLaunchError(String(err)));
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, []);
+
+  const rescueDialog = rescuePath && (
+    <PendingSaveRescue
+      projectPath={rescuePath}
+      onDismiss={() => setRescuePath(null)}
+      onOpenCopy={(path) => {
+        setRescuePath(null);
+        openProjectAtPath(path);
+      }}
+    />
+  );
 
   if (!project) {
     return (
@@ -2041,6 +2268,7 @@ function App() {
           onClose={() => setCreateDialogOpen(false)}
           onCreate={createProject}
         />
+        {rescueDialog}
         <FeedbackCenter error={launchError} />
       </AppShell>
     );
@@ -2049,6 +2277,7 @@ function App() {
   return (
     <AppShell>
       <WorkspaceView
+        key={workspaceGeneration}
         project={project}
         workspace={workspace}
         activeDocument={displayedActiveDocument}
@@ -2064,6 +2293,7 @@ function App() {
         onDocumentChange={updateDocumentContent}
         onEditorHistoryDepthChange={updateEditorHistoryDepth}
         onSaveDocument={saveActiveDocument}
+        recoveryStatus={recoveryStatus}
         onSaveAllDocuments={saveAllOpenDocuments}
         onCreateStory={createProjectStory}
         onUpdateStoryMetadata={updateProjectStoryMetadata}
@@ -2107,13 +2337,17 @@ function App() {
         onEntityLinksSaved={synchronizeEntityLinks}
         onWorldMemorySaved={synchronizeWorldEntry}
         onCloseDocumentTab={closeDocumentTab}
-        onImportExportWorkspaceChange={setWorkspace}
+        onImportExportWorkspaceChange={(next: ProjectWorkspace) => {
+          if (useAppStore.getState().project === project) setWorkspace(next);
+        }}
         onOpenProject={openProject}
         onOpenRecentProject={openProjectAtPath}
         onRemoveRecentProject={removeRecentProjectFromHome}
         onCloseProject={requestCloseProject}
         onQuit={requestQuitApplication}
       />
+      {rescueDialog}
+      {!dirtyCloseFlow && !rescueDialog && recoveryDialog}
       {dirtyCloseFlow && dirtyCloseCurrentTab && (
         <DirtyDocumentCloseDialog
           title={dirtyCloseCurrentTab.title}
@@ -2122,7 +2356,9 @@ function App() {
               ? 'Quit StoryWriter?'
               : dirtyCloseFlow.intent === 'project'
                 ? 'Close project?'
-                : 'Close document?'
+                : dirtyCloseFlow.intent === 'tab'
+                  ? 'Close document?'
+                  : 'Switch projects?'
           }
           progressLabel={
             dirtyCloseFlow.tabIds.length > 1
@@ -2130,7 +2366,7 @@ function App() {
               : null
           }
           prompt={`Save changes to "${dirtyCloseCurrentTab.title}" before ${dirtyCloseFlow.intent === 'quit' ? 'quitting' : 'closing'}?`}
-          saving={dirtyCloseCurrentTab.saving}
+          saving={dirtyCloseCurrentTab.saving || finishingClose}
           discardLabel={
             dirtyCloseFlow.intent === 'tab' ||
             dirtyCloseFlow.index === dirtyCloseFlow.tabIds.length - 1
@@ -2151,7 +2387,77 @@ function App() {
           onSaveAndClose={saveDirtyCloseCurrentDocument}
         />
       )}
-      <FeedbackCenter error={launchError} />
+      {(launchError ||
+        sessionWarning ||
+        sessionError ||
+        unavailableTabs.length > 0 ||
+        batchReport.length > 0) && (
+        <div
+          className={launchError ? 'feedback-center error' : 'feedback-center'}
+          style={{ maxHeight: '38vh', overflow: 'auto' }}
+        >
+          {launchError && <div role="alert">{launchError}</div>}
+          {sessionError && (
+            <div role="alert">
+              Could not save open tabs. {sessionError}{' '}
+              <button className="btn" onClick={() => void persistWorkspaceOpenTabs()}>
+                Retry saving tabs
+              </button>
+            </div>
+          )}
+          {sessionWarning && (
+            <div role="status">
+              {sessionWarning}{' '}
+              <button className="btn" onClick={() => setSessionWarning(null)}>
+                Dismiss notice
+              </button>
+            </div>
+          )}
+          {unavailableTabs.map((item) => (
+            <p key={item.tab.id}>
+              Tab unavailable. {item.reason}{' '}
+              <button className="btn" onClick={() => void retrySessionTab(item)}>
+                Retry {item.tab.id}
+              </button>
+            </p>
+          ))}
+          {batchReport.length > 0 && (
+            <section aria-label="Save All results" role="status">
+              <strong>Save All results</strong>
+              <ul>
+                {batchReport.map((result) => (
+                  <li key={result.id}>
+                    <span>
+                      {result.title} — {result.status}
+                    </span>
+                    {openDocumentTabs.some((tab) => tab.id === result.id && tab.dirty) && (
+                      <button
+                        className="btn"
+                        title={result.id}
+                        onClick={() => {
+                          const tab = latestTabs.current.find((open) => open.id === result.id);
+                          if (tab) focusOpenTab(tab);
+                        }}
+                      >
+                        Review {result.title}
+                      </button>
+                    )}
+                    {result.reason && <div>{result.reason}</div>}
+                  </li>
+                ))}
+              </ul>
+              {dirtyDocumentCount > 0 && (
+                <button className="btn" onClick={() => void saveAllOpenDocuments()}>
+                  Retry unsaved documents
+                </button>
+              )}{' '}
+              <button className="btn" onClick={() => setBatchReport([])}>
+                Dismiss results
+              </button>
+            </section>
+          )}
+        </div>
+      )}
     </AppShell>
   );
 }

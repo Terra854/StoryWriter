@@ -14,6 +14,7 @@ fn attribution_service_counts_all_known_sources() {
         project_lifecycle::create_project(parent.path(), "Attribution Service").expect("create");
     for (source, summary) in [
         ("manual", "Saved manuscript document"),
+        ("autosave", "Automatic milestone"),
         ("ai_assisted", "Accepted AI edit"),
         ("restored", "Before restoring revision"),
         ("imported", "Imported markdown"),
@@ -43,5 +44,6 @@ fn attribution_service_counts_all_known_sources() {
     assert_eq!(response.restored_count, 1);
     assert_eq!(response.imported_count, 1);
     assert_eq!(response.system_count, 1);
-    assert_eq!(response.counts.len(), 5);
+    assert_eq!(response.counts.len(), 6);
+    assert!(response.counts.iter().any(|count| count.source == "autosave" && count.count == 1));
 }

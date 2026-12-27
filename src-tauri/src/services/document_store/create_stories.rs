@@ -5,10 +5,14 @@ use std::path::Path;
 
 use time::OffsetDateTime;
 
+use super::{
+    retired::is_retired,
+    structural::{self, ensure_folder, occupied, pretty},
+};
 use crate::models::document_store_create_stories::{CreateStoryRequest, CreateStoryResponse};
 use crate::models::manuscript_document::ManuscriptDocument;
 use crate::models::story::Story;
-use crate::services::project_store::manifest_repository::{read_manifest, write_manifest};
+use crate::services::project_store::atomic_write::SaveTransaction;
 use crate::services::project_store::project_lifecycle::{read_document, read_workspace};
 
 /// Implements the create story operation for Create stories.
@@ -19,9 +23,11 @@ pub fn create_story(request: CreateStoryRequest) -> Result<CreateStoryResponse, 
         return Err("Story title is required.".to_string());
     }
 
-    let mut manifest = read_manifest(project_root)?;
+    let mut tx = SaveTransaction::begin(project_root)?;
+    let (mut manifest, raw) = structural::manifest(project_root)?;
     let workspace_before = read_workspace(project_root)?;
-    let story_id = unique_story_id(project_root, name);
+    ensure_folder(project_root, Path::new("stories"))?;
+    let story_id = unique_story_id(project_root, name)?;
     let document_id = "chapter-1".to_string();
     let display_order =
         workspace_before.stories.iter().map(|story| story.display_order).max().unwrap_or(0) + 1;
@@ -40,9 +46,11 @@ pub fn create_story(request: CreateStoryRequest) -> Result<CreateStoryResponse, 
 
     let story_root = project_root.join("stories").join(&story_id);
     let manuscript_root = story_root.join("manuscript");
-    fs::create_dir_all(&manuscript_root).map_err(|error| error.to_string())?;
-    write_json_file(story_root.join("story.json"), &story)?;
-    write_if_missing(story_root.join("outline.json"), "[]\n")?;
+    // Reserve the story directory exclusively. Never adopt an orphaned tree.
+    fs::create_dir(&story_root).map_err(|e| e.to_string())?;
+    ensure_folder(project_root, &Path::new("stories").join(&story_id).join("manuscript"))?;
+    tx.stage(&story_root.join("story.json"), None, pretty(&story)?)?;
+    tx.stage(&story_root.join("outline.json"), None, "[]\n".into())?;
 
     let content_path = format!("stories/{story_id}/manuscript/{document_id}.md");
     let metadata_path = format!("stories/{story_id}/manuscript/{document_id}.json");
@@ -63,13 +71,14 @@ pub fn create_story(request: CreateStoryRequest) -> Result<CreateStoryResponse, 
         updated_at: now.clone(),
         last_saved_at: None,
     };
-    fs::write(project_root.join(content_path), "").map_err(|error| error.to_string())?;
-    write_json_file(manuscript_root.join(format!("{document_id}.json")), &document)?;
+    tx.stage(&project_root.join(content_path), None, String::new())?;
+    tx.stage(&manuscript_root.join(format!("{document_id}.json")), None, pretty(&document)?)?;
 
     manifest.active_story_id = Some(story_id.clone());
     manifest.active_document_id = Some(document_id.clone());
     manifest.updated_at = now;
-    write_manifest(project_root, &manifest)?;
+    structural::stage_manifest(&mut tx, project_root, raw, &manifest)?;
+    tx.commit()?;
 
     let workspace = read_workspace(project_root)?;
     let active_document = read_document(project_root, &story_id, &document_id)?;
@@ -78,15 +87,18 @@ pub fn create_story(request: CreateStoryRequest) -> Result<CreateStoryResponse, 
 }
 
 /// Implements the unique story id operation for Create stories.
-fn unique_story_id(project_root: &Path, name: &str) -> String {
+fn unique_story_id(project_root: &Path, name: &str) -> Result<String, String> {
     let base = slugify(name);
     let mut candidate = format!("story-{base}");
     let mut suffix = 2;
-    while project_root.join("stories").join(&candidate).exists() {
+    while occupied(&project_root.join("stories").join(&candidate))?
+        || is_retired(project_root, "story", None, &candidate)?
+        || is_retired(project_root, "manuscript", Some(&candidate), "chapter-1")?
+    {
         candidate = format!("story-{base}-{suffix}");
         suffix += 1;
     }
-    candidate
+    Ok(candidate)
 }
 
 /// Implements the slugify operation for Create stories.
@@ -115,19 +127,4 @@ fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
-}
-
-/// Implements the write json file operation for Create stories.
-fn write_json_file<T: serde::Serialize>(path: impl AsRef<Path>, value: &T) -> Result<(), String> {
-    let contents = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(path, format!("{contents}\n")).map_err(|error| error.to_string())
-}
-
-/// Implements the write if missing operation for Create stories.
-fn write_if_missing(path: impl AsRef<Path>, contents: &str) -> Result<(), String> {
-    let path = path.as_ref();
-    if path.exists() {
-        return Ok(());
-    }
-    fs::write(path, contents).map_err(|error| error.to_string())
 }

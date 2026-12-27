@@ -1,22 +1,19 @@
 // Implements manuscript and document-store behavior for Delete documents. Service functions
 // own validation and workspace updates behind thin Tauri commands.
-use std::fs;
+use crate::services::document_store::trash::{select_survivor, Deletion};
 use std::path::Path;
 
 use crate::models::document_store_delete_documents::{
     DeleteDocumentRequest, DeleteDocumentResponse,
 };
-use crate::services::project_store::manifest_repository::{read_manifest, write_manifest};
-use crate::services::project_store::path_safety::join_project_path;
-use crate::services::project_store::project_lifecycle::{
-    now_rfc3339, read_workspace, read_workspace_state, write_workspace_state,
-};
+use crate::services::project_store::project_lifecycle::{now_rfc3339, read_workspace};
 use crate::services::project_store::workspace_state::WorkspaceStateTab;
 
-/// Implements the delete document operation for Delete documents.
+/// Archive the chapter and repair only the tabs belonging to its qualified owner.
 pub fn delete_document(request: DeleteDocumentRequest) -> Result<DeleteDocumentResponse, String> {
     let root = Path::new(&request.project_path);
-    let mut manifest = read_manifest(root)?;
+    let deletion = Deletion::begin(root)?;
+    let mut manifest = deletion.manifest()?;
     let workspace_before = read_workspace(root)?;
     let story_id = request.story_id.trim();
     let document_id = request.document_id.trim();
@@ -30,35 +27,17 @@ pub fn delete_document(request: DeleteDocumentRequest) -> Result<DeleteDocumentR
         .find(|candidate| candidate.story_id == story_id && candidate.id == document_id)
         .ok_or_else(|| "Document was not found.".to_string())?;
 
-    remove_if_exists(join_project_path(root, &document.content_path)?)?;
-    remove_if_exists(join_project_path(root, &document.metadata_path)?)?;
-
     let deleted_tab_id = format!("{story_id}:{document_id}");
     let manifest_active_was_deleted = manifest.active_story_id.as_deref() == Some(story_id)
         && manifest.active_document_id.as_deref() == Some(document_id);
-    let mut state = read_workspace_state(root)?;
+    let mut state = deletion.session()?;
     let state_active_was_deleted = state.active_tab_id.as_deref() == Some(deleted_tab_id.as_str());
-    state.open_tabs.retain(|tab| !(tab.story_id == story_id && tab.document_id == document_id));
-    if state_active_was_deleted {
-        state.active_tab_id = None;
-    }
-    state.active_tab_id = state.active_tab_id.filter(|active| {
-        state.open_tabs.iter().any(|tab| tab_id(tab).as_deref() == Some(active.as_str()))
+    state.open_tabs.retain(|tab| {
+        !(tab.kind == "manuscript" && tab.story_id == story_id && tab.document_id == document_id)
     });
-
-    if let Some(active_tab_id) = state.active_tab_id.as_deref() {
-        if let Some(tab) =
-            state.open_tabs.iter().find(|tab| tab_id(tab).as_deref() == Some(active_tab_id))
-        {
-            if tab.kind == "manuscript" {
-                manifest.active_story_id = Some(tab.story_id.clone());
-                manifest.active_document_id = Some(tab.document_id.clone());
-            } else {
-                manifest.active_story_id = None;
-                manifest.active_document_id = None;
-            }
-        }
-    } else if manifest_active_was_deleted || state_active_was_deleted {
+    if !select_survivor(&mut manifest, &mut state)
+        && (manifest_active_was_deleted || state_active_was_deleted)
+    {
         let fallback = workspace_before
             .documents
             .iter()
@@ -90,25 +69,14 @@ pub fn delete_document(request: DeleteDocumentRequest) -> Result<DeleteDocumentR
     }
 
     manifest.updated_at = now_rfc3339();
-    write_workspace_state(root, &state)?;
-    write_manifest(root, &manifest)?;
+    deletion.remove(
+        "manuscript",
+        Some(story_id),
+        document_id,
+        &document.title,
+        &manifest,
+        &state,
+    )?;
 
     Ok(DeleteDocumentResponse { workspace: read_workspace(root)? })
-}
-
-/// Implements the remove if exists operation for Delete documents.
-fn remove_if_exists(path: impl AsRef<Path>) -> Result<(), String> {
-    let path = path.as_ref();
-    if path.exists() {
-        fs::remove_file(path).map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-/// Implements the tab id operation for Delete documents.
-fn tab_id(tab: &WorkspaceStateTab) -> Option<String> {
-    if tab.kind == "world_entry" {
-        return tab.entry_id.as_deref().map(|entry_id| format!("world-entry:{entry_id}"));
-    }
-    Some(format!("{}:{}", tab.story_id, tab.document_id))
 }

@@ -244,6 +244,15 @@ pub(crate) async fn single_reference_attempt(
     }
 }
 
+/// Synthetic replay is isolated from the developer's personal profile. An explicitly
+/// isolated settings directory still exercises the same privacy gate as desktop requests.
+fn permit_dispatch() -> Result<(), String> {
+    if OFFLINE.try_with(|_| ()).is_ok() && std::env::var_os("STORYWRITER_APP_DATA_DIR").is_none() {
+        return Ok(());
+    }
+    crate::services::settings::require_model_access()
+}
+
 /// The caller may request a dispatch receipt to distinguish preflight from a failed send.
 async fn exchange_once(
     profile: &ModelProfile,
@@ -252,6 +261,7 @@ async fn exchange_once(
     limit: Duration,
     sent: Option<&mut bool>,
 ) -> Result<Exchange, String> {
+    permit_dispatch()?;
     let stage = PHASE.try_with(Clone::clone).unwrap_or_else(|_| ("completion".into(), None));
     if let Ok(events) = OFFLINE.try_with(|source| -> Result<Vec<ProviderEvent>, String> {
         let ordinal = source.ordinal.fetch_add(1, Ordering::SeqCst) + 1;
@@ -290,6 +300,8 @@ async fn exchange_once(
     if let Some(run) = operations::current() {
         run.admit()?;
     }
+    // Recheck after constructing the request. A policy change must stop all later attempts.
+    crate::services::settings::require_model_access()?;
     if let Some(receipt) = sent {
         *receipt = true;
     }
@@ -605,11 +617,13 @@ pub async fn fetch_openai_models_with_timeout(
     timeout_message: &str,
 ) -> Result<String, String> {
     validate_profile(profile)?;
+    permit_dispatch()?;
     if OFFLINE.try_with(|_| ()).is_ok() {
         return Err("network_denied".into());
     }
     let request = authenticate(client()?.get(models_url(&profile.model_service_address)), profile);
     tokio::time::timeout(request_timeout, async {
+        crate::services::settings::require_model_access()?;
         let response = request.send().await.map_err(|_| {
             "Model profile test failed. Check the selected destination and connection."
         })?;

@@ -1,0 +1,41 @@
+/* Keep restore controls visible while long titles and removal histories scroll. */
+.deleted-work {
+  margin: auto;
+  padding: 0;
+  max-height: 90vh;
+  max-width: 94vw;
+  color: var(--text-hi);
+}
+.deleted-work::backdrop {
+  background: rgba(8, 9, 12, 0.6);
+  backdrop-filter: blur(3px);
+}
+.deleted-work .modal-body {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-y: auto;
+}
+.deleted-work p {
+  margin: 0;
+  color: var(--text-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.deleted-work [role='alert'] {
+  color: var(--accent);
+}
+.deleted-work ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 48vh;
+  overflow: auto;
+}
+.deleted-work li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--border);
+}

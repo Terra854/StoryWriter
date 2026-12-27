@@ -11,7 +11,29 @@ You can write, search, review world facts, restore history and export a project 
 5. Save individual documents or use save-all.
 6. Close a project or quit only after resolving dirty-document prompts.
 
-Recent-project cards and continue-writing flows should always point to real local project data.
+When you switch projects, StoryWriter asks about unsaved work, including background tabs. **Cancel** keeps the current project open. A failed replacement leaves the current workspace available. If a tab is unavailable, restore the missing file or resolve the access problem and use **Retry**.
+
+## Saving and recovering work
+
+Choose **Settings → General → Autosave**. **After delay** saves after one idle second. **On focus change** saves when you leave the editor. **Off** and **Manual** both require an explicit save. All modes keep private crash recovery active.
+
+**Draft protected** means the current edit has a private copy on this device. **Saved** means the project has acknowledged the write. A sudden exit can still lose typing since the last successful checkpoint. If a checkpoint fails, use the retry control or save immediately. **Save all** checkpoints dirty tabs before writing them in order. If a write fails, review the per-tab results and retry unsaved documents.
+
+After an interruption, compare the saved text with the private draft. Check the original folder, especially after moving a project or opening a restored backup. **Restore draft** opens the text for review. Save deliberately or continue editing to resume normal autosave. **Review later** keeps the copy available. **Save separate copy…** writes the draft body to a new Markdown file. **Discard recovery copy** removes that private copy.
+
+When another program changes a file, **Compare with disk** shows the external version beside your draft. To keep both, save a separate copy first. **Discard edits and reload** replaces the open draft with the reviewed disk text. If you need to merge, open the copy separately and bring the wanted passages into the current version.
+
+## Deletion, history and independent copies
+
+Save or explicitly discard edits before deleting their owner. Use **Story → Restore deleted work…** to recover a saved chapter, story or world entry. Restore the parent story before a separately removed chapter. Resolve any occupied destination first. Deletion retains a project-local copy and is unsuitable for permanently erasing sensitive material.
+
+In history, a manuscript revision restores text through a reviewable diff and keeps the current title. Older unverified snapshots deserve extra scrutiny. If the history index is damaged, inspect the reported lines and choose **Preserve original and repair history** to retain the old index and keep usable records available. If an interrupted save blocks opening, **Create rescue copy** preserves files separately for inspection. It cannot reconstruct independently damaged files.
+
+Save all wanted changes before **File → Back up or restore…**. Pick an independent location you trust. To recover without the original project, use **File → Restore project backup…** on Home. Choose a new folder and open it after verification. See [what a backup includes](project-format.md#independent-local-backups). Backups are manual and readable by anyone with access to the folder.
+
+## Privacy and preferences
+
+Application preferences apply across projects. Wait for the save acknowledgement before relying on a change. If a write fails, retry or discard the pending change. **Settings → Privacy → Local-only mode** blocks new model requests and connection checks, including local servers. It does not withdraw requests already sent. An unreadable privacy setting blocks new requests until it can be validated.
 
 ## Manuscript Editing
 

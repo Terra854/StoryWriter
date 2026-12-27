@@ -1,0 +1,74 @@
+/* Keep recovery readable at narrow widths and within the existing workspace palette. */
+.draft-review {
+  width: min(870px, 92vw);
+  max-height: 90vh;
+  color: var(--text-hi);
+  background: var(--chrome-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 22px;
+  font: 14px/1.5 var(--ui-font);
+  margin: auto;
+}
+.draft-review::backdrop {
+  background: #080a10aa;
+}
+.draft-review p {
+  color: var(--text-md);
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.draft-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 12px;
+}
+.draft-columns label {
+  overflow-wrap: anywhere;
+}
+.draft-review textarea {
+  margin-top: 6px;
+  display: block;
+  resize: vertical;
+  width: 100%;
+  height: min(36vh, 380px);
+  padding: 12px;
+  border-radius: 6px;
+  color: var(--paper-ink);
+  background: var(--paper-bg);
+  font: 16px/1.55 var(--prose-font);
+}
+.draft-review footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.draft-review button {
+  color: var(--text-hi);
+  background: var(--chrome-4);
+  padding: 7px 12px;
+  border-radius: 6px;
+}
+.draft-review button.primary {
+  background: var(--accent);
+  color: var(--chrome-0);
+}
+.draft-review button:disabled {
+  opacity: 0.55;
+}
+.draft-review :focus-visible,
+.draft-state:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.draft-state {
+  color: var(--text-md);
+  font: 11px var(--ui-font);
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+  cursor: pointer;
+}
+.draft-state.attention {
+  color: var(--accent);
+}

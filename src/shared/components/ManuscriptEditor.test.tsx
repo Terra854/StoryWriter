@@ -516,3 +516,13 @@ it('projects CRLF evidence to editor lines and rejects a repeated phrase with ch
   );
   expect(stale).toHaveBeenCalledOnce();
 });
+
+/** The editor normalizes positions but must retain the author's separators and trailing spaces. */
+it('keeps mixed line endings around a Unicode edit and uses the original convention for new lines', () => {
+  const onChange = vi.fn();
+  const value = 'A😀\r\nB  \nC\r\n';
+  render(<ManuscriptEditor documentKey="line-endings" value={value} onChange={onChange} />);
+  const view = EditorView.findFromDOM(document.querySelector('.cm-content')!)!;
+  view.dispatch({ changes: { from: 3, insert: '!\nMore' } });
+  expect(onChange).toHaveBeenLastCalledWith('A😀!\r\nMore\r\nB  \nC\r\n');
+});

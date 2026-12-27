@@ -43,6 +43,7 @@ export function revisionTargetFromDocument(
  * Performs the revision Source Label operation used by the Revision history workflow.
  */
 export function revisionSourceLabel(source: string): string {
+  if (source === 'autosave') return 'Autosave';
   if (source === 'ai_assisted') return 'AI';
   if (source === 'restored') return 'restore';
   if (source === 'imported') return 'import';
@@ -88,11 +89,13 @@ export function revisionPreviewTitle(revision: RevisionRecord | null | undefined
 export function revisionAttributionFromRevisions(
   revisions: RevisionRecord[],
 ): RevisionAttributionResult {
-  const counts = ['manual', 'ai_assisted', 'restored', 'imported', 'system'].map((source) => ({
-    source,
-    label: revisionSourceLabel(source),
-    count: revisions.filter((revision) => revision.source === source).length,
-  })) satisfies RevisionSourceCount[];
+  const counts = ['manual', 'autosave', 'ai_assisted', 'restored', 'imported', 'system'].map(
+    (source) => ({
+      source,
+      label: revisionSourceLabel(source),
+      count: revisions.filter((revision) => revision.source === source).length,
+    }),
+  ) satisfies RevisionSourceCount[];
   const countFor = (source: string) => counts.find((count) => count.source === source)?.count ?? 0;
 
   return {

@@ -126,9 +126,36 @@ pub fn save_workspace_open_tabs(
     )
 }
 
-/// Handles the save project document Tauri command by validating inputs and delegating to
-/// backend services.
-#[tauri::command]
+/// Every exposed save path must present the exact version that was reviewed in the editor.
+pub(crate) fn reviewed_write_version(expected: Option<&str>) -> Result<&str, String> {
+    expected.filter(|value| !value.trim().is_empty()).ok_or_else(|| {
+        "save_conflict: Refresh the document and review its current version before writing.".into()
+    })
+}
+
+/// Keep the legacy wire name but require the same precondition as the primary manuscript editor.
+#[tauri::command(rename = "save_project_document")]
+pub fn save_project_document_checked(
+    path: String,
+    story_id: String,
+    document_id: String,
+    content: String,
+    expected_disk_version: Option<String>,
+) -> Result<ProjectDocumentContent, String> {
+    let expected = reviewed_write_version(expected_disk_version.as_deref())?;
+    crate::services::project_store::project_lifecycle::save_versioned_document(
+        path,
+        &story_id,
+        &document_id,
+        &content,
+        None,
+        "manual",
+        "Saved manuscript document",
+        Some(expected),
+    )
+}
+
+/// Compatibility helper for in-process callers only. It is deliberately not registered with Tauri.
 pub fn save_project_document(
     path: String,
     story_id: String,

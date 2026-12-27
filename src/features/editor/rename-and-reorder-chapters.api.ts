@@ -9,7 +9,10 @@ import type {
   WorkspaceDocument,
 } from '../workspace/projectWorkspace.types';
 
+import { readProjectDocument } from '../workspace/projectWorkspace.api';
+import type { OpenDocumentTab } from './multiple-document-tabs.types';
 import type {
+  ChapterVersionChange,
   RenameChapterInput,
   RenameChapterResult,
   ReorderChaptersInput,
@@ -23,6 +26,7 @@ import type {
 interface RenameChapterResponse {
   document: WorkspaceDocument;
   workspace: ProjectWorkspace;
+  versions: ChapterVersionChange[];
   active_document: ProjectDocumentContent | null;
 }
 
@@ -33,14 +37,18 @@ interface RenameChapterResponse {
 interface ReorderChaptersResponse {
   documents: WorkspaceDocument[];
   workspace: ProjectWorkspace;
+  versions: ChapterVersionChange[];
 }
 
 /** Calls the backend command that performs the rename chapter workflow. */
 export async function renameChapter(
   projectPath: string,
   input: RenameChapterInput,
+  workspace: ProjectWorkspace,
+  tabs: OpenDocumentTab[],
 ): Promise<RenameChapterResult> {
   const response = await invokeCommand<RenameChapterResponse>('rename_chapter', {
+    guards: [await chapterGuard(projectPath, workspace, tabs, input.storyId, input.documentId)],
     request: {
       project_path: projectPath,
       story_id: input.storyId,
@@ -52,6 +60,7 @@ export async function renameChapter(
   return {
     document: response.document,
     workspace: response.workspace,
+    versions: response.versions,
     activeDocument: response.active_document,
   };
 }
@@ -60,8 +69,15 @@ export async function renameChapter(
 export async function reorderChapters(
   projectPath: string,
   input: ReorderChaptersInput,
+  workspace: ProjectWorkspace,
+  tabs: OpenDocumentTab[],
 ): Promise<ReorderChaptersResult> {
   const response = await invokeCommand<ReorderChaptersResponse>('reorder_chapters', {
+    guards: await Promise.all(
+      input.orderedDocumentIds.map((id) =>
+        chapterGuard(projectPath, workspace, tabs, input.storyId, id),
+      ),
+    ),
     request: {
       project_path: projectPath,
       story_id: input.storyId,
@@ -72,5 +88,39 @@ export async function reorderChapters(
   return {
     documents: response.documents,
     workspace: response.workspace,
+    versions: response.versions,
+  };
+}
+
+/** Open tabs must use their saved baseline, including when inactive or dirty. A closed
+ * chapter contributes both the tree row the author saw and an exact disk snapshot.
+ */
+async function chapterGuard(
+  projectPath: string,
+  workspace: ProjectWorkspace,
+  tabs: OpenDocumentTab[],
+  storyId: string,
+  documentId: string,
+) {
+  const tab = tabs.find(
+    (t) => t.kind === 'manuscript' && t.storyId === storyId && t.documentId === documentId,
+  );
+  const reviewed = workspace.documents.find(
+    (row) => row.story_id === storyId && row.id === documentId,
+  );
+  if (!reviewed) throw new Error('Refresh the chapter list before editing.');
+  let version = tab?.diskVersion;
+  if (!tab) {
+    const current = await readProjectDocument(projectPath, storyId, documentId);
+    if (current.story_id !== storyId || current.document_id !== documentId)
+      throw new Error('Unexpected chapter identity.');
+    version = current.disk_version;
+  }
+  if (!version) throw new Error('Reopen the chapter to check its saved version before editing.');
+  return {
+    story_id: storyId,
+    document_id: documentId,
+    disk_version: version,
+    reviewed: tab ? null : reviewed,
   };
 }

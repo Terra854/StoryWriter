@@ -2,7 +2,7 @@
  * Renders the Revision history interface for the revisions feature. Components here translate
  * props and store state into author-facing controls.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { formatRecoverableError } from '../workspace/error-recovery.store';
 import { workspaceEmptyState } from '../workspace/empty-states.store';
@@ -11,6 +11,7 @@ import {
   listRevisions,
   previewRevision,
   restoreRevision,
+  repairRevisionHistory,
   summarizeRevisionAttribution,
 } from './revision-history.api';
 import {
@@ -58,6 +59,11 @@ export function RevisionHistoryView({
 }: RevisionHistoryViewProps) {
   const [worldPreview, setWorldPreview] = useState<PreviewRevisionResult | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [damaged, setDamaged] = useState<{ lines: number[]; version: string } | null>(null);
+  const [archive, setArchive] = useState<{ projectPath: string; path: string } | null>(null);
+  const [repairing, setRepairing] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const previewGeneration = useRef({ value: 0 });
   const [loading, setLoading] = useState(false);
   const [revisions, setRevisions] = useState<RevisionRecord[]>([]);
   const [attribution, setAttribution] = useState<RevisionAttributionResult | null>(null);
@@ -75,9 +81,11 @@ export function RevisionHistoryView({
 
   useEffect(() => {
     let cancelled = false;
+    const generation = previewGeneration.current;
 
     const loadHistory = async () => {
       setPreviewedRevisionId(null);
+      setDamaged(null);
       setWorldPreview(null);
       setError(null);
 
@@ -95,6 +103,9 @@ export function RevisionHistoryView({
         );
         if (!cancelled) {
           setRevisions(result.revisions);
+          if (result.damaged_lines?.length && result.manifest_version) {
+            setDamaged({ lines: result.damaged_lines, version: result.manifest_version });
+          }
           setAttribution(nextAttribution);
         }
       } catch (err: unknown) {
@@ -118,13 +129,40 @@ export function RevisionHistoryView({
 
     return () => {
       cancelled = true;
+      generation.value++;
     };
-  }, [projectPath, target, targetKey, diskVersion]);
+  }, [projectPath, target, targetKey, diskVersion, refresh]);
+
+  // Keep the original manifest independently readable, even when the malformed row is last.
+  const repairHistory = async () => {
+    if (!damaged || repairing) return;
+    setRepairing(true);
+    try {
+      const path = await repairRevisionHistory(projectPath, damaged.version);
+      setArchive({ projectPath, path });
+      setRefresh((r) => r + 1);
+    } catch (err: unknown) {
+      setError(String(err));
+    } finally {
+      setRepairing(false);
+    }
+  };
 
   const openPreview = async (revision: RevisionRecord) => {
+    const generation = previewGeneration.current;
+    const request = ++generation.value;
     try {
       setError(null);
+      setWorldPreview(null);
       const result = await previewRevision(projectPath, revision.id);
+      if (generation.value !== request) return;
+      if (
+        result.revision.id !== revision.id ||
+        result.revision.target_id !== revision.target_id ||
+        result.revision.integrity !== revision.integrity
+      ) {
+        throw new Error('History changed. Refresh revisions before previewing.');
+      }
       if (result.revision.target_type === 'world_entry') {
         setWorldPreview(result);
         setPreviewedRevisionId(result.revision.id);
@@ -133,6 +171,7 @@ export function RevisionHistoryView({
       const staged = onPreviewRevisionDiff?.(result, currentContent);
       setPreviewedRevisionId(staged === false ? null : result.revision.id);
     } catch (err: unknown) {
+      if (generation.value !== request) return;
       setError(
         formatRecoverableError({
           error: err,
@@ -199,7 +238,47 @@ export function RevisionHistoryView({
             <span>Revision previews compare against the current unsaved editor text.</span>
           </div>
         )}
-        {error && <div className="world-entry-error">{error}</div>}
+        {error && (
+          <div role="alert" className="world-entry-error">
+            {error}{' '}
+            <button type="button" className="rev-act" onClick={() => setRefresh((r) => r + 1)}>
+              Refresh history
+            </button>
+          </div>
+        )}
+        {damaged && (
+          <div className="audit-note revision-warning" role="alert">
+            <strong>Some revision records could not be read</strong>
+            <p>
+              The project history has damaged or ambiguous records on lines{' '}
+              {damaged.lines.join(', ')}. Healthy records remain available.
+            </p>
+            <p>
+              Repair saves the complete original index in <code>revisions/repair</code> and removes
+              only unreadable or ambiguous rows from the working index. Snapshot files stay in
+              place.
+            </p>
+            <button
+              className="rev-act"
+              type="button"
+              disabled={repairing}
+              onClick={() => void repairHistory()}
+            >
+              Preserve original and repair history
+            </button>
+          </div>
+        )}
+        {archive?.projectPath === projectPath && (
+          <p role="status" style={{ overflowWrap: 'anywhere' }}>
+            Original history preserved at {archive.path}
+          </p>
+        )}
+        {target?.targetType === 'manuscript' && (
+          <p className="ctx-sub">
+            Manuscript revisions restore text only. The current title stays unchanged. Review the
+            changes inline before accepting.
+          </p>
+        )}
         {worldPreview &&
           target?.targetType === 'world_entry' &&
           worldPreview.revision.entry_id === target.entryId && (
@@ -289,6 +368,13 @@ export function RevisionHistoryView({
                     </span>
                     <span className="rev-file">{revision.word_count} words</span>
                     <span className="rev-ts">{revisionAgeLabel(revision.created_at)}</span>
+                  </div>
+                  <div className="ctx-sub">
+                    {revision.integrity
+                      ? previewedRevisionId === revision.id
+                        ? 'Integrity verified'
+                        : 'Integrity checked on preview'
+                      : 'Unverified legacy revision'}
                   </div>
                   <div className="rev-summary">{revision.summary || 'Saved document state'}</div>
                   <div className="rev-stats">

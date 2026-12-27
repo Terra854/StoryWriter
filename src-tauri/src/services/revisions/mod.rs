@@ -3,5 +3,7 @@
 pub mod change_attribution;
 /// Groups revision history backend code under the Mod module.
 pub mod revision_history;
+#[cfg(test)]
+mod integrity_tests;
 /// Groups snapshot store backend code under the Mod module.
 pub mod snapshot_store;

@@ -24,6 +24,8 @@ export interface OpenDocumentTab {
   pendingClose: boolean;
   entityLinks?: WorkspaceEntityLink[];
   diskVersion: string | null;
+  /** Explicitly discarding edits starts a new undo history for this tab. */
+  reloadEpoch?: number;
   savedTitle: string;
   savedContent: string;
   wordCount: number;

@@ -12,16 +12,16 @@ pub fn edit_manuscript_text(
     crate::services::document_store::edit_manuscript_text::edit_manuscript_text(request)
 }
 
-/// Keep the existing wire name while allowing version-aware editors to supply a save guard.
+/// Reject legacy renderer requests that never observed the current document version.
 #[tauri::command(rename = "edit_manuscript_text")]
 pub fn edit_manuscript_text_checked(
     request: EditManuscriptTextRequest,
     guard: Option<crate::models::document_store_edit_manuscript_text::SaveGuard>,
 ) -> Result<EditManuscriptTextResponse, String> {
-    crate::services::document_store::edit_manuscript_text::edit_checked(
-        request,
+    let expected = super::project::reviewed_write_version(
         guard.as_ref().and_then(|g| g.expected_disk_version.as_deref()),
-    )
+    )?;
+    crate::services::document_store::edit_manuscript_text::edit_checked(request, Some(expected))
 }
 
 /// Manage only editor recovery data under the private application data directory.
@@ -32,4 +32,22 @@ pub fn recover_editor_draft(
     draft: crate::services::document_store::draft_recovery::EditorDraft,
 ) -> Result<Option<crate::services::document_store::draft_recovery::EditorDraft>, String> {
     crate::services::document_store::draft_recovery::recover(&project_path, &action, draft)
+}
+
+/// Write only a fresh Markdown file chosen in the recovery dialog. Never replace an existing file.
+#[tauri::command]
+pub fn save_draft_copy(path: String, content: String) -> Result<(), String> {
+    use std::io::Write;
+    let path = std::path::Path::new(&path);
+    if !path.is_absolute() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        return Err("Choose a new Markdown file (.md).".into());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Choose a new file for the recovery copy. {e}"))?;
+    file.write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("The copy may be incomplete. Your draft is still available. {e}"))
 }

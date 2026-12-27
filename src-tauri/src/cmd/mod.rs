@@ -67,6 +67,8 @@ pub mod document_store_create_stories;
 pub mod document_store_delete_documents;
 /// Groups document store delete stories backend code under the Mod module.
 pub mod document_store_delete_stories;
+/// Commands to review and recover items retained by the project.
+pub mod deleted_work;
 /// Groups document store edit manuscript text backend code under the Mod module.
 pub mod document_store_edit_manuscript_text;
 /// Groups document store focus mode backend code under the Mod module.
@@ -97,6 +99,8 @@ pub mod import_export;
 pub mod progress_events;
 /// Groups project backend code under the Mod module.
 pub mod project;
+/// Verified local backups and independent restoration.
+pub mod project_backup;
 /// Groups project store continue recent work backend code under the Mod module.
 pub mod project_store_continue_recent_work;
 /// Groups project store create a project backend code under the Mod module.

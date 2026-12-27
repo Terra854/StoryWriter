@@ -1,0 +1,41 @@
+/* Keep native modal focus containment and allow long directory names to wrap on narrow screens. */
+.project-backup {
+  margin: auto;
+  padding: 0;
+  max-height: 90vh;
+  overflow-y: auto;
+  color: var(--text-hi);
+}
+.project-backup::backdrop {
+  background: rgba(8, 9, 12, 0.6);
+  backdrop-filter: blur(3px);
+}
+.project-backup .modal-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+.project-backup p {
+  color: var(--text-md);
+  line-height: 1.5;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.project-backup button + p {
+  margin-top: 6px;
+}
+.project-backup .project-backup-warning,
+.project-backup [role='alert'] {
+  color: var(--accent);
+}
+.project-backup label {
+  display: grid;
+  gap: 6px;
+}
+.project-backup input {
+  width: 100%;
+  min-width: 0;
+  background: var(--chrome-2);
+  padding: 8px;
+  color: var(--text-hi);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}

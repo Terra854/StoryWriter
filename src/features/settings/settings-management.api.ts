@@ -1,118 +1,60 @@
-/**
- * Wraps Tauri command calls for Settings management. Keeping backend invocations here makes
- * payload changes visible and keeps React components free of command names.
- */
+/** Desktop preferences always use native storage. Browser-only previews have a separate local store. */
 import { invokeCommand } from '../../shared/api/tauriClient';
-
 import type { AppSettings, SettingsResponse, SettingsValues } from './settings-management.types';
 
-/**
- * Calls the backend command for SETTINGS STORAGE KEY and returns a typed frontend result.
- */
+/** Existing browser-preview preferences are intentionally ignored by the desktop renderer. */
 export const SETTINGS_STORAGE_KEY = 'storywriter.settings.values';
 
-/**
- * Performs the load Local Settings Values operation used by the Settings management workflow.
- */
+/** Detect the desktop bridge before any storage access, including on failed command calls. */
+export function hasTauriRuntime(): boolean {
+  return Boolean(
+    (globalThis as typeof globalThis & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
+  );
+}
+
+/** Read only known browser preferences and reject corrupt data rather than overwriting it. */
 export function loadLocalSettingsValues(defaults: SettingsValues): SettingsValues {
-  try {
-    if (typeof localStorage === 'undefined') return { ...defaults };
-    const stored = JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) || '{}') as SettingsValues;
-    return { ...defaults, ...stored };
-  } catch {
-    return { ...defaults };
+  const stored: unknown = JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) ?? '{}');
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored))
+    throw new Error('Browser preferences are unreadable.');
+  const result = { ...defaults };
+  for (const [key, value] of Object.entries(stored)) {
+    if (
+      Object.prototype.hasOwnProperty.call(defaults, key) &&
+      typeof value === typeof defaults[key]
+    )
+      result[key] = value;
   }
+  return result;
 }
 
-/**
- * Performs the persist Local Settings Values operation used by the Settings management
- * workflow.
- */
+/** Browser edits are acknowledged only after localStorage accepts the entire snapshot. */
 export function persistLocalSettingsValues(values: SettingsValues): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(values));
-  } catch {
-    // The current session still uses in-memory settings if browser storage is unavailable.
-  }
+  localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(values));
 }
 
-/** Calls the backend command that performs the load app settings values workflow. */
-export async function loadAppSettingsValues(defaults: SettingsValues): Promise<SettingsValues> {
-  if (!hasTauriRuntime()) return loadLocalSettingsValues(defaults);
-
-  try {
-    const response = await invokeCommand<SettingsResponse>('get_settings');
-    const values = { ...defaults, ...(response.settings.values ?? {}) };
-    persistLocalSettingsValues(values);
-    return values;
-  } catch {
-    return loadLocalSettingsValues(defaults);
-  }
+/** Get the original application envelope so edits retain the endpoint and last project. */
+export function readNativeSettings(): Promise<SettingsResponse> {
+  return invokeCommand<SettingsResponse>('get_settings');
 }
 
-/** Calls the backend command that performs the persist app settings values workflow. */
-export async function persistAppSettingsValues(
-  values: SettingsValues,
-): Promise<SettingsResponse | null> {
-  persistLocalSettingsValues(values);
-  if (!hasTauriRuntime()) return null;
-
-  try {
-    return await invokeCommand<SettingsResponse>('update_settings', {
-      settings: appSettingsFromValues(values),
-    });
-  } catch {
-    return null;
-  }
+/** Keep the previous envelope intact. The command returns the durable, normalized choices. */
+export function writeNativeSettings(settings: AppSettings): Promise<SettingsResponse> {
+  return invokeCommand<SettingsResponse>('update_settings', { settings });
 }
 
-/** Calls the backend command that performs the reset app settings group workflow. */
+/** Reset one preferences group in the active runtime, surfacing failures to the caller. */
 export async function resetAppSettingsGroup(
   group: string,
   defaults: SettingsValues,
 ): Promise<SettingsValues> {
-  if (!hasTauriRuntime()) {
-    const prefix = `${group}.`;
-    const current = loadLocalSettingsValues(defaults);
-    const next = { ...current };
-    Object.entries(defaults).forEach(([key, value]) => {
-      if (key.startsWith(prefix)) next[key] = value;
-    });
-    persistLocalSettingsValues(next);
-    return next;
-  }
-
-  try {
+  if (hasTauriRuntime()) {
     const response = await invokeCommand<SettingsResponse>('reset_settings_group', { group });
-    const values = { ...defaults, ...(response.settings.values ?? {}) };
-    persistLocalSettingsValues(values);
-    return values;
-  } catch {
-    return loadLocalSettingsValues(defaults);
+    return response.settings.values;
   }
-}
-
-/**
- * Performs the app Settings From Values operation used by the Settings management workflow.
- */
-function appSettingsFromValues(values: SettingsValues): AppSettings {
-  return {
-    ai_endpoint_url: 'http://localhost:8080',
-    active_theme: String(values['appearance.theme'] || 'dark'),
-    last_project_path: null,
-    values,
-  };
-}
-
-/**
- * Performs the has Tauri Runtime operation used by the Settings management workflow.
- */
-function hasTauriRuntime(): boolean {
-  return (
-    typeof globalThis !== 'undefined' &&
-    Boolean(
-      (globalThis as typeof globalThis & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
-    )
-  );
+  const values = loadLocalSettingsValues(defaults);
+  for (const [key, value] of Object.entries(defaults))
+    if (key.startsWith(group + '.')) values[key] = value;
+  persistLocalSettingsValues(values);
+  return values;
 }

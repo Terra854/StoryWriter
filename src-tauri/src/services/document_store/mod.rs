@@ -27,10 +27,16 @@ pub mod outline_navigation;
 pub mod project_tree_navigation;
 /// Groups responsive workspace panels backend code under the Mod module.
 pub mod responsive_workspace_panels;
+/// Check reserved manuscript, story and world identities during allocation.
+pub mod retired;
+/// Recover interrupted removal and restore verified deleted sources.
+pub mod trash;
 /// Groups save and save all backend code under the Mod module.
 pub mod save_and_save_all;
 /// Groups story metadata backend code under the Mod module.
 pub mod story_metadata;
+/// Structural operations share lossless metadata updates and exclusive path checks.
+pub(crate) mod structural;
 /// Groups unsaved change indicators backend code under the Mod module.
 pub mod unsaved_change_indicators;
 /// Groups word and scene counts backend code under the Mod module.

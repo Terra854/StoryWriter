@@ -94,6 +94,17 @@ async function installReviewBridge(page: Page) {
           switch (command) {
             case 'plugin:event|listen':
               return 1;
+            case 'get_settings':
+              // Keep saves explicit so background timers cannot mask a keyboard action.
+              return {
+                settings: {
+                  ai_endpoint_url: '',
+                  active_theme: 'dark',
+                  last_project_path: null,
+                  values: { 'general.autosave': 'manual', 'privacy.localOnly': false },
+                },
+                warnings: [],
+              };
             case 'list_recent_projects':
               return [project];
             case 'open_project':

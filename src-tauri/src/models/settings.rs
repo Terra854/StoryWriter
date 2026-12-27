@@ -14,7 +14,8 @@ pub struct Settings {
     pub active_theme: String,
     #[serde(default)]
     pub last_project_path: Option<String>,
-    #[serde(default = "default_settings_values")]
+    // Deserialization must distinguish a legacy missing privacy key from first launch.
+    #[serde(default)]
     pub values: BTreeMap<String, Value>,
 }
 

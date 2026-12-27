@@ -165,8 +165,11 @@ pub(super) async fn verify_counted(
         .build()
         .map_err(|_| "runtime_mismatch: client")?;
     let base = base.trim_end_matches('/');
+    // Local-only covers loopback too. Count only attempts that pass the privacy gate.
+    crate::services::settings::require_model_access()?;
     *contacts += 1;
     let models = metadata(&client, format!("{base}/models")).await?;
+    crate::services::settings::require_model_access()?;
     *contacts += 1;
     let props = metadata(&client, format!("{}/props", base.trim_end_matches("/v1"))).await?;
     m.verify_server(&weights, &models, &props)?;

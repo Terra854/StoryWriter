@@ -247,7 +247,9 @@ impl<'a> ProfileStore<'a> {
                 self.vault(binding)
                     .get(&binding.account(&profile))?
                     .filter(|v| !v.is_empty())
-                    .ok_or("API key unavailable. Enter a new API key or remove the saved API key.")?,
+                    .ok_or(
+                        "API key unavailable. Enter a new API key or remove the saved API key.",
+                    )?,
             );
         }
         Ok(profile)
@@ -318,7 +320,10 @@ impl<'a> ProfileStore<'a> {
         let storage = self;
         let mut store = storage.load()?;
         if has_legacy(&store) {
-            return Err("API key migration incomplete. Unlock protected storage before deleting a profile.".into());
+            return Err(
+                "API key migration incomplete. Unlock protected storage before deleting a profile."
+                    .into(),
+            );
         }
         let pos =
             store.profiles.iter().position(|p| p.id == id).ok_or("Model profile was not found.")?;
@@ -375,9 +380,7 @@ impl<'a> ProfileStore<'a> {
                 profile.structured_output_reliability = old.structured_output_reliability.clone();
                 profile.long_form_suitability = old.long_form_suitability.clone();
             } else if old_binding.is_some() && action == CredentialAction::Keep {
-                return Err(
-                    "The destination changed. Replace or remove the saved API key.".into()
-                );
+                return Err("The destination changed. Replace or remove the saved API key.".into());
             }
         }
         let staged = match action {
@@ -574,6 +577,8 @@ pub async fn test_model_profile_in(
     let probe_text = if let Some(mock_response) = request.mock_response {
         mock_response
     } else {
+        // Explicit app-data roots are used by isolated profile checks.
+        crate::services::settings::require_model_access_in(&app_data_dir)?;
         fetch_openai_models(&profile).await?
     };
     let model_count = parse_openai_model_count(&probe_text)?;
@@ -772,8 +777,7 @@ fn read_profiles_file(app_data_dir: impl AsRef<Path>) -> Result<ModelProfilesFil
             && file.credentials.contains_key(&profile.id)
         {
             return Err(
-                "The saved and legacy API keys conflict. Review the original settings file."
-                    .into(),
+                "The saved and legacy API keys conflict. Review the original settings file.".into(),
             );
         }
     }

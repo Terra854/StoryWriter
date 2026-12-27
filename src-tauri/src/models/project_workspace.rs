@@ -40,6 +40,9 @@ pub struct ProjectWorkspace {
     pub active_tab_id: Option<String>,
     pub open_tabs: Vec<ProjectOpenDocumentTab>,
     pub tabs_initialized: bool,
+    /// A damaged session can be bypassed without changing the author's documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_warning: Option<String>,
     pub stories: Vec<Story>,
     pub documents: Vec<ManuscriptDocument>,
     pub world_categories: Vec<WorldCategory>,

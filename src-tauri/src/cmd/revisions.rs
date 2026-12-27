@@ -19,6 +19,30 @@ pub fn list_revisions(request: ListRevisionsRequest) -> Result<ListRevisionsResp
     crate::services::revisions::revision_history::list_revisions(request)
 }
 
+/// Rebuild only the reviewed index, returning the project-relative path to its exact original.
+#[tauri::command]
+pub fn repair_revision_history(
+    project_path: String,
+    expected_manifest_version: String,
+) -> Result<String, String> {
+    crate::services::revisions::revision_history::repair_revision_history(
+        std::path::Path::new(&project_path),
+        &expected_manifest_version,
+    )
+}
+
+/// Copy a blocked project to a new folder without opening it or replaying its journal.
+#[tauri::command]
+pub fn rescue_pending_save(
+    project_path: String,
+    destination_parent: String,
+) -> Result<String, String> {
+    crate::services::revisions::revision_history::rescue_pending_save(
+        std::path::Path::new(&project_path),
+        std::path::Path::new(&destination_parent),
+    )
+}
+
 /// Handles the preview revision Tauri command by validating inputs and delegating to backend
 /// services.
 #[tauri::command]

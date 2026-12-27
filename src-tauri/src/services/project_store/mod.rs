@@ -1,6 +1,8 @@
 // Implements local project-file behavior for Mod. This layer preserves project Markdown, JSON,
 // and JSONL files as the source of truth.
 pub mod atomic_write;
+/// Verified independent copies and isolated rescue for interrupted project saves.
+pub mod backup;
 /// Groups cache backend code under the Mod module.
 pub mod cache;
 /// Groups continue recent work backend code under the Mod module.

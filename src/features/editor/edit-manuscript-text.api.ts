@@ -43,6 +43,14 @@ export async function saveManuscriptText(
 /** Recovery is separate from the canonical save, revision log, model context and diagnostic traces. */
 export interface EditorDraft {
   id: string;
+  entityLinks?: ProjectDocumentContent['entity_links'];
+  projectId?: string;
+  session?: string | null;
+  generation?: number;
+  origin?: string | null;
+  recordedAt?: string | null;
+  token?: string | null;
+  others?: EditorDraft[];
   title: string;
   content: string;
   diskVersion: string | null;
@@ -56,10 +64,32 @@ export function recoverEditorDraft(
   action: 'read' | 'write' | 'clear',
   tab: EditorDraft,
 ) {
-  const { id, title, content, diskVersion, revisionSource, revisionSummary } = tab;
+  const {
+    id,
+    title,
+    content,
+    diskVersion,
+    revisionSource,
+    revisionSummary,
+    projectId,
+    session,
+    generation,
+    token,
+  } = tab;
   return invokeCommand<EditorDraft | null>('recover_editor_draft', {
     projectPath,
     action,
-    draft: { id, title, content, diskVersion, revisionSource, revisionSummary },
+    draft: {
+      id,
+      title,
+      content,
+      diskVersion,
+      revisionSource,
+      revisionSummary,
+      projectId,
+      session,
+      generation,
+      token,
+    },
   });
 }

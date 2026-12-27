@@ -6,6 +6,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 
 import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
+import * as desktop from '../../src/shared/api/tauriClient';
 import { renderApp } from './renderApp';
 
 /**
@@ -194,7 +195,7 @@ it('confirms before deleting a story from the project tree', () => {
   fireEvent.click(screen.getByLabelText('Delete Story Project'));
 
   expect(screen.getByRole('dialog', { name: 'Delete story?' })).toHaveTextContent(
-    'Delete "Story Project" and all of its chapters? This cannot be undone.',
+    'Delete "Story Project" and all of its chapters? Recover the saved copy from Story → Restore deleted work.',
   );
   expect(onDeleteStory).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Delete story' }));
@@ -228,7 +229,7 @@ it('confirms before deleting a manuscript document from the project tree', () =>
   fireEvent.click(screen.getByLabelText('Delete Chapter 1'));
 
   expect(screen.getByRole('dialog', { name: 'Delete document?' })).toHaveTextContent(
-    'Delete "Chapter 1"? This cannot be undone.',
+    'Delete "Chapter 1"? Recover the saved copy from Story → Restore deleted work.',
   );
   expect(onDeleteDocument).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Delete document' }));
@@ -236,36 +237,68 @@ it('confirms before deleting a manuscript document from the project tree', () =>
 });
 
 /**
- * Covers the behavior where the app does not delete a manuscript document when confirmation is cancelled.
+ * A dirty chapter must be resolved before confirmation. A clean chapter still supports cancellation.
  */
-it('does not delete a manuscript document when confirmation is cancelled', () => {
-  const onDeleteDocument = vi.fn();
+it.each([true, false])(
+  'does not delete a blocked or cancelled manuscript (dirty = %s)',
+  (dirty) => {
+    const onDeleteDocument = vi.fn();
 
-  renderApp(
-    <StoryWriterWorkspace
-      project={{ id: 'project-1', name: 'Story Project', path: '/tmp/story-project' }}
-      workspace={workspace}
-      activeDocument={{
-        story_id: 'story-main',
-        document_id: 'chapter-1',
-        title: 'Chapter 1',
-        content: '',
-        word_count: 0,
-        scene_count: 0,
-        last_saved_at: null,
-      }}
-      documentContent=""
-      documentDirty
-      onDeleteDocument={onDeleteDocument}
-    />,
-  );
+    renderApp(
+      <StoryWriterWorkspace
+        project={{ id: 'project-1', name: 'Story Project', path: '/tmp/story-project' }}
+        workspace={workspace}
+        activeDocument={{
+          story_id: 'story-main',
+          document_id: 'chapter-1',
+          title: 'Chapter 1',
+          content: '',
+          word_count: 0,
+          scene_count: 0,
+          last_saved_at: null,
+        }}
+        documentContent=""
+        documentDirty={dirty}
+        onDeleteStory={vi.fn()}
+        onDeleteDocument={onDeleteDocument}
+      />,
+    );
 
-  fireEvent.click(screen.getByLabelText('Delete Chapter 1'));
+    fireEvent.click(screen.getByLabelText('Delete Chapter 1'));
 
-  expect(screen.getByRole('dialog', { name: 'Delete document?' })).toHaveTextContent(
-    'Delete "Chapter 1" and discard its unsaved changes? This cannot be undone.',
-  );
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-  expect(onDeleteDocument).not.toHaveBeenCalled();
-  expect(screen.queryByRole('dialog', { name: 'Delete document?' })).not.toBeInTheDocument();
+    if (dirty) {
+      expect(screen.getByText(/Save your changes or close the edited tabs/)).toBeInTheDocument();
+      fireEvent.click(screen.getByLabelText('Delete Story Project'));
+      expect(screen.queryByRole('dialog', { name: 'Delete story?' })).not.toBeInTheDocument();
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    }
+    expect(onDeleteDocument).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'Delete document?' })).not.toBeInTheDocument();
+  },
+);
+
+/** Keep the restore command reachable even when the last story and editor tab were removed. */
+it('opens the recovery list from the Story menu with no active document', async () => {
+  const invoke = vi.spyOn(desktop, 'invokeCommand').mockResolvedValue([]);
+  try {
+    renderApp(
+      <StoryWriterWorkspace
+        project={{ id: 'project-1', name: 'Story Project', path: '/tmp/story-project' }}
+        workspace={{
+          ...workspace,
+          stories: [],
+          documents: [],
+          active_story_id: null,
+          active_document_id: null,
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByText('Story'));
+    fireEvent.click(screen.getByText('Restore deleted work…'));
+    expect(await screen.findByText('No deleted work in this project.')).toBeInTheDocument();
+    expect(invoke).toHaveBeenCalledWith('list_deleted_work', { projectPath: '/tmp/story-project' });
+  } finally {
+    invoke.mockRestore();
+  }
 });

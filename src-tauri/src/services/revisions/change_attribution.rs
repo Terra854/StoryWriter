@@ -10,6 +10,7 @@ use super::revision_history::list_revisions;
 /// Defines the SOURCES constant used by Change attribution.
 const SOURCES: &[(&str, &str)] = &[
     ("manual", "You"),
+    ("autosave", "Autosave"),
     ("ai_assisted", "AI"),
     ("restored", "Restore"),
     ("imported", "Import"),
@@ -49,6 +50,7 @@ pub fn summarize_revision_attribution(
     Ok(RevisionAttributionResponse {
         trust_summary: trust_summary(
             manual_count,
+            count_for("autosave"),
             ai_assisted_count,
             restored_count,
             imported_count,
@@ -68,6 +70,7 @@ pub fn summarize_revision_attribution(
 /// Implements the trust summary operation for Change attribution.
 fn trust_summary(
     manual_count: usize,
+    autosave_count: usize,
     ai_assisted_count: usize,
     restored_count: usize,
     imported_count: usize,
@@ -76,6 +79,9 @@ fn trust_summary(
     let mut parts = Vec::new();
     if manual_count > 0 {
         parts.push(format!("{manual_count} manual"));
+    }
+    if autosave_count > 0 {
+        parts.push(format!("{autosave_count} automatic"))
     }
     if ai_assisted_count > 0 {
         parts.push(format!("{ai_assisted_count} AI-assisted"));

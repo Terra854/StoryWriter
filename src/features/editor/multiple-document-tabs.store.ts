@@ -3,6 +3,7 @@
  * loading, selection, and dirty-state decisions remain centralized.
  */
 import type { OpenDocumentTab, OpenDocumentTabInput } from './multiple-document-tabs.types';
+import type { ChapterVersionChange } from './rename-and-reorder-chapters.types';
 
 /**
  * Performs the document Tab Id operation used by the Multiple document tabs workflow.
@@ -110,10 +111,45 @@ export function updateOpenDocumentTab(
   });
 }
 
-/**
- * Performs the rename Open Document Tab Persisted operation used by the Multiple document tabs
- * workflow.
- */
+/** Advance only the baseline verified by the command, preserving later typing and dirty prose. */
+export function applyChapterVersionChanges(
+  tabs: OpenDocumentTab[],
+  submitted: OpenDocumentTab[],
+  changes: ChapterVersionChange[],
+  rename?: { id: string; title: string },
+): OpenDocumentTab[] {
+  return tabs.map((tab) => {
+    if (tab.kind !== 'manuscript') return tab;
+    const original = submitted.find((candidate) => candidate.id === tab.id);
+    const change = changes.find(
+      (item) => item.story_id === tab.storyId && item.document_id === tab.documentId,
+    );
+    if (
+      !change ||
+      !change.disk_version ||
+      change.previous !== tab.diskVersion ||
+      change.previous !== original?.diskVersion
+    )
+      return tab;
+    if (rename?.id !== tab.id) return { ...tab, diskVersion: change.disk_version };
+
+    // A title entered after the rename started is still unsaved, even at equal undo depth.
+    const title = tab.title === original.title ? rename.title : tab.title;
+    return {
+      ...tab,
+      title,
+      generation: tab.generation + (title === tab.title ? 0 : 1),
+      savedTitle: rename.title,
+      diskVersion: change.disk_version,
+      dirty:
+        title !== rename.title ||
+        tab.content !== tab.savedContent ||
+        tab.historyUndoDepth !== tab.savedUndoDepth,
+    };
+  });
+}
+
+/** Apply a synchronous local rename when no intervening editor activity is possible. */
 export function renameOpenDocumentTabPersisted(
   tabs: OpenDocumentTab[],
   tabId: string,

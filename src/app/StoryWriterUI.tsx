@@ -89,6 +89,8 @@ import {
   suggestionFromResponse,
 } from '../features/ai/selection-ai-actions.store';
 import { UnsavedChangeIndicatorView } from '../features/editor/unsaved-change-indicators';
+import { DeletedWorkDialog } from '../features/editor/deleted-work';
+import { deletionBlocked, deletionWarning } from '../features/editor/deleted-work.store';
 import { buildUnsavedChangeIndicator } from '../features/editor/unsaved-change-indicators.store';
 import { shortcutLabel } from '../shared/platformShortcuts';
 import { Icon } from './storywriter-ui/icons';
@@ -124,6 +126,7 @@ import {
   ProjectContentExportDialog,
   ProjectContentImportDialog,
 } from '../features/import-export/project-content';
+import { ProjectBackupDialog } from '../features/workspace/project-backup';
 import { buildDestructiveActionConfirmation } from '../features/workspace/confirm-destructive-actions.store';
 import { formatRecoverableError } from '../features/workspace/error-recovery.store';
 import { workspaceEmptyState } from '../features/workspace/empty-states.store';
@@ -1867,6 +1870,7 @@ function ProjectPaper({
             </div>
           </div>
           <EditManuscriptTextView
+            key={activeDocument?.reloadEpoch ?? 0}
             documentKey={
               activeDocument
                 ? projectDocumentKey(activeDocument.story_id, activeDocument.document_id)
@@ -4012,6 +4016,7 @@ const MENUS = [
         icon: 'files',
         action: 'importProjectContent',
       },
+      { label: 'Back up or restore…', icon: 'folder', action: 'projectBackup' },
       {
         label: 'Export project content…',
         icon: 'doc',
@@ -4181,6 +4186,7 @@ const MENUS = [
       { label: 'Ask AI to propose entry edits…', icon: 'wand', action: 'proposeWorldEntryEdit' },
       { label: 'Delete selected world entry…', icon: 'x', action: 'deleteWorldEntry' },
       { label: 'Delete active story…', icon: 'x', action: 'deleteStory' },
+      { label: 'Restore deleted work…', icon: 'history', action: 'restoreDeletedWork' },
       { label: 'Calendar settings…', icon: 'globe', action: 'openCalendar' },
       { divider: true },
       {
@@ -4386,6 +4392,8 @@ function MenuBar({
             if (openId) setOpenId(m.id);
           }}
           onKeyDown={(e) => {
+            // A submenu command already handled Enter. Do not reopen its menu behind a dialog.
+            if (e.defaultPrevented) return;
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               setOpenId((o) => (o === m.id ? null : m.id));
@@ -4443,6 +4451,7 @@ const HOME_MENUS = [
       },
       { label: 'Open recent', icon: 'history', sub: [{ role: 'recentProjects' }] },
       { label: 'Clone from Git…', icon: 'globe', action: 'cloneGit' },
+      { label: 'Restore project backup…', icon: 'folder', action: 'restoreProjectBackup' },
       { divider: true },
       {
         label: 'Settings…',
@@ -5559,6 +5568,7 @@ export function StoryWriterWorkspace({
   onEditorHistoryDepthChange = () => {},
   onSaveDocument = null,
   onSaveAllDocuments = null,
+  recoveryStatus = null,
   onCreateStory = null,
   onUpdateStoryMetadata = null,
   onDeleteStory = null,
@@ -5675,6 +5685,7 @@ export function StoryWriterWorkspace({
   const [catsOpen, setCatsOpen] = useState(false);
   const [addCategorySeed, setAddCategorySeed] = useState(0);
   const [exportProjectContentOpen, setExportProjectContentOpen] = useState(false);
+  const [projectBackupOpen, setProjectBackupOpen] = useState(false);
   const [importProjectContentOpen, setImportProjectContentOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsGroup, setSettingsGroup] = useState(null);
@@ -5864,6 +5875,7 @@ export function StoryWriterWorkspace({
   const [newWorldEntryOpen, setNewWorldEntryOpen] = useState(false);
   const [newWorldEntryCategoryId, setNewWorldEntryCategoryId] = useState(null);
   const [pendingDeleteDocument, setPendingDeleteDocument] = useState(null);
+  const [restoreProjectPath, setRestoreProjectPath] = useState(null);
   const [deletingDocument, setDeletingDocument] = useState(false);
   const [pendingDeleteStory, setPendingDeleteStory] = useState(null);
   const [deletingStory, setDeletingStory] = useState(false);
@@ -6853,13 +6865,14 @@ export function StoryWriterWorkspace({
       toast('Story was not found.', 'info');
       return;
     }
-    const hasDirtyTabs = openDocumentTabs.some(
-      (tab) => tab.kind === 'manuscript' && tab.storyId === story.id && tab.dirty,
-    );
+    if (deletionBlocked(openDocumentTabs, { storyId: story.id }) ||
+      (activeDocument?.story_id === story.id && (documentDirty || savingDocument))) {
+      toast(deletionWarning, 'info');
+      return;
+    }
     const confirmation = buildDestructiveActionConfirmation({
       type: 'deleteStory',
       label: story.name,
-      dirty: hasDirtyTabs,
     });
     setPendingDeleteStory({ storyId: story.id, title: story.name, confirmation });
   };
@@ -6894,13 +6907,15 @@ export function StoryWriterWorkspace({
       toast('World entry was not found.', 'info');
       return;
     }
-    const hasDirtyTab = openDocumentTabs.some(
-      (tab) => tab.kind === 'worldEntry' && tab.entryId === entry.id && tab.dirty,
-    );
+    if (deletionBlocked(openDocumentTabs, { entryId: entry.id }) ||
+      (activeDocument?.story_id === 'world-entry' && activeDocument?.document_id === entry.id &&
+        (documentDirty || savingDocument))) {
+      toast(deletionWarning, 'info');
+      return;
+    }
     const confirmation = buildDestructiveActionConfirmation({
       type: 'deleteWorldEntry',
       label: entry.name,
-      dirty: hasDirtyTab,
     });
     setPendingDeleteWorldEntry({ entryId: entry.id, title: entry.name, confirmation });
   };
@@ -6949,12 +6964,14 @@ export function StoryWriterWorkspace({
     const targetKey = projectDocumentKey(storyId, documentId);
     const matchingTab = openDocumentTabs.find((tab) => tab.id === targetKey);
     const title = matchingTab?.title || document.title || 'document';
-    const dirty =
-      !!matchingTab?.dirty || (activeProjectDocumentKey === targetKey && !!documentDirty);
+    if (deletionBlocked(openDocumentTabs, { storyId, documentId }) ||
+      (activeProjectDocumentKey === targetKey && (documentDirty || savingDocument))) {
+      toast(deletionWarning, 'info');
+      return;
+    }
     const confirmation = buildDestructiveActionConfirmation({
       type: 'deleteDocument',
       label: title,
-      dirty,
     });
     setPendingDeleteDocument({ storyId, documentId, title, confirmation });
   };
@@ -7761,6 +7778,9 @@ export function StoryWriterWorkspace({
       case 'deleteStory':
         requestDeleteStory();
         break;
+      case 'restoreDeletedWork':
+        setRestoreProjectPath(project?.path || workspace?.root_path);
+        break;
       case 'deleteDocument':
         requestDeleteDocument();
         break;
@@ -7772,6 +7792,9 @@ export function StoryWriterWorkspace({
         break;
       case 'exportProjectContent':
         setExportProjectContentOpen(true);
+        break;
+      case 'projectBackup':
+        setProjectBackupOpen(true);
         break;
       case 'peekWorldEntry':
         if (!activeWorldEntry) {
@@ -7847,14 +7870,12 @@ export function StoryWriterWorkspace({
         break;
       case 'theme':
         if (arg === 'light' || arg === 'dark' || arg === 'system') {
-          const values = updateStoredSettingsValues({ 'appearance.theme': arg });
-          syncWorkspaceAppearance(values);
-          if (arg === 'system') toast('Matching system theme', 'gear');
+          // The shared subscription applies only acknowledged preferences.
+          updateStoredSettingsValues({ 'appearance.theme': arg });
         }
         break;
       case 'density': {
-        const values = updateStoredSettingsValues({ 'appearance.density': arg });
-        syncWorkspaceAppearance(values);
+        updateStoredSettingsValues({ 'appearance.density': arg });
         break;
       }
       case 'closeTab':
@@ -8051,6 +8072,7 @@ export function StoryWriterWorkspace({
 
   useEffect(() => {
     const onKey = (event) => {
+      if (event.target?.closest?.('dialog.project-backup')) return;
       if (event.key === 'Escape') {
         setPaletteOpen(false);
         return;
@@ -8121,6 +8143,7 @@ export function StoryWriterWorkspace({
           />
         </div>
         <div className="actions">
+          {recoveryStatus}
           <button
             className={'icon-btn focus-mode-button' + (focusMode ? ' active' : '')}
             onClick={toggleFocusMode}
@@ -8606,6 +8629,13 @@ export function StoryWriterWorkspace({
         workspace={workspace}
         onWorkspaceChange={onImportExportWorkspaceChange || (() => undefined)}
       />
+      {projectBackupOpen && (
+        <ProjectBackupDialog
+          projectPath={project?.path || workspace?.root_path}
+          dirty={dirtyDocumentCount > 0 || !!documentDirty}
+          onClose={() => setProjectBackupOpen(false)}
+        />
+      )}
       <ProjectContentExportDialog
         open={exportProjectContentOpen}
         onClose={() => setExportProjectContentOpen(false)}
@@ -8613,6 +8643,18 @@ export function StoryWriterWorkspace({
         workspace={workspace}
         onWorkspaceChange={onImportExportWorkspaceChange || (() => undefined)}
       />
+      {restoreProjectPath && restoreProjectPath === (project?.path || workspace?.root_path) && (
+        <DeletedWorkDialog
+          key={restoreProjectPath}
+          projectPath={restoreProjectPath}
+          onClose={() => setRestoreProjectPath(null)}
+          onRestored={(next) => {
+            onImportExportWorkspaceChange?.(next);
+            setRestoreProjectPath(null);
+            toast('Restored saved work to its original location.', 'check');
+          }}
+        />
+      )}
       <DeleteConfirmationModal
         open={!!pendingDeleteDocument}
         title={pendingDeleteDocument?.confirmation?.title || ''}
@@ -8953,6 +8995,7 @@ export function StoryWriterHome({
   const [settingsGroup, setSettingsGroup] = useState(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [homeFeedback, setHomeFeedback] = useState(null);
+  const [restoreProjectOpen, setRestoreProjectOpen] = useState(false);
   const aiConfigured = hasUsableModelProfile(modelProfiles, activeModelProfileId);
   const homeAccessibilityReport = useMemo(
     () => buildAccessibilityBasicsReport(coreAccessibilityChecks()),
@@ -8990,6 +9033,7 @@ export function StoryWriterHome({
 
   useEffect(() => {
     const onKey = (event) => {
+      if (event.target?.closest?.('dialog.project-backup')) return;
       if (event.key === 'Escape') {
         setPaletteOpen(false);
         return;
@@ -9026,6 +9070,7 @@ export function StoryWriterHome({
     const [key, ...rest] = String(action || '').split(':');
     const arg = rest.join(':');
     if (key === 'newStory') openNewProject();
+    else if (key === 'restoreProjectBackup') setRestoreProjectOpen(true);
     else if (key === 'openProject') onOpenProject?.();
     else if (key === 'openRecent' && arg && arg !== 'none') onOpenRecentProject?.(arg);
     else if (key === 'manageRecentProjects') {
@@ -9070,6 +9115,7 @@ export function StoryWriterHome({
         onNewStory={openNewProject}
         onOpenSettings={openSettings}
       />
+      {restoreProjectOpen && <ProjectBackupDialog onClose={() => setRestoreProjectOpen(false)} />}
       {homeFeedback && (
         <div className="feedback-center" role="status">
           {homeFeedback}

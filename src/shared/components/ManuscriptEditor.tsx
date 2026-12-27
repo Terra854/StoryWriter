@@ -11,7 +11,7 @@ import {
   Transaction,
   type Extension,
 } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { EditorView, keymap, type ViewUpdate } from '@codemirror/view';
 import {
   defaultKeymap,
   history,
@@ -202,7 +202,7 @@ export function ManuscriptEditor({
           ),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              const nextValue = update.state.doc.toString();
+              const nextValue = editedSource(valueRef.current, update);
               valueRef.current = nextValue;
               onChangeRef.current(nextValue);
               reportHistoryDepth(update.view);
@@ -224,12 +224,12 @@ export function ManuscriptEditor({
       // prop to that document would insert another line break and dirty it on open.
       const nextValue = rawValue.replace(/\r\n?/g, '\n');
       if (view.state.doc.toString() === nextValue) {
-        valueRef.current = nextValue;
+        valueRef.current = rawValue;
         return;
       }
       const currentValue = view.state.doc.toString();
       const change = minimalTextChange(currentValue, nextValue);
-      valueRef.current = nextValue;
+      valueRef.current = rawValue;
       view.dispatch({
         changes: {
           from: change.from,
@@ -390,6 +390,32 @@ export function ManuscriptEditor({
   }, [documentKey, historyScopeKey, scrollTarget, value]);
 
   return <div ref={hostRef} className={className} />;
+}
+
+/** Project edits back onto the raw text. CodeMirror counts every line separator as one unit. */
+function editedSource(raw: string, update: ViewUpdate): string {
+  const next = update.state.doc.toString();
+  if (!raw.includes('\r')) return next;
+  // An externally supplied replacement already contains the intended separators.
+  if (raw.replace(/\r\n?/g, '\n') === next) return raw;
+  const separator = raw.match(/\r\n?|\n/)?.[0] ?? '\n';
+  let at = 0;
+  let position = 0;
+  let result = '';
+  // Changes arrive in ascending order, so each original code unit is scanned at most once.
+  function advance(target: number) {
+    while (position < target && at < raw.length) {
+      at += raw[at] === '\r' && raw[at + 1] === '\n' ? 2 : 1;
+      position += 1;
+    }
+  }
+  update.changes.iterChanges((from, to, _start, _end, inserted) => {
+    const previous = at;
+    advance(from);
+    result += raw.slice(previous, at) + inserted.sliceString(0, inserted.length, separator);
+    advance(to);
+  });
+  return result + raw.slice(at);
 }
 
 /**

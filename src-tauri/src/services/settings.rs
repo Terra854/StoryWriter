@@ -2,11 +2,15 @@
 // handlers remain small and predictable.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+// Serialize whole-file publication and resets across windows. No lock is held over network I/O.
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 use serde_json::{json, Value};
 
 use crate::models::settings::{default_settings_values, Settings, SettingsResponse};
-use crate::services::project_store::json_store::{read_json, write_json};
+use crate::services::project_store::json_store::write_json;
 use crate::services::project_store::recent_projects::default_app_data_dir;
 
 /// Implements the settings path operation for Settings.
@@ -21,6 +25,7 @@ pub fn get_settings() -> Result<SettingsResponse, String> {
 
 /// Implements the get settings in operation for Settings.
 pub fn get_settings_in(app_data_dir: impl AsRef<Path>) -> Result<SettingsResponse, String> {
+    let _guard = SETTINGS_LOCK.lock().map_err(|_| "Settings storage unavailable.")?;
     let (settings, warnings) = read_settings_file(app_data_dir.as_ref())?;
     Ok(SettingsResponse { settings, warnings })
 }
@@ -36,7 +41,15 @@ pub fn update_settings_in(
     settings: Settings,
 ) -> Result<SettingsResponse, String> {
     let app_data_dir = app_data_dir.as_ref();
-    let (normalized, warnings) = normalize_settings(settings);
+    let _guard = SETTINGS_LOCK.lock().map_err(|_| "Settings storage unavailable.")?;
+    // Never replace an unreadable original. Reload under the write lock so partial
+    // updates preserve other keys and a missing privacy choice stays fail-closed.
+    let (existing, _) = read_settings_file(app_data_dir)?;
+    let mut next = settings;
+    let mut merged = existing.values;
+    merged.extend(next.values);
+    next.values = merged;
+    let (normalized, warnings) = normalize_settings(next);
     write_json(settings_path(app_data_dir), &normalized)?;
     Ok(SettingsResponse { settings: normalized, warnings })
 }
@@ -52,6 +65,7 @@ pub fn reset_settings_group_in(
     group: &str,
 ) -> Result<SettingsResponse, String> {
     let app_data_dir = app_data_dir.as_ref();
+    let _guard = SETTINGS_LOCK.lock().map_err(|_| "Settings storage unavailable.")?;
     let (mut settings, mut warnings) = read_settings_file(app_data_dir)?;
     let defaults = default_settings_values();
     let prefix = format!("{group}.");
@@ -76,16 +90,44 @@ pub fn reset_settings_group_in(
     Ok(SettingsResponse { settings, warnings })
 }
 
-/// Implements the read settings file operation for Settings.
+/// Only a genuinely absent file gets first-launch defaults. Permission errors,
+/// broken links and corrupt JSON must remain visible and leave original bytes intact.
 fn read_settings_file(app_data_dir: &Path) -> Result<(Settings, Vec<String>), String> {
     let path = settings_path(app_data_dir);
-    if !path.exists() {
-        return Ok((Settings::default(), Vec::new()));
-    }
-
-    let settings = read_json::<Settings>(&path)
-        .map_err(|error| format!("Could not read app settings: {error}"))?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok((Settings::default(), Vec::new()))
+        }
+        Err(error) => {
+            return Err(format!(
+                "Could not read app settings. Check file access and retry. {error}"
+            ))
+        }
+    };
+    let settings = serde_json::from_slice::<Settings>(&bytes).map_err(|error| {
+        format!("Cannot load settings.json. Repair the original file and retry. {error}")
+    })?;
     Ok(normalize_settings(settings))
+}
+
+/// Re-read the acknowledged privacy choice for each attempt, including retries.
+pub fn require_model_access() -> Result<(), String> {
+    require_model_access_in(&default_app_data_dir())
+}
+
+/// An unavailable preference never acts as permission, including for localhost.
+pub(crate) fn require_model_access_in(root: &Path) -> Result<(), String> {
+    let settings = get_settings_in(root)
+        .map_err(|_| "Local-only protection blocked the request. Check app settings and retry.")?;
+    if settings.settings.values.get("privacy.localOnly").and_then(Value::as_bool) != Some(false) {
+        return Err("Local-only mode blocks model connections. Review Privacy in Settings.".into());
+    }
+    Ok(())
 }
 
 /// Implements the normalize settings operation for Settings.
@@ -98,9 +140,53 @@ fn normalize_settings(mut settings: Settings) -> (Settings, Vec<String>) {
         values.insert("appearance.theme".to_string(), json!(settings.active_theme.clone()));
     }
 
-    for (key, value) in settings.values {
-        values.insert(key, value);
+    let privacy_valid = settings.values.get("privacy.localOnly").is_some_and(Value::is_boolean);
+    values.extend(settings.values);
+    if !privacy_valid {
+        values.insert("privacy.localOnly".into(), json!(true));
+        warnings.push("Missing or invalid 'privacy.localOnly'. Model connections are blocked until you review Privacy.".into());
     }
+    for (key, default) in &defaults {
+        if default.is_boolean() && !values[key].is_boolean() {
+            restore_default(&mut values, key, &mut warnings);
+        }
+    }
+    normalize_select(
+        &mut values,
+        "appearance.accent",
+        &["#d4a24c", "#7aa9d6", "#9b8ad6", "#7fb798", "#d97a64", "#c9a4d6"],
+        &mut warnings,
+    );
+    normalize_select(
+        &mut values,
+        "backup.snapInterval",
+        &["1m", "5m", "15m", "60m", "save"],
+        &mut warnings,
+    );
+    normalize_select(
+        &mut values,
+        "backup.retain",
+        &["7", "30", "90", "365", "forever"],
+        &mut warnings,
+    );
+    normalize_select(
+        &mut values,
+        "backup.cloud",
+        &["off", "icloud", "dropbox", "s3"],
+        &mut warnings,
+    );
+    normalize_select(
+        &mut values,
+        "editor.dictionary",
+        &["en-us", "en-gb", "en-au", "fr", "de", "es", "custom"],
+        &mut warnings,
+    );
+    normalize_select(
+        &mut values,
+        "adv.logLevel",
+        &["error", "warn", "info", "debug", "trace"],
+        &mut warnings,
+    );
 
     normalize_select(
         &mut values,
@@ -175,8 +261,67 @@ fn normalize_number(
 
 /// Implements the restore default operation for Settings.
 fn restore_default(values: &mut BTreeMap<String, Value>, key: &str, warnings: &mut Vec<String>) {
-    if let Some(default_value) = default_settings_values().remove(key) {
+    // Corrupt automation settings must not opt the author into project writes.
+    if key == "general.autosave" {
+        values.insert(key.into(), json!("manual"));
+    } else if let Some(default_value) = default_settings_values().remove(key) {
         values.insert(key.to_string(), default_value);
     }
     warnings.push(format!("Invalid setting '{key}' was reset to a safe default."));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A malformed file cannot silently authorize network use or be replaced on a retry.
+    #[test]
+    fn privacy_requires_a_valid_saved_choice_and_keeps_unreadable_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(require_model_access_in(root).is_ok());
+        for data in
+            [json!({}), json!({"values":{}}), json!({"values":{"privacy.localOnly":"false"}})]
+        {
+            std::fs::write(settings_path(root), data.to_string()).unwrap();
+            let result = get_settings_in(root).unwrap();
+            assert_eq!(result.settings.values["privacy.localOnly"], true);
+            assert!(result.warnings.iter().any(|s| s.contains("privacy.localOnly")));
+            assert!(require_model_access_in(root).is_err());
+            let mut settings = result.settings;
+            // A second window submits only the keys changed there.
+            settings.values.clear();
+            settings.values.insert("editor.fontSize".into(), json!(20));
+            update_settings_in(root, settings).unwrap();
+            assert!(require_model_access_in(root).is_err());
+        }
+        std::fs::write(settings_path(root), b"{broken").unwrap();
+        assert!(get_settings_in(root).is_err());
+        assert!(require_model_access_in(root).is_err());
+        assert!(update_settings_in(root, Settings::default()).is_err());
+        assert_eq!(std::fs::read(settings_path(root)).unwrap(), b"{broken");
+    }
+
+    /// Validation runs before acknowledgement and survives a cold reload.
+    #[test]
+    fn invalid_types_and_retention_cannot_look_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        for (key, value) in [
+            ("backup.retain", json!("nonsense")),
+            ("appearance.statusBar", json!("yes")),
+            ("privacy.localOnly", json!(0)),
+            ("general.autosave", json!("fast")),
+            ("appearance.accent", json!("#invalid")),
+        ] {
+            settings.values.insert(key.to_owned(), value);
+        }
+        let result = update_settings_in(dir.path(), settings).unwrap();
+        assert_eq!(result.warnings.len(), 5);
+        assert_eq!(result.settings.values["backup.retain"], "90");
+        assert_eq!(result.settings.values["privacy.localOnly"], true);
+        assert_eq!(result.settings.values["appearance.statusBar"], true);
+        assert_eq!(result.settings.values["general.autosave"], "manual");
+        assert_eq!(get_settings_in(dir.path()).unwrap().settings, result.settings);
+    }
 }

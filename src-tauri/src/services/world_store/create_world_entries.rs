@@ -7,16 +7,28 @@ use crate::models::world_entry::WorldEntry;
 use crate::models::world_store_create_world_entries::{
     CreateWorldEntryRequest, WorldEntryResponse,
 };
-use crate::services::project_store::json_store::{read_json, write_json};
+use crate::services::document_store::{
+    retired::is_retired,
+    structural::{ensure_folder, occupied, pretty},
+};
+use crate::services::project_store::json_store::read_json;
 use crate::services::project_store::manifest_repository::read_manifest;
-use crate::services::project_store::markdown_store::write_markdown;
 use crate::services::project_store::project_lifecycle;
 
 use super::create_world_categories::{read_world_categories, slugify, unique_id};
 
 /// Implements the create world entry operation for Create world entries.
 pub fn create_world_entry(request: CreateWorldEntryRequest) -> Result<WorldEntryResponse, String> {
+    create_world_entry_with_content(request, "")
+}
+
+/// Publish imported notes with their metadata under the same claimed identity.
+pub(crate) fn create_world_entry_with_content(
+    request: CreateWorldEntryRequest,
+    notes: &str,
+) -> Result<WorldEntryResponse, String> {
     let root = Path::new(&request.project_path);
+    let mut tx = crate::services::project_store::atomic_write::SaveTransaction::begin(root)?;
     let manifest = read_manifest(root)?;
     let categories = read_world_categories(root)?;
     if !categories.iter().any(|category| category.id == request.category_id) {
@@ -24,13 +36,24 @@ pub fn create_world_entry(request: CreateWorldEntryRequest) -> Result<WorldEntry
     }
 
     // Retirements and creation share the editor lock so an identity is never recycled mid-delete.
-    let _lock = crate::services::project_store::atomic_write::SaveTransaction::begin(root)?;
+    ensure_folder(root, Path::new("world/entries"))?;
     let existing = read_world_entries(root)?;
     let retired = retired_ids(root)?;
     let name = required_name(&request.name, "World entry name is required.")?;
-    let id = unique_id("entry", &name, |candidate| {
-        retired.contains(candidate) || existing.iter().any(|entry| entry.id == candidate)
-    });
+    let entries_root = root.join("world/entries");
+    let base = unique_id("entry", &name, |_| false);
+    let mut id = base.clone();
+    let mut suffix = 2;
+    while retired.contains(&id)
+        || existing.iter().any(|entry| entry.id == id)
+        || is_retired(root, "world_entry", None, &id)?
+        || occupied(&entries_root.join(format!("{id}.md")))?
+        || occupied(&entries_root.join(format!("{id}.json")))?
+        || occupied(&entries_root.join(format!("{id}.facts.jsonl")))?
+    {
+        id = format!("{base}_{suffix}");
+        suffix += 1;
+    }
     let notes_path = format!("world/entries/{id}.md");
     let entry = WorldEntry {
         id: id.clone(),
@@ -44,10 +67,11 @@ pub fn create_world_entry(request: CreateWorldEntryRequest) -> Result<WorldEntry
         pinned: false,
     };
 
-    let entries_root = root.join("world").join("entries");
-    fs::create_dir_all(&entries_root).map_err(|error| error.to_string())?;
-    write_json(entries_root.join(format!("{id}.json")), &entry)?;
-    write_markdown(root.join(notes_path), "")?;
+    tx.stage(&root.join(notes_path), None, notes.to_owned())?;
+    // Reserve the optional sidecar too, so a conflicting file cannot become inherited facts.
+    tx.stage(&entries_root.join(format!("{id}.facts.jsonl")), None, String::new())?;
+    tx.stage(&entries_root.join(format!("{id}.json")), None, pretty(&entry)?)?;
+    tx.commit()?;
 
     Ok(WorldEntryResponse { entry, workspace: project_lifecycle::read_workspace(root)? })
 }

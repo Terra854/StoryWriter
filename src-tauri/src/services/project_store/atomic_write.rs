@@ -9,7 +9,17 @@ use uuid::Uuid;
 
 /// A unique sibling keeps concurrent writes from sharing or truncating one temporary file.
 pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> Result<(), String> {
-    let path = path.as_ref();
+    publish_bytes(path.as_ref(), content, false)
+}
+
+/// Restore and initial publication must never replace an unrelated target.
+pub(crate) fn write_new_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    publish_bytes(path, content, true)
+}
+
+/// New source files must appear complete without ever replacing a racing writer's file.
+/// A sibling move on Windows avoids a transient delete-pending link during the next save.
+fn publish_bytes(path: &Path, content: &[u8], exclusive: bool) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing output directory")?;
     fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     let tmp = parent.join(format!(".storywriter-{}.tmp", Uuid::new_v4().simple()));
@@ -19,7 +29,20 @@ pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> Result<(), String
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)?;
+        if exclusive {
+            #[cfg(windows)]
+            move_new(&tmp, path)?;
+            #[cfg(not(windows))]
+            {
+                fs::hard_link(&tmp, path)?;
+                fs::remove_file(&tmp)?;
+            }
+        } else {
+            #[cfg(windows)]
+            replace_checked(path, || fs::rename(&tmp, path))?;
+            #[cfg(not(windows))]
+            fs::rename(&tmp, path)?;
+        }
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
@@ -27,7 +50,92 @@ pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> Result<(), String
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result.map_err(|err| err.to_string())
+    result.map_err(|err| {
+        format!(
+            "Could not {} {}. {err}",
+            if exclusive { "create" } else { "replace" },
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })
+}
+
+/// Windows can briefly deny replacement of a newly published file. A delayed retry must not
+/// replace an external edit that arrived while the destination was busy.
+#[cfg(windows)]
+fn replace_checked(
+    path: &Path,
+    mut publish: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    fn baseline(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    let original = baseline(path)?;
+    for delay in [5, 15, 45, 100] {
+        match publish() {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                if path.is_symlink() || baseline(path)? != original {
+                    return Err(std::io::Error::other(conflict()));
+                }
+            }
+            result => return result,
+        }
+    }
+    publish()
+}
+
+/// Reproduce a denied replace both with and without an intervening independent writer.
+#[test]
+#[cfg(windows)]
+fn delayed_replacement_rechecks_the_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("entry.json");
+    fs::write(&path, "before").unwrap();
+    for changed in [false, true] {
+        let mut attempts = 0;
+        let result = replace_checked(&path, || {
+            attempts += 1;
+            if attempts == 1 {
+                if changed {
+                    fs::write(&path, "outside").unwrap();
+                }
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            Ok(())
+        });
+        if changed {
+            assert!(result.unwrap_err().to_string().contains("save_conflict"));
+            assert_eq!(attempts, 1);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "outside");
+        } else {
+            result.unwrap();
+            assert_eq!(attempts, 2);
+        }
+    }
+}
+
+/// Move a synced staging file or directory without replacing a racing destination.
+#[cfg(windows)]
+pub(crate) fn move_new(stage: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(source: *const u16, destination: *const u16) -> i32;
+    }
+    let from: Vec<_> = stage.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<_> = target.as_os_str().encode_wide().chain([0]).collect();
+    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+        return Err(std::io::Error::from(ErrorKind::InvalidInput));
+    }
+    // SAFETY: Both buffers contain a single terminating NUL and live through the call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Fingerprint exact bytes including missing optional files and component boundaries.
@@ -88,9 +196,10 @@ impl<'a> SaveTransaction<'a> {
     pub fn begin(root: &'a Path) -> Result<Self, String> {
         let history = root.join("revisions");
         fs::create_dir_all(&history).map_err(|e| e.to_string())?;
-        if !fs::canonicalize(&history)
-            .map_err(|e| e.to_string())?
-            .starts_with(fs::canonicalize(root).map_err(|e| e.to_string())?)
+        if fs::canonicalize(&history).map_err(|e| e.to_string())?
+            != fs::canonicalize(root).map_err(|e| e.to_string())?.join("revisions")
+            || history.join(".editor-save.lock").is_symlink()
+            || history.join(".pending-editor-save").is_symlink()
         {
             return Err("Invalid revision directory.".into());
         }
@@ -110,6 +219,7 @@ impl<'a> SaveTransaction<'a> {
             tx.publish()?;
             tx.changes.clear();
         }
+        crate::services::document_store::trash::recover_pending_locked(root)?;
         Ok(tx)
     }
 
@@ -127,6 +237,10 @@ impl<'a> SaveTransaction<'a> {
                 name.ends_with(".md") || name.ends_with(".json") || name.ends_with(".facts.jsonl")
             }
             ["stories", _, "manuscript", name] => name.ends_with(".md") || name.ends_with(".json"),
+            ["stories", _, "story.json" | "outline.json"]
+            | ["storywriter.project.json"]
+            | ["world", "categories.json"] => true,
+            ["revisions", "repair", name] => name.ends_with(".jsonl"),
             ["revisions", "patches", name] => {
                 name.ends_with(".md") || name.ends_with(".world.json")
             }
@@ -136,11 +250,13 @@ impl<'a> SaveTransaction<'a> {
         if !valid {
             return Err("Invalid save journal target.".into());
         }
-        let path = self.root.join(relative);
+        let path = self.root.join(&relative);
         let canonical = fs::canonicalize(self.root).map_err(|e| e.to_string())?;
         let parent = fs::canonicalize(path.parent().ok_or("Invalid save target.")?)
             .map_err(|e| e.to_string())?;
-        if !parent.starts_with(canonical) || path.is_symlink() {
+        if parent != canonical.join(relative.parent().ok_or("Invalid save target.")?)
+            || path.is_symlink()
+        {
             return Err("Save path must stay within the project.".into());
         }
         Ok(path)
@@ -173,7 +289,7 @@ impl<'a> SaveTransaction<'a> {
             }
         }
         let bytes = serde_json::to_vec(&self.changes).map_err(|e| e.to_string())?;
-        write_atomic(self.journal(), &bytes)?;
+        write_new_atomic(&self.journal(), &bytes)?;
         self.prepared = true;
         Ok(())
     }
@@ -182,7 +298,20 @@ impl<'a> SaveTransaction<'a> {
     fn publish(&self) -> Result<(), String> {
         for entry in &self.changes {
             let current = read_optional(&self.target(&entry.relative)?)?;
-            if current != entry.before && current.as_ref() != Some(&entry.after) {
+            if current != entry.before && (self.prepared || current.as_ref() != Some(&entry.after))
+            {
+                // No source has been touched yet. Only a newly created journal with our exact
+                // bytes can be cancelled. A reopened journal may already be partly published.
+                if self.prepared {
+                    let journal = self.journal();
+                    let ours = serde_json::to_vec(&self.changes).map_err(|e| e.to_string())?;
+                    if !journal.is_symlink() && fs::read(&journal).is_ok_and(|bytes| bytes == ours)
+                    {
+                        fs::remove_file(&journal).map_err(|e| {
+                            format!("{} Could not cancel this pending save: {e}", conflict())
+                        })?;
+                    }
+                }
                 return Err(conflict());
             }
         }
@@ -196,9 +325,10 @@ impl<'a> SaveTransaction<'a> {
             if current != entry.before {
                 return Err(conflict());
             }
-            write_atomic(&path, entry.after.as_bytes())?;
+            publish_bytes(&path, entry.after.as_bytes(), entry.before.is_none())?;
         }
-        fs::remove_file(self.journal()).map_err(|e| e.to_string())
+        fs::remove_file(self.journal())
+            .map_err(|e| format!("Could not retire the published save journal. {e}"))
     }
 
     /// A successful acknowledgement means every file and the revision are committed.
@@ -211,9 +341,12 @@ impl<'a> SaveTransaction<'a> {
 }
 
 /// Opening a project without a pending journal never requires a writable lock file.
-pub fn recover_editor_save(root: &Path) -> Result<(), String> {
-    if root.join("revisions/.pending-editor-save").try_exists().map_err(|e| e.to_string())? {
+pub fn recover_editor_save(root: &Path) -> Result<bool, String> {
+    if root.join("revisions/.pending-editor-save").try_exists().map_err(|e| e.to_string())?
+        || root.join("trash/pending.json").try_exists().map_err(|e| e.to_string())?
+    {
         drop(SaveTransaction::begin(root)?);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }

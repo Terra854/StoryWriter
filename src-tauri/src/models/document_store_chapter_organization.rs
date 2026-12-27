@@ -40,3 +40,29 @@ pub struct ReorderChaptersResponse {
     pub documents: Vec<ManuscriptDocument>,
     pub workspace: ProjectWorkspace,
 }
+
+/// Open tabs contribute their saved fingerprint. Closed documents also carry the reviewed tree row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChapterGuard {
+    pub story_id: String,
+    pub document_id: String,
+    pub disk_version: String,
+    pub reviewed: Option<ManuscriptDocument>,
+}
+
+/// Tie each new version to exactly the baseline that authorized this structural operation.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterVersion {
+    pub story_id: String,
+    pub document_id: String,
+    pub previous: String,
+    pub disk_version: String,
+}
+
+/// Keep existing response fields and attach per-owner version acknowledgements for open tabs.
+#[derive(Debug, Serialize)]
+pub struct CheckedChange<T> {
+    #[serde(flatten)]
+    pub result: T,
+    pub versions: Vec<ChapterVersion>,
+}

@@ -159,7 +159,8 @@ fn write_recent_projects(
     fs::create_dir_all(app_data_dir).map_err(|error| error.to_string())?;
     let path = recent_projects_path(app_data_dir.to_path_buf());
     let contents = serde_json::to_string_pretty(projects).map_err(|error| error.to_string())?;
-    fs::write(path, format!("{contents}\n")).map_err(|error| error.to_string())
+    // A crash while updating recents must leave the previous list readable.
+    super::atomic_write::write_atomic(path, format!("{contents}\n").as_bytes())
 }
 
 /// Implements the project stats for root operation for Recent projects.

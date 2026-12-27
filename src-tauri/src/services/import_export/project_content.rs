@@ -15,16 +15,14 @@ use crate::models::import_export::{
 };
 use crate::models::world_store_create_world_categories::CreateWorldCategoryRequest;
 use crate::models::world_store_create_world_entries::CreateWorldEntryRequest;
-use crate::models::world_store_edit_world_entries::{
-    ReadWorldEntryRequest, UpdateWorldEntryRequest,
-};
-use crate::services::document_store::create_chapters::create_chapter;
+use crate::models::world_store_edit_world_entries::ReadWorldEntryRequest;
+use crate::services::document_store::create_chapters::create_chapter_with_content;
 use crate::services::project_store::project_lifecycle;
 use crate::services::world_store::create_world_categories::{
     create_world_category, read_world_categories,
 };
-use crate::services::world_store::create_world_entries::create_world_entry;
-use crate::services::world_store::edit_world_entries::{read_world_entry, update_world_entry};
+use crate::services::world_store::create_world_entries::create_world_entry_with_content;
+use crate::services::world_store::edit_world_entries::read_world_entry;
 
 /// Implements the export project content operation for Project content.
 pub fn export_project_content(
@@ -259,19 +257,15 @@ fn import_manuscript_document(
         return Err("Target story was not found.".to_string());
     }
 
-    let created = create_chapter(CreateChapterRequest {
-        project_path: root.to_string_lossy().to_string(),
-        story_id: Some(story_id.clone()),
-        title: title.trim().to_string(),
-        kind: "chapter".to_string(),
-        status: "draft".to_string(),
-    })?;
-    project_lifecycle::save_document_with_title_without_revision(
-        root,
-        &story_id,
-        &created.document.id,
+    let created = create_chapter_with_content(
+        CreateChapterRequest {
+            project_path: root.to_string_lossy().to_string(),
+            story_id: Some(story_id.clone()),
+            title: title.trim().to_string(),
+            kind: "chapter".to_string(),
+            status: "draft".to_string(),
+        },
         body.trim_end(),
-        Some(title),
     )?;
     Ok(ImportedItem {
         item_id: created.document.id,
@@ -289,24 +283,16 @@ fn import_world_entry(
     body: &str,
 ) -> Result<ImportedItem, String> {
     let category_id = ensure_import_category(root, request.world_category_id.as_deref())?;
-    let created = create_world_entry(CreateWorldEntryRequest {
-        project_path: root.to_string_lossy().to_string(),
-        category_id: category_id.clone(),
-        name: title.trim().to_string(),
-        status: "draft".to_string(),
-        summary: first_non_heading_sentence(body),
-    })?;
-    update_world_entry(UpdateWorldEntryRequest {
-        project_path: root.to_string_lossy().to_string(),
-        entry_id: created.entry.id.clone(),
-        category_id,
-        name: title.trim().to_string(),
-        aliases: Vec::new(),
-        status: "draft".to_string(),
-        summary: first_non_heading_sentence(body),
-        notes: body.trim_end().to_string(),
-        facts: Vec::new(),
-    })?;
+    let created = create_world_entry_with_content(
+        CreateWorldEntryRequest {
+            project_path: root.to_string_lossy().to_string(),
+            category_id,
+            name: title.trim().to_string(),
+            status: "draft".to_string(),
+            summary: first_non_heading_sentence(body),
+        },
+        body.trim_end(),
+    )?;
     Ok(ImportedItem {
         item_id: created.entry.id,
         kind: "world_entry".to_string(),

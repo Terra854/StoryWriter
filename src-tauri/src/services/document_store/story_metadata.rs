@@ -3,11 +3,12 @@
 use std::fs;
 use std::path::Path;
 
+use super::structural;
 use crate::models::document_store_story_metadata::{
     UpdateStoryMetadataRequest, UpdateStoryMetadataResponse,
 };
 use crate::models::story::Story;
-use crate::services::project_store::manifest_repository::{read_manifest, write_manifest};
+use crate::services::project_store::atomic_write::SaveTransaction;
 use crate::services::project_store::path_safety::join_project_path;
 use crate::services::project_store::project_lifecycle::{now_rfc3339, read_workspace};
 
@@ -15,8 +16,17 @@ use crate::services::project_store::project_lifecycle::{now_rfc3339, read_worksp
 pub fn update_story_metadata(
     request: UpdateStoryMetadataRequest,
 ) -> Result<UpdateStoryMetadataResponse, String> {
+    update_checked(request, None)
+}
+
+/// Compare the reviewed story with the locked, on-disk owner before changing its fields.
+pub fn update_checked(
+    request: UpdateStoryMetadataRequest,
+    reviewed: Option<Story>,
+) -> Result<UpdateStoryMetadataResponse, String> {
     let root = Path::new(&request.project_path);
-    let mut manifest = read_manifest(root)?;
+    let mut tx = SaveTransaction::begin(root)?;
+    let (mut manifest, raw_manifest) = structural::manifest(root)?;
     let workspace_before = read_workspace(root)?;
     let story_id = request.story_id.trim();
     let name = request.name.trim();
@@ -33,6 +43,20 @@ pub fn update_story_metadata(
         .find(|candidate| candidate.id == story_id)
         .ok_or_else(|| "Story was not found.".to_string())?;
 
+    crate::services::project_store::project_lifecycle::manuscript_metadata_path(
+        root, story_id, "chapter",
+    )?;
+    let path = join_project_path(root, format!("stories/{story_id}/story.json"))?;
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let current: Story = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if current.project_id != manifest.id
+        || &current != existing_story
+        || reviewed.as_ref().is_some_and(|before| *before != current)
+    {
+        return Err(
+            "save_conflict: Story metadata changed. Refresh and review before editing.".into()
+        );
+    }
     let story = Story {
         id: existing_story.id.clone(),
         project_id: existing_story.project_id.clone(),
@@ -44,9 +68,11 @@ pub fn update_story_metadata(
         display_order: existing_story.display_order,
     };
 
-    write_json_file(join_project_path(root, format!("stories/{story_id}/story.json"))?, &story)?;
+    let after = structural::merged(&raw, serde_json::json!(&story))?;
+    tx.stage(&path, Some(raw), after)?;
     manifest.updated_at = now_rfc3339();
-    write_manifest(root, &manifest)?;
+    structural::stage_manifest(&mut tx, root, raw_manifest, &manifest)?;
+    tx.commit()?;
 
     Ok(UpdateStoryMetadataResponse { story, workspace: read_workspace(root)? })
 }
@@ -71,10 +97,4 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
-}
-
-/// Implements the write json file operation for Story metadata.
-fn write_json_file<T: serde::Serialize>(path: impl AsRef<Path>, value: &T) -> Result<(), String> {
-    let contents = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(path, format!("{contents}\n")).map_err(|error| error.to_string())
 }

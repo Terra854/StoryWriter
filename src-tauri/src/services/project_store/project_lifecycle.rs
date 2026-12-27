@@ -15,7 +15,6 @@ use crate::models::project_workspace::{
     ProjectDocumentContent, ProjectOpenDocumentTab, ProjectWorkspace,
 };
 use crate::models::story::Story;
-use crate::models::world_entry::WorldEntry;
 use crate::services::revisions::revision_history::{manuscript_target, stage_revision};
 use crate::services::world_store::create_world_categories::read_world_categories;
 use crate::services::world_store::create_world_entries::read_world_entries;
@@ -79,7 +78,8 @@ pub fn open_project(root: impl AsRef<Path>) -> Result<Project, String> {
     }
 
     ensure_project_layout(root)?;
-    recover_editor_save(root)?;
+    // Either journal can repair the selected owner. Do not return its pre-recovery snapshot.
+    let manifest = if recover_editor_save(root)? { read_manifest(root)? } else { manifest };
 
     // Older recovery logs contained provider text without an expiry. Cleanup failure must
     // never prevent access to the manuscript. Capture management also reports it on access.
@@ -143,8 +143,18 @@ pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String
     let calendar = crate::services::world_store::calendar_configuration::read_calendar(root)?;
     let timeline_events =
         crate::services::world_store::timeline_events::read_timeline_events(root)?;
-    let workspace_state = read_workspace_state(root)?;
-    let open_tabs = workspace_open_tabs(&workspace_state, &documents, &world_entries);
+    // Session state is a convenience. Keep structural operations strict, but allow a safe
+    // read of healthy writing even when this one file cannot be parsed or opened.
+    let (workspace_state, session_warning) = match read_workspace_state(root) {
+        Ok(state) => (state, None),
+        Err(error) => (
+            WorkspaceState::default(),
+            Some(format!(
+                "Opened without the saved tabs. The damaged workspace-state.json will be preserved before repair. {error}"
+            )),
+        ),
+    };
+    let open_tabs = workspace_open_tabs(&workspace_state);
     let active_tab_id = workspace_state
         .active_tab_id
         .filter(|active_tab_id| open_tabs.iter().any(|tab| tab.id == *active_tab_id));
@@ -158,6 +168,7 @@ pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String
         active_tab_id,
         open_tabs,
         tabs_initialized: workspace_state.tabs_initialized,
+        session_warning,
         stories,
         documents,
         world_categories,
@@ -231,7 +242,28 @@ pub fn save_workspace_open_tabs(
     active_tab_id: Option<String>,
 ) -> Result<ProjectWorkspace, String> {
     let root = root.as_ref();
+    // Tab changes share the project manifest with chapter operations. Hold the editor lock
+    // across both session and manifest updates so another writer cannot lose its selection.
+    let _guard = SaveTransaction::begin(root)?;
     let mut normalized_tabs = Vec::new();
+    let state_path = workspace_state_path(root);
+    let original = match fs::read(&state_path) {
+        Ok(bytes) => match serde_json::from_slice::<WorkspaceState>(&bytes) {
+            Ok(state) => state,
+            Err(_) => {
+                // Never truncate the damaged record or reuse a previous rescue file.
+                use std::io::Write;
+                let rescue = root.join(format!("workspace-state.damaged-{}.json", Uuid::new_v4()));
+                let mut file = fs::File::create_new(&rescue).map_err(|error| error.to_string())?;
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|error| error.to_string())?;
+                WorkspaceState::default()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WorkspaceState::default(),
+        Err(error) => return Err(error.to_string()),
+    };
 
     for tab in open_tabs {
         let kind = normalized_tab_kind(&tab.kind);
@@ -240,7 +272,9 @@ pub fn save_workspace_open_tabs(
             else {
                 continue;
             };
-            if !read_world_entries(root)?.iter().any(|entry| entry.id == entry_id) {
+            if !original.open_tabs.iter().any(|old| old.entry_id.as_deref() == Some(entry_id))
+                && !read_world_entries(root)?.iter().any(|entry| entry.id == entry_id)
+            {
                 continue;
             }
             if normalized_tabs.iter().any(|existing: &WorkspaceStateTab| {
@@ -260,7 +294,15 @@ pub fn save_workspace_open_tabs(
             if story_id.is_empty() || document_id.is_empty() {
                 continue;
             }
-            read_document_metadata(root, story_id, document_id)?;
+            // A saved tab may be temporarily unavailable. Keep its qualified identity so the
+            // client can retry it later, while still validating newly requested identities.
+            if !original.open_tabs.iter().any(|old| {
+                old.kind == "manuscript"
+                    && old.story_id == story_id
+                    && old.document_id == document_id
+            }) {
+                read_document_metadata(root, story_id, document_id)?;
+            }
             if normalized_tabs.iter().any(|existing: &WorkspaceStateTab| {
                 existing.kind == "manuscript"
                     && existing.story_id == story_id
@@ -281,17 +323,23 @@ pub fn save_workspace_open_tabs(
         normalized_tabs.iter().any(|tab| workspace_tab_id(tab).as_deref() == Some(active.as_str()))
     });
 
-    write_workspace_state(
-        root,
-        &WorkspaceState {
-            open_tabs: normalized_tabs.clone(),
-            active_tab_id: normalized_active_tab_id.clone(),
-            tabs_initialized: true,
-            last_workspace_mode: Some("files".to_string()),
-        },
-    )?;
+    if !original.tabs_initialized
+        || original.open_tabs != normalized_tabs
+        || original.active_tab_id != normalized_active_tab_id
+    {
+        write_workspace_state(
+            root,
+            &WorkspaceState {
+                open_tabs: normalized_tabs.clone(),
+                active_tab_id: normalized_active_tab_id.clone(),
+                tabs_initialized: true,
+                last_workspace_mode: original.last_workspace_mode.or_else(|| Some("files".into())),
+            },
+        )?;
+    }
 
     let mut manifest = read_manifest(root)?;
+    let previous = (manifest.active_story_id.clone(), manifest.active_document_id.clone());
     if let Some(active_tab_id) = normalized_active_tab_id {
         if let Some(tab) = normalized_tabs
             .iter()
@@ -309,7 +357,9 @@ pub fn save_workspace_open_tabs(
         manifest.active_story_id = None;
         manifest.active_document_id = None;
     }
-    write_manifest(root, &manifest)?;
+    if previous.0 != manifest.active_story_id || previous.1 != manifest.active_document_id {
+        write_manifest(root, &manifest)?;
+    }
 
     read_workspace(root)
 }
@@ -321,8 +371,14 @@ pub fn focus_document(
     document_id: &str,
 ) -> Result<ProjectDocumentContent, String> {
     let root = root.as_ref();
+    let _guard = SaveTransaction::begin(root)?;
     let document = read_document(root, story_id, document_id)?;
     let mut manifest = read_manifest(root)?;
+    if manifest.active_story_id.as_deref() == Some(story_id)
+        && manifest.active_document_id.as_deref() == Some(document_id)
+    {
+        return Ok(document);
+    }
     manifest.active_story_id = Some(story_id.to_string());
     manifest.active_document_id = Some(document_id.to_string());
     manifest.updated_at = now_rfc3339();
@@ -344,44 +400,19 @@ pub fn write_workspace_state(root: impl AsRef<Path>, state: &WorkspaceState) -> 
     write_json(workspace_state_path(root), state)
 }
 
-/// Implements the workspace open tabs operation for Project lifecycle.
-fn workspace_open_tabs(
-    state: &WorkspaceState,
-    documents: &[ManuscriptDocument],
-    world_entries: &[WorldEntry],
-) -> Vec<ProjectOpenDocumentTab> {
+/// Keep saved identities in order even if an individual file is temporarily missing.
+fn workspace_open_tabs(state: &WorkspaceState) -> Vec<ProjectOpenDocumentTab> {
     state
         .open_tabs
         .iter()
         .filter_map(|tab| {
-            if normalized_tab_kind(&tab.kind) == "world_entry" {
-                let entry_id = tab.entry_id.as_deref()?;
-                if world_entries.iter().any(|entry| entry.id == entry_id) {
-                    return Some(ProjectOpenDocumentTab {
-                        id: world_entry_tab_id(entry_id),
-                        kind: "world_entry".to_string(),
-                        story_id: String::new(),
-                        document_id: String::new(),
-                        entry_id: Some(entry_id.to_string()),
-                    });
-                }
-                return None;
-            }
-
-            if documents
-                .iter()
-                .any(|document| document.story_id == tab.story_id && document.id == tab.document_id)
-            {
-                Some(ProjectOpenDocumentTab {
-                    id: document_tab_id(&tab.story_id, &tab.document_id),
-                    kind: "manuscript".to_string(),
-                    story_id: tab.story_id.clone(),
-                    document_id: tab.document_id.clone(),
-                    entry_id: None,
-                })
-            } else {
-                None
-            }
+            Some(ProjectOpenDocumentTab {
+                id: workspace_tab_id(tab)?,
+                kind: normalized_tab_kind(&tab.kind).to_string(),
+                story_id: tab.story_id.clone(),
+                document_id: tab.document_id.clone(),
+                entry_id: tab.entry_id.clone(),
+            })
         })
         .collect()
 }
@@ -556,22 +587,24 @@ pub(crate) fn save_document_internal(
     metadata.scene_count = scene_count(content);
     metadata.updated_at = now.clone();
     metadata.last_saved_at = Some(now);
+    // Preserve optional fields from compatible tools while replacing only owned metadata.
+    let mut retained: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let owned = serde_json::to_value(&metadata).map_err(|e| e.to_string())?;
+    let fields = retained.as_object_mut().ok_or("Expected chapter metadata object.")?;
+    fields.extend(owned.as_object().ok_or("Invalid chapter metadata.")?.clone());
     let updated =
-        format!("{}\n", serde_json::to_string_pretty(&metadata).map_err(|e| e.to_string())?);
+        format!("{}\n", serde_json::to_string_pretty(&retained).map_err(|e| e.to_string())?);
     let version = disk_version(&[Some(&updated), Some(content)]);
     tx.stage(&content_path, Some(previous_content.clone()), content.to_owned())?;
     tx.stage(&metadata_path, Some(raw), updated)?;
     let mut revision = None;
     if let Some((source, summary)) = revision_context {
-        if previous_content != content || previous_title != metadata.title {
-            revision = Some(stage_revision(
-                &mut tx,
-                root,
-                manuscript_target(story_id, document_id, &previous_title),
-                source,
-                summary,
-                &previous_content,
-            )?);
+        let target = manuscript_target(story_id, document_id, &previous_title);
+        if (previous_content != content || previous_title != metadata.title)
+            && crate::services::revisions::revision_history::milestone_due(root, &target, source)?
+        {
+            revision =
+                Some(stage_revision(&mut tx, root, target, source, summary, &previous_content)?);
         }
     }
     tx.commit()?;
@@ -824,7 +857,7 @@ pub fn now_rfc3339() -> String {
 }
 
 /// Implements the word count operation for Project lifecycle.
-fn word_count(content: &str) -> usize {
+pub(crate) fn word_count(content: &str) -> usize {
     content
         .split(|character: char| {
             !character.is_alphanumeric() && character != '\'' && character != '’'
@@ -834,7 +867,7 @@ fn word_count(content: &str) -> usize {
 }
 
 /// Implements the scene count operation for Project lifecycle.
-fn scene_count(content: &str) -> usize {
+pub(crate) fn scene_count(content: &str) -> usize {
     content
         .lines()
         .filter(|line| {
@@ -842,4 +875,39 @@ fn scene_count(content: &str) -> usize {
             trimmed.starts_with("## ") || trimmed.starts_with("# ")
         })
         .count()
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+
+    /// Optional sidecar extensions from newer tools must survive an ordinary guarded text edit.
+    #[test]
+    fn guarded_save_preserves_external_fields_and_exact_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(create_project(tmp.path(), "Fidelity").unwrap().path);
+        let path = root.join("stories/story-main/manuscript/chapter-1.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        raw["extension_data"] = json!({"review":true});
+        fs::write(&path, raw.to_string()).unwrap();
+        let before = read_document(&root, "story-main", "chapter-1").unwrap();
+        let body = "É😀  \r\n\r\n";
+        let saved = save_versioned_document(
+            &root,
+            "story-main",
+            "chapter-1",
+            body,
+            None,
+            "manual",
+            "test",
+            before.disk_version.as_deref(),
+        )
+        .unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(after["extension_data"], raw["extension_data"]);
+        assert_eq!(read_document(&root, "story-main", "chapter-1").unwrap().content, body);
+        assert_eq!(saved.content, body);
+    }
 }

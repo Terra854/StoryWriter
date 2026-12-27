@@ -19,8 +19,11 @@ interface UpdateStoryMetadataResponse {
 export async function updateStoryMetadata(
   projectPath: string,
   input: EditStoryMetadataInput,
+  reviewed: WorkspaceStory | undefined,
 ): Promise<EditStoryMetadataResult> {
+  if (!reviewed) throw new Error('Refresh the story list before editing.');
   const response = await invokeCommand<UpdateStoryMetadataResponse>('update_story_metadata', {
+    reviewed,
     request: {
       project_path: projectPath,
       story_id: input.storyId,

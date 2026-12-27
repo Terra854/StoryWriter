@@ -103,7 +103,7 @@ it('creates world entries from a real project category', async () => {
 /**
  * Covers the behavior where the app confirms before deleting a world entry from the sidebar.
  */
-it('confirms before deleting a world entry from the sidebar', () => {
+it.each([true, false])('protects the current world notes before deleting (dirty = %s)', (dirty) => {
   const onDeleteWorldEntry = vi.fn();
   const workspaceWithEntry = {
     ...workspace,
@@ -127,23 +127,31 @@ it('confirms before deleting a world entry from the sidebar', () => {
       project={{ id: 'project-1', name: 'World Project', path: '/tmp/world-project' }}
       workspace={workspaceWithEntry}
       activeDocument={{
-        story_id: 'story-main',
-        document_id: 'chapter-1',
-        title: 'Chapter 1',
+        story_id: 'world-entry',
+        document_id: 'entry_lyra',
+        title: 'Lyra',
         content: '',
         word_count: 0,
         scene_count: 0,
         last_saved_at: null,
       }}
       documentContent=""
+      documentDirty={dirty}
       onDeleteWorldEntry={onDeleteWorldEntry}
     />,
   );
 
   fireEvent.click(screen.getByLabelText('Delete Lyra'));
 
+  if (dirty) {
+    expect(screen.getByText(/Save your changes or close the edited tabs/)).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: 'Delete world entry?' })).not.toBeInTheDocument();
+    expect(onDeleteWorldEntry).not.toHaveBeenCalled();
+    return;
+  }
+
   expect(screen.getByRole('dialog', { name: 'Delete world entry?' })).toHaveTextContent(
-    'Delete "Lyra"? This cannot be undone.',
+    'Delete "Lyra"? Recover the saved copy from Story → Restore deleted work.',
   );
   expect(onDeleteWorldEntry).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Delete entry' }));

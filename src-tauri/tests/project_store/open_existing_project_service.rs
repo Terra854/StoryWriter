@@ -135,3 +135,70 @@ fn open_project_reports_non_revamp_error_for_invalid_folder() {
 
     assert_eq!(error, "The selected folder is not a StoryWriter project.");
 }
+
+/// A broken tab list must never lock authors out or lose the original bytes on the next save.
+#[test]
+fn safe_open_preserves_damaged_session_before_repair() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Damaged session").unwrap();
+    let root = std::path::Path::new(&project.path);
+    let path = root.join("workspace-state.json");
+    let damaged = b"{\"open_tabs\": [ broken";
+    std::fs::write(&path, damaged).unwrap();
+    let workspace = project_lifecycle::read_workspace(root).expect("open healthy writing");
+    assert!(!workspace.documents.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    project_lifecycle::save_workspace_open_tabs(root, vec![], None).unwrap();
+    assert!(std::fs::read_dir(root).unwrap().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("workspace-state.damaged-")
+            && std::fs::read(entry.path()).unwrap() == damaged
+    }));
+    assert!(project_lifecycle::read_workspace_state(root).unwrap().tabs_initialized);
+}
+
+/// The same session projection should not touch either file, even after another service formats it.
+#[test]
+fn unchanged_session_does_not_rewrite_workspace_or_manifest() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "No rewrites").unwrap();
+    let root = std::path::Path::new(&project.path);
+    project_lifecycle::save_workspace_open_tabs(root, vec![], None).unwrap();
+    let files = ["workspace-state.json", "storywriter.project.json"].map(|name| root.join(name));
+    let expected = files.each_ref().map(|path| {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.extend_from_slice(b"  \n");
+        std::fs::write(path, &bytes).unwrap();
+        bytes
+    });
+    project_lifecycle::save_workspace_open_tabs(root, vec![], None).unwrap();
+    assert_eq!(files.map(|path| std::fs::read(path).unwrap()), expected);
+}
+
+/// Keep unavailable chapter and world-entry references, including their original order, for retry.
+#[test]
+fn unavailable_tabs_survive_session_updates() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Temporarily offline").unwrap();
+    let root = std::path::Path::new(&project.path);
+    let state = serde_json::json!({
+        "tabs_initialized": true,
+        "open_tabs": [
+            {"kind": "world_entry", "entry_id": "locked"},
+            {"kind": "manuscript", "story_id": "story-main", "document_id": "unavailable"},
+            {"kind": "manuscript", "story_id": "story-main", "document_id": "chapter-1"}
+        ],
+        "active_tab_id": "world-entry:locked"
+    });
+    std::fs::write(root.join("workspace-state.json"), state.to_string()).unwrap();
+    let original = project_lifecycle::read_workspace(root).unwrap();
+    assert_eq!(original.open_tabs.len(), 3);
+    assert_eq!(original.active_tab_id.as_deref(), Some("world-entry:locked"));
+    let changed = project_lifecycle::save_workspace_open_tabs(
+        root,
+        original.open_tabs.clone(),
+        Some("story-main:chapter-1".into()),
+    )
+    .unwrap();
+    assert_eq!(changed.open_tabs, original.open_tabs);
+    assert_eq!(changed.active_tab_id.as_deref(), Some("story-main:chapter-1"));
+}

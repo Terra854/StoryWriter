@@ -51,6 +51,32 @@ A manuscript reference includes the project, story and chapter IDs. Other refere
 
 AI suggestions must remain reviewable. They must not overwrite Markdown files until the user accepts them.
 
+## Saving and recovery
+
+The project format remains `1.0.0`. Keep both members of each chapter pair and the complete set of world files. Creation chooses an unused identity if a source file already exists. Ordinary editor saves compare the reviewed bytes with the current source files. The lock in `revisions/.editor-save.lock` coordinates application writers. A pending `revisions/.pending-editor-save` contains private before and after text. Opening can finish publication when the affected files still match one of those states. Preserve a divergent journal for comparison. A rescue copy keeps it under `.rescue/` outside the automatic replay path.
+
+The per-user `.storywriter/editor-recovery/` directory contains readable private draft records keyed by project UUID, qualified tab and editing session. On Windows this is normally under `LOCALAPPDATA`. A record includes title, text, source version, provenance and origin. Moved, cloned and restored projects may have the same UUID, so check the displayed origin before recovery. Legacy records use the old path and have no verified project identity. Keep this directory private. Export and project backup do not include it.
+
+Workspace state stores tab identities and selection. If damaged, its original bytes are preserved before replacement. The application preferences in the per-user settings file are separate from the project's `settings.json`.
+
+The `trash/retired.json` ledger and `trash/<operation-id>/` directories preserve identities and saved deletion payloads. Each archive contains `item.json` and numbered binary files. Keep them together even after restoration. Interrupted changes use `trash/pending.json`. World identity reservations are also recorded in `world/retired-entry-ids.json`.
+
+Ordinary automatic saves group historical snapshots by target over one-minute intervals. Manual changes, accepted suggestions and restores have separate attribution. New snapshots include integrity information. Older records can lack it. History repair preserves the original index in `revisions/repair/`. History and deleted work may contain sensitive writing and can grow over time.
+
+## Independent local backups
+
+Choose **File → Back up or restore…** in a project. Save all documents first to include your latest edits. Choose a parent folder outside the project and give the backup a new name. Backups are manual. Each successful backup creates a separate folder and leaves older copies in place.
+
+Keep these three items together in the backup folder.
+
+- `project/` contains the original project manifest and UUID, manuscripts and links, stories and outlines, world entries and facts, categories, retired IDs, calendar, timeline, review decisions, revisions and verified deleted work.
+- `storywriter.backup.json` records the backup version, project ID and each included file’s relative path, byte length and SHA-256 digest.
+- `storywriter.backup.sha256` checks the inventory itself for accidental changes. Anyone with access to the backup can read or modify it. Keep it in a trusted location.
+
+The copy leaves out unsaved edits, private draft checkpoints, open tabs, settings, model credentials, caches, conversations, diagnostic captures, harness runs and exports. Authored files and recovered history are copied byte for byte, including any private text you put in them.
+
+To restore without the original project, choose **File → Restore project backup…** on Home. Select the folder containing the inventory, then choose a destination outside the backup and a new folder name. StoryWriter checks the inventory and the copied files before publishing the new project. It refuses altered files, linked paths inside the copy and occupied destinations. If verification fails, keep the backup intact and try a different copy. After success, use **Open project** to open the new folder.
+
 ## Harness Artifacts
 
 Stress-test artifacts belong under `harness/` and generated projects must be marked as test artifacts. They should not be added to normal recent projects unless explicitly opened by the user.

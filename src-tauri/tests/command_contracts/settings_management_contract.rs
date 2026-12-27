@@ -67,3 +67,50 @@ fn settings_command_returns_warnings_for_invalid_values() {
 
     std::env::remove_var("STORYWRITER_APP_DATA_DIR");
 }
+
+/// The real admission boundary must run before either simulated transport or profile discovery.
+#[tokio::test]
+async fn local_only_blocks_model_attempts_and_discovery_before_any_contact() {
+    use std::sync::Arc;
+    use storytelling_ai_canvas_lib::services::ai_harness::{
+        execution::{AttemptProvider, AttemptRequest, ProviderEvent},
+        model_client::{fetch_openai_models, send_chat_completion, with_provider},
+    };
+    /// Any call to observe_request also counts as a disclosure to the transport.
+    struct Denied;
+    impl AttemptProvider for Denied {
+        fn observe_request(&mut self, _: &serde_json::Value) {
+            panic!("provider saw content")
+        }
+        fn provide(&mut self, _: &AttemptRequest) -> Result<Vec<ProviderEvent>, String> {
+            panic!("unexpected dispatch")
+        }
+    }
+    let _guard = ENV_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    std::env::set_var("STORYWRITER_APP_DATA_DIR", tmp.path());
+    let mut settings = Settings::default();
+    settings.values.insert("privacy.localOnly".into(), json!(true));
+    update_settings(settings).unwrap();
+    let profile:storytelling_ai_canvas_lib::models::model_profile::ModelProfile=serde_json::from_value(json!({
+        "id":"test","name":"Test","model_service_address":"http://127.0.0.1:8080/v1","context_limit":32768,
+        "request_mode":"chat","model_name":"unused"
+    })).unwrap();
+    let messages =
+        vec![serde_json::from_value(json!({"role":"user","content":"Synthetic"})).unwrap()];
+    with_provider(profile.clone(), Arc::new(Mutex::new(Denied)), async {
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(tmp.path().join("settings.json"), "{").unwrap();
+            }
+            for error in [
+                send_chat_completion(&profile, &messages).await.unwrap_err(),
+                fetch_openai_models(&profile).await.unwrap_err(),
+            ] {
+                assert!(error.contains("Local-only"), "{error}");
+            }
+        }
+    })
+    .await;
+    std::env::remove_var("STORYWRITER_APP_DATA_DIR");
+}

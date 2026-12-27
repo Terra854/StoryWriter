@@ -58,12 +58,14 @@ export function saveProjectDocument(
   storyId: string,
   documentId: string,
   content: string,
+  expectedDiskVersion: string,
 ): Promise<ProjectDocumentContent> {
   return invokeCommand<ProjectDocumentContent>('save_project_document', {
     path,
     storyId,
     documentId,
     content,
+    expectedDiskVersion,
   });
 }
 

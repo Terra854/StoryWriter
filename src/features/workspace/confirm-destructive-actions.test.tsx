@@ -21,10 +21,20 @@ it('builds explicit confirmations for destructive document actions', () => {
     }),
   ).toMatchObject({
     title: 'Delete document?',
-    message: 'Delete "Chapter 1" and discard its unsaved changes? This cannot be undone.',
+    message: 'Save or discard changes to "Chapter 1" before deleting it.',
     confirmLabel: 'Delete document',
   });
 });
+
+/** Clean deletes identify the recovery action without promising to save any edits. */
+it.each(['deleteStory', 'deleteDocument', 'deleteWorldEntry'] as const)(
+  'explains how to recover %s',
+  (type) => {
+    expect(buildDestructiveActionConfirmation({ type, label: 'Arrival' }).message).toContain(
+      'Story → Restore deleted work',
+    );
+  },
+);
 
 /**
  * Covers the behavior where the app blocks category deletion copy when entries still use the category.

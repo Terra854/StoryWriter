@@ -20,8 +20,8 @@ export function buildDestructiveActionConfirmation(
       type: input.type,
       title: 'Delete story?',
       message: input.dirty
-        ? `Delete "${label}" and discard unsaved changes in its open chapters? This cannot be undone.`
-        : `Delete "${label}" and all of its chapters? This cannot be undone.`,
+        ? `Save or discard changes in the open chapters of "${label}" before deleting it.`
+        : `Delete "${label}" and all of its chapters? Recover the saved copy from Story → Restore deleted work.`,
       confirmLabel: 'Delete story',
       cancelLabel: 'Cancel',
     };
@@ -31,8 +31,8 @@ export function buildDestructiveActionConfirmation(
       type: input.type,
       title: 'Delete document?',
       message: input.dirty
-        ? `Delete "${label}" and discard its unsaved changes? This cannot be undone.`
-        : `Delete "${label}"? This cannot be undone.`,
+        ? `Save or discard changes to "${label}" before deleting it.`
+        : `Delete "${label}"? Recover the saved copy from Story → Restore deleted work.`,
       confirmLabel: 'Delete document',
       cancelLabel: 'Cancel',
     };
@@ -42,8 +42,8 @@ export function buildDestructiveActionConfirmation(
       type: input.type,
       title: 'Delete world entry?',
       message: input.dirty
-        ? `Delete "${label}" and discard its unsaved changes? This cannot be undone.`
-        : `Delete "${label}"? This cannot be undone.`,
+        ? `Save or discard changes to "${label}" before deleting it.`
+        : `Delete "${label}"? Recover the saved copy from Story → Restore deleted work.`,
       confirmLabel: 'Delete entry',
       cancelLabel: 'Cancel',
     };

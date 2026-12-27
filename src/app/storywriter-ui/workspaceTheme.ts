@@ -97,6 +97,11 @@ function applyTweaks(t) {
       '--prose-font',
       "'Source Serif 4','Source Serif Pro','Iowan Old Style','Georgia',serif",
     );
+  else if (t.proseFont === 'spectral') r.setProperty('--prose-font', "'Spectral','Georgia',serif");
+  else if (t.proseFont === 'lora') r.setProperty('--prose-font', "'Lora','Georgia',serif");
+  else if (t.proseFont === 'iowan')
+    r.setProperty('--prose-font', "'Iowan Old Style','Georgia',serif");
+  else if (t.proseFont === 'georgia') r.setProperty('--prose-font', "'Georgia',serif");
   else if (t.proseFont === 'humanist')
     r.setProperty('--prose-font', "'Spectral','Lora','Georgia',serif");
   else if (t.proseFont === 'sans') r.setProperty('--prose-font', "'Inter',system-ui,sans-serif");

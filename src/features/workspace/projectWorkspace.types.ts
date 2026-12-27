@@ -132,6 +132,8 @@ export interface ProjectWorkspace {
   active_tab_id?: string | null;
   open_tabs?: WorkspaceOpenDocumentTab[];
   tabs_initialized?: boolean;
+  /** A session-only failure allows safe access to the rest of the project. */
+  session_warning?: string | null;
   stories: WorkspaceStory[];
   documents: WorkspaceDocument[];
   world_categories?: WorkspaceWorldCategory[];
@@ -144,6 +146,8 @@ export interface ProjectWorkspace {
  * Describes the Project Document Content shape used by the Project Workspace workflow.
  */
 export interface ProjectDocumentContent {
+  /** Renderer-only revision for replacing the editor after a confirmed external reload. */
+  reloadEpoch?: number;
   disk_version?: string | null;
   story_id: string;
   document_id: string;

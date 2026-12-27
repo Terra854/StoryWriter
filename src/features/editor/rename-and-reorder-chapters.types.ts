@@ -21,6 +21,7 @@ export interface RenameChapterInput {
  * Describes the Rename Chapter Result shape used by the Rename and reorder chapters workflow.
  */
 export interface RenameChapterResult {
+  versions: ChapterVersionChange[];
   document: WorkspaceDocument;
   workspace: ProjectWorkspace;
   activeDocument: ProjectDocumentContent | null;
@@ -39,6 +40,15 @@ export interface ReorderChaptersInput {
  * workflow.
  */
 export interface ReorderChaptersResult {
+  versions: ChapterVersionChange[];
   documents: WorkspaceDocument[];
   workspace: ProjectWorkspace;
+}
+
+/** A metadata acknowledgement can only advance the version the command actually checked. */
+export interface ChapterVersionChange {
+  story_id: string;
+  document_id: string;
+  previous: string;
+  disk_version: string;
 }

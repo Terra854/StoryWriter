@@ -31,6 +31,11 @@ export function listRevisions(
   });
 }
 
+/** Repair only the manifest whose damaged lines the author has inspected. */
+export function repairRevisionHistory(projectPath: string, expectedManifestVersion: string) {
+  return invokeCommand<string>('repair_revision_history', { projectPath, expectedManifestVersion });
+}
+
 /**
  * Performs the preview Revision operation used by the Revision history workflow.
  */

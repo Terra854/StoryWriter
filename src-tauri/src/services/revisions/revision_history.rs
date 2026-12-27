@@ -1,6 +1,9 @@
 // Implements revision tracking for Revision history. Revision records preserve preview,
 // restore, and attribution data around user-approved changes.
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -63,6 +66,39 @@ pub fn record_revision(
     Ok(revision)
 }
 
+/// Only ordinary automatic saves share a milestone. The caller already holds the project lock.
+/// Persisted timestamps let a restart retain the same per-document interval.
+pub(crate) fn milestone_due(
+    root: &Path,
+    target: &RevisionTarget,
+    source: &str,
+) -> Result<bool, String> {
+    if source != "autosave" {
+        return Ok(true);
+    }
+    let now = now_millis();
+    let rows = read_revisions(root)?;
+    let previous = rows.iter().rev().find(|r| {
+        r.source == "autosave"
+            && r.target_type == target.target_type
+            && r.target_id == target.target_id
+    });
+    let Some(revision) = previous else { return Ok(true) };
+    let Some(when) = revision.created_at_ms else { return Ok(true) };
+    if !(0..60000).contains(&now.saturating_sub(when)) {
+        return Ok(true);
+    }
+    // Missing or damaged history must never suppress a fresh recoverable milestone.
+    Ok(read_revision_snapshot(root, revision)
+        .and_then(|text| read_companion(root, revision, &text))
+        .is_err())
+}
+
+/// Use integer milliseconds because the display timestamp is rounded to seconds.
+fn now_millis() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
 /// Add the immutable previous snapshot and manifest row to the same transaction as the edit.
 pub fn stage_revision(
     tx: &mut SaveTransaction<'_>,
@@ -98,7 +134,7 @@ fn stage_snapshot(
     content: &str,
     world: Option<WorldRevisionSnapshot>,
 ) -> Result<Revision, String> {
-    let id = format!("rev_{}", Uuid::new_v4().simple());
+    let id = format!("rev_checked_{}", Uuid::new_v4().simple());
     let snapshot_path = format!(
         "revisions/patches/{}_{}_{}.md",
         safe_segment(&target.target_type),
@@ -115,7 +151,9 @@ fn stage_snapshot(
     } else {
         None
     };
-    let revision = Revision {
+    let mut revision = Revision {
+        integrity: None,
+        created_at_ms: Some(now_millis()),
         id,
         target_type: target.target_type,
         target_id: target.target_id,
@@ -130,8 +168,11 @@ fn stage_snapshot(
         word_count: word_count(content),
         created_at: project_lifecycle::now_rfc3339(),
     };
+    revision.integrity = Some(snapshot_integrity(&revision, content)?);
     let path = manifest_path(root);
-    let previous = read_optional(&path)?;
+    let previous = read_optional(&path).map_err(|_| {
+        "Cannot read revision history. Inspect Revisions and repair unreadable rows before saving."
+    })?;
     let mut next = previous.clone().unwrap_or_default();
     if !next.is_empty() && !next.ends_with('\n') {
         next.push('\n');
@@ -146,14 +187,20 @@ fn stage_snapshot(
 pub fn list_revisions(request: ListRevisionsRequest) -> Result<ListRevisionsResponse, String> {
     let root = Path::new(&request.project_path);
     let target_id = target_id_from_request(&request)?;
-    let mut revisions = read_revisions(root)?
+    let history = read_history(root)?;
+    let mut revisions = history
+        .revisions
         .into_iter()
         .filter(|revision| {
             revision.target_type == request.target_type && revision.target_id == target_id
         })
         .collect::<Vec<_>>();
     revisions.reverse();
-    Ok(ListRevisionsResponse { revisions })
+    Ok(ListRevisionsResponse {
+        revisions,
+        damaged_lines: history.damaged_lines,
+        manifest_version: history.version,
+    })
 }
 
 /// Implements the preview revision operation for Revision history.
@@ -185,7 +232,7 @@ pub fn restore_revision_checked(
     let content = read_revision_snapshot(root, &revision)?;
 
     match revision.target_type.as_str() {
-        "manuscript" => restore_manuscript_revision(root, revision, content, request),
+        "manuscript" => restore_manuscript_revision(root, revision, content, request, expected),
         "world_entry" => restore_world_entry_revision(root, revision, content, request, expected),
         _ => Err("Revision target type is not supported for restore.".to_string()),
     }
@@ -197,6 +244,7 @@ fn restore_manuscript_revision(
     revision: Revision,
     content: String,
     request: RestoreRevisionRequest,
+    expected: Option<&str>,
 ) -> Result<RestoreRevisionResponse, String> {
     let story_id =
         revision.story_id.clone().ok_or_else(|| "Revision is missing story id.".to_string())?;
@@ -206,6 +254,10 @@ fn restore_manuscript_revision(
         .ok_or_else(|| "Revision is missing document id.".to_string())?;
     let current = project_lifecycle::read_document(root, &story_id, &document_id)?;
     ensure_expected_current_matches(&request.expected_current_content, &current.content)?;
+    crate::services::project_store::atomic_write::check_version(
+        expected,
+        current.disk_version.as_deref().ok_or("Missing manuscript disk version.")?,
+    )?;
 
     let (restored_document, created_revision) = project_lifecycle::save_document_internal(
         root,
@@ -243,7 +295,7 @@ fn restore_world_entry_revision(
             entry_id: entry_id.clone(),
         },
     )?;
-    ensure_expected_current_matches(&request.expected_current_content, current.notes.trim_end())?;
+    ensure_expected_current_matches(&request.expected_current_content, &current.notes)?;
 
     crate::services::project_store::atomic_write::check_version(expected, &current.disk_version)?;
     let companion = read_companion(root, &revision, &content)?;
@@ -270,7 +322,7 @@ fn ensure_expected_current_matches(
     saved_content: &str,
 ) -> Result<(), String> {
     if let Some(expected) = expected_current_content {
-        if expected.trim_end() != saved_content.trim_end() {
+        if expected != saved_content {
             return Err(
                 "Current document has unsaved changes. Save or discard them before restoring a revision."
                     .to_string(),
@@ -280,25 +332,137 @@ fn ensure_expected_current_matches(
     Ok(())
 }
 
-/// Implements the read revisions operation for Revision history.
-fn read_revisions(root: &Path) -> Result<Vec<Revision>, String> {
-    let path = manifest_path(root);
-    if !path.exists() {
-        return Ok(Vec::new());
+/// Read-only rescue deliberately bypasses journal replay. The verified copy relocates the
+/// pending record beneath .rescue so reopening it cannot silently choose a side.
+pub fn rescue_pending_save(root: &Path, destination_parent: &Path) -> Result<String, String> {
+    let journal = root.join("revisions/.pending-editor-save");
+    if !journal.try_exists().map_err(|_| "Cannot inspect pending save.")? || journal.is_symlink() {
+        return Err("No pending save is available. Try opening the project again.".into());
     }
+    let destination =
+        destination_parent.join(format!("StoryWriter rescue {}", Uuid::new_v4().simple()));
+    crate::services::project_store::backup::rescue_copy(root, &destination)?;
+    Ok(destination.to_string_lossy().into_owned())
+}
 
-    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let mut revisions = Vec::new();
-    for (index, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let revision = serde_json::from_str::<Revision>(trimmed)
-            .map_err(|error| format!("Invalid revision manifest line {}: {error}", index + 1))?;
-        revisions.push(revision);
+/// Keep a byte-preserving copy of both damaged and valid rows, including unknown JSON properties.
+struct History {
+    revisions: Vec<Revision>,
+    damaged_lines: Vec<usize>,
+    version: String,
+    original: Vec<u8>,
+    repaired: Vec<u8>,
+}
+
+/// Only an unambiguous owner can authorize a restore. A repeated ID taints every occurrence.
+fn valid_owner(row: &Revision) -> bool {
+    if row.id.trim().is_empty() {
+        return false;
     }
-    Ok(revisions)
+    let valid =
+        |s: &str| !s.trim().is_empty() && !s.contains(['/', '\\', ':']) && s != "." && s != "..";
+    match row.target_type.as_str() {
+        "manuscript" => {
+            row.story_id.as_deref().zip(row.document_id.as_deref()).is_some_and(|(story, doc)| {
+                valid(story) && valid(doc) && row.target_id == format!("{story}/{doc}")
+            })
+        }
+        "world_entry" => {
+            row.entry_id.as_deref().is_some_and(|entry| valid(entry) && entry == row.target_id)
+        }
+        _ => false,
+    }
+}
+
+/// Scan independently, including a truncated UTF-8 tail, so one bad row never hides another target.
+fn read_history(root: &Path) -> Result<History, String> {
+    let path = manifest_path(root);
+    if path.is_symlink() {
+        return Err("The revision manifest must stay inside the project.".into());
+    }
+    let original = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("Cannot read revision history: {error}")),
+    };
+    let mut counts = HashMap::new();
+    let mut lines = Vec::new();
+    for (offset, line) in original.split_inclusive(|b| *b == b'\n').enumerate() {
+        let row = serde_json::from_slice::<Revision>(line).ok().filter(valid_owner);
+        if let Some(row) = &row {
+            *counts.entry(row.id.clone()).or_insert(0usize) += 1
+        }
+        lines.push((offset + 1, line, row));
+    }
+    let mut revisions = vec![];
+    let mut repaired = Vec::with_capacity(original.len());
+    let mut damaged_lines = vec![];
+    for (number, line, row) in lines {
+        if let Some(row) = row.filter(|r| counts.get(&r.id) == Some(&1)) {
+            repaired.extend_from_slice(line);
+            revisions.push(row)
+        } else if line.iter().all(u8::is_ascii_whitespace) {
+            repaired.extend_from_slice(line)
+        } else {
+            damaged_lines.push(number)
+        }
+    }
+    let version = format!("{:x}", Sha256::digest(&original));
+    Ok(History { revisions, damaged_lines, version, original, repaired })
+}
+
+/// Keep an immutable copy before publication. Non-UTF-8 originals cannot be put in the text
+/// journal, so preserve those with an exclusive, synced binary copy before atomic replacement.
+pub fn repair_revision_history(root: &Path, expected: &str) -> Result<String, String> {
+    let mut tx = SaveTransaction::begin(root)?;
+    let history = read_history(root)?;
+    crate::services::project_store::atomic_write::check_version(Some(expected), &history.version)?;
+    if history.damaged_lines.is_empty() {
+        return Err("No unreadable history rows need repair.".into());
+    }
+    let dir = root.join("revisions/repair");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if fs::canonicalize(&dir).map_err(|e| e.to_string())?
+        != fs::canonicalize(root).map_err(|e| e.to_string())?.join("revisions/repair")
+    {
+        return Err("Invalid revision repair directory.".into());
+    }
+    let relative = format!("revisions/repair/manifest-{}.jsonl", Uuid::new_v4().simple());
+    let archive = root.join(&relative);
+    let path = manifest_path(root);
+    if let Ok(original) = std::str::from_utf8(&history.original) {
+        tx.stage(&archive, None, original.to_owned())?;
+        tx.stage(
+            &path,
+            Some(original.to_owned()),
+            String::from_utf8(history.repaired).map_err(|_| "Unreadable repaired history.")?,
+        )?;
+        tx.commit()?;
+    } else {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&archive)
+            .map_err(|e| e.to_string())?;
+        file.write_all(&history.original)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        #[cfg(unix)]
+        fs::File::open(&dir).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+        if fs::read(&archive).map_err(|e| e.to_string())? != history.original
+            || fs::read(&path).map_err(|e| e.to_string())? != history.original
+        {
+            return Err("save_conflict: Revision history changed. Refresh before repairing.".into());
+        }
+        crate::services::project_store::atomic_write::write_atomic(&path, &history.repaired)?;
+    }
+    Ok(relative)
+}
+
+/// List and restore share the same ambiguity rules.
+fn read_revisions(root: &Path) -> Result<Vec<Revision>, String> {
+    Ok(read_history(root)?.revisions)
 }
 
 /// Implements the find revision operation for Revision history.
@@ -309,7 +473,15 @@ fn find_revision(root: &Path, revision_id: &str) -> Result<Revision, String> {
         .ok_or_else(|| "Revision was not found.".to_string())
 }
 
-/// Implements the read revision snapshot operation for Revision history.
+/// Hash a canonical representation of the known row fields and the exact Markdown bytes.
+fn snapshot_integrity(revision: &Revision, content: &str) -> Result<String, String> {
+    let mut row = revision.clone();
+    row.integrity = None;
+    let raw = serde_json::to_string(&row).map_err(|e| e.to_string())?;
+    Ok(crate::services::project_store::atomic_write::disk_version(&[Some(&raw), Some(content)]))
+}
+
+/// Recheck the snapshot on every preview and restore. Never downgrade a new record to legacy.
 fn read_revision_snapshot(root: &Path, revision: &Revision) -> Result<String, String> {
     let path = crate::services::project_store::path_safety::join_project_path(
         root,
@@ -321,7 +493,18 @@ fn read_revision_snapshot(root: &Path, revision: &Revision) -> Result<String, St
     {
         return Err("Invalid revision snapshot location.".into());
     }
-    fs::read_to_string(path).map_err(|error| error.to_string())
+    let content =
+        crate::services::search::retrieval::read_source_text(root, &revision.snapshot_path)
+            .map_err(|_| "Revision snapshot missing or unreadable.")?;
+    if revision.integrity.is_some() || revision.id.starts_with("rev_checked_") {
+        let digest = snapshot_integrity(revision, &content)?;
+        if revision.integrity.as_deref() != Some(digest.as_str()) {
+            return Err(
+                "Revision integrity check failed. The original snapshot was preserved.".into()
+            );
+        }
+    }
+    Ok(content)
 }
 
 /// Bind the complete state to the original text so an edited or moved companion cannot be restored.
@@ -348,7 +531,8 @@ fn read_companion(
     if path.parent() != Some(root.join("revisions/patches").as_path()) || path.is_symlink() {
         return Err("Invalid world revision location.".into());
     }
-    let raw = fs::read_to_string(path).map_err(|_| "Missing world revision data.")?;
+    let raw = crate::services::search::retrieval::read_source_text(root, relative)
+        .map_err(|_| "Missing world revision data.")?;
     if companion_path(&revision.id, content, &raw) != relative {
         return Err("World revision data changed. Refresh history before restoring.".into());
     }
@@ -383,7 +567,9 @@ fn manifest_path(root: &Path) -> PathBuf {
 /// Implements the normalize source operation for Revision history.
 fn normalize_source(source: &str) -> String {
     match source.trim() {
-        "manual" | "ai_assisted" | "restored" | "imported" | "system" => source.trim().to_string(),
+        "manual" | "autosave" | "ai_assisted" | "restored" | "imported" | "system" => {
+            source.trim().to_string()
+        }
         _ => "manual".to_string(),
     }
 }

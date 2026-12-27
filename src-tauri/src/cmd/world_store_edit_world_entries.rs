@@ -83,6 +83,7 @@ pub fn update_world_entry_checked(
     guard: Option<crate::models::document_store_edit_manuscript_text::SaveGuard>,
 ) -> Result<WorldEntryDetailsResponse, String> {
     let guard = guard.unwrap_or_default();
+    super::project::reviewed_write_version(guard.expected_disk_version.as_deref())?;
     crate::services::world_store::edit_world_entries::update_world_entry_with_revision(
         request,
         guard.revision_source.as_deref().unwrap_or("manual"),

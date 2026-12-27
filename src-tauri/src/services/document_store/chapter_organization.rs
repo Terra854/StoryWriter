@@ -4,20 +4,42 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+use super::structural;
+use crate::models::document_store_chapter_organization::{
+    ChapterGuard, ChapterVersion, CheckedChange,
+};
 use crate::models::document_store_chapter_organization::{
     RenameChapterRequest, RenameChapterResponse, ReorderChaptersRequest, ReorderChaptersResponse,
 };
 use crate::models::manuscript_document::ManuscriptDocument;
-use crate::services::project_store::manifest_repository::{read_manifest, write_manifest};
+use crate::services::project_store::atomic_write::{check_version, disk_version, SaveTransaction};
 use crate::services::project_store::path_safety::join_project_path;
+use crate::services::project_store::project_lifecycle::manuscript_metadata_path;
 use crate::services::project_store::project_lifecycle::{
     now_rfc3339, read_document, read_workspace,
 };
 
 /// Implements the rename chapter operation for Chapter organization.
 pub fn rename_chapter(request: RenameChapterRequest) -> Result<RenameChapterResponse, String> {
+    Ok(rename_impl(request, None)?.result)
+}
+
+/// Renderer calls always include the baseline of the specific chapter under review.
+pub fn rename_checked(
+    request: RenameChapterRequest,
+    guards: Vec<ChapterGuard>,
+) -> Result<CheckedChange<RenameChapterResponse>, String> {
+    rename_impl(request, Some(guards))
+}
+
+/// Read the owner, verify the reviewed version and publish under one project lock.
+fn rename_impl(
+    request: RenameChapterRequest,
+    guards: Option<Vec<ChapterGuard>>,
+) -> Result<CheckedChange<RenameChapterResponse>, String> {
     let root = Path::new(&request.project_path);
-    let mut manifest = read_manifest(root)?;
+    let mut tx = SaveTransaction::begin(root)?;
+    let (mut manifest, raw_manifest) = structural::manifest(root)?;
     let workspace_before = read_workspace(root)?;
     let story_id = request.story_id.trim();
     let document_id = request.document_id.trim();
@@ -35,13 +57,17 @@ pub fn rename_chapter(request: RenameChapterRequest) -> Result<RenameChapterResp
         .find(|candidate| candidate.story_id == story_id && candidate.id == document_id)
         .ok_or_else(|| "Document was not found.".to_string())?;
 
-    let mut document = existing_document.clone();
-    document.title = title.to_string();
-    document.updated_at = now_rfc3339();
-    write_json_file(join_project_path(root, &document.metadata_path)?, &document)?;
-
+    verify_count(&guards, 1)?;
+    let (document, version) = stage_chapter(
+        root,
+        &mut tx,
+        existing_document,
+        &guards,
+        serde_json::json!({"title":title,"updated_at":now_rfc3339()}),
+    )?;
     manifest.updated_at = now_rfc3339();
-    write_manifest(root, &manifest)?;
+    structural::stage_manifest(&mut tx, root, raw_manifest, &manifest)?;
+    tx.commit()?;
 
     let active_document = if manifest.active_story_id.as_deref() == Some(story_id)
         && manifest.active_document_id.as_deref() == Some(document_id)
@@ -51,15 +77,39 @@ pub fn rename_chapter(request: RenameChapterRequest) -> Result<RenameChapterResp
         None
     };
 
-    Ok(RenameChapterResponse { document, workspace: read_workspace(root)?, active_document })
+    Ok(CheckedChange {
+        result: RenameChapterResponse {
+            document,
+            workspace: read_workspace(root)?,
+            active_document,
+        },
+        versions: vec![version],
+    })
 }
 
 /// Implements the reorder chapters operation for Chapter organization.
 pub fn reorder_chapters(
     request: ReorderChaptersRequest,
 ) -> Result<ReorderChaptersResponse, String> {
+    Ok(reorder_impl(request, None)?.result)
+}
+
+/// Require a complete set of owner-qualified versions before changing any row.
+pub fn reorder_checked(
+    request: ReorderChaptersRequest,
+    guards: Vec<ChapterGuard>,
+) -> Result<CheckedChange<ReorderChaptersResponse>, String> {
+    reorder_impl(request, Some(guards))
+}
+
+/// The entire permutation is staged before the first metadata file becomes visible.
+fn reorder_impl(
+    request: ReorderChaptersRequest,
+    guards: Option<Vec<ChapterGuard>>,
+) -> Result<CheckedChange<ReorderChaptersResponse>, String> {
     let root = Path::new(&request.project_path);
-    let mut manifest = read_manifest(root)?;
+    let mut tx = SaveTransaction::begin(root)?;
+    let (mut manifest, raw_manifest) = structural::manifest(root)?;
     let workspace_before = read_workspace(root)?;
     let story_id = request.story_id.trim();
     if story_id.is_empty() {
@@ -97,28 +147,85 @@ pub fn reorder_chapters(
         return Err("Chapter order must include every document in the story.".to_string());
     }
 
+    verify_count(&guards, story_documents.len())?;
     let mut reordered = Vec::with_capacity(story_documents.len());
+    let mut versions = Vec::with_capacity(story_documents.len());
     let now = now_rfc3339();
     for (index, document_id) in request.ordered_document_ids.iter().enumerate() {
-        let mut document = story_documents
+        let document = story_documents
             .iter()
             .find(|candidate| candidate.id == document_id.trim())
-            .cloned()
-            .ok_or_else(|| "Document was not found.".to_string())?;
-        document.display_order = (index + 1) as i32;
-        document.updated_at = now.clone();
-        write_json_file(join_project_path(root, &document.metadata_path)?, &document)?;
-        reordered.push(document);
+            .ok_or("Document was not found.")?;
+        let (updated, version) = stage_chapter(
+            root,
+            &mut tx,
+            document,
+            &guards,
+            serde_json::json!({"display_order":index+1,"updated_at":now}),
+        )?;
+        versions.push(version);
+        reordered.push(updated);
     }
-
-    manifest.updated_at = now_rfc3339();
-    write_manifest(root, &manifest)?;
-
-    Ok(ReorderChaptersResponse { documents: reordered, workspace: read_workspace(root)? })
+    manifest.updated_at = now;
+    structural::stage_manifest(&mut tx, root, raw_manifest, &manifest)?;
+    tx.commit()?;
+    Ok(CheckedChange {
+        result: ReorderChaptersResponse { documents: reordered, workspace: read_workspace(root)? },
+        versions,
+    })
 }
 
-/// Implements the write json file operation for Chapter organization.
-fn write_json_file<T: serde::Serialize>(path: impl AsRef<Path>, value: &T) -> Result<(), String> {
-    let contents = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    fs::write(path, format!("{contents}\n")).map_err(|error| error.to_string())
+/// Reject supersets as well as missing guards. The loop below verifies exact ownership.
+fn verify_count(guards: &Option<Vec<ChapterGuard>>, count: usize) -> Result<(), String> {
+    if guards.as_ref().is_some_and(|g| g.len() != count) {
+        return Err("save_conflict: Refresh the chapter list first.".into());
+    }
+    Ok(())
+}
+
+/// Keep raw JSON extensions and body bytes. A no-op body stage makes external prose
+/// changes conflict at publication instead of adopting unseen prose into an open tab.
+fn stage_chapter(
+    root: &Path,
+    tx: &mut SaveTransaction<'_>,
+    existing: &ManuscriptDocument,
+    guards: &Option<Vec<ChapterGuard>>,
+    patch: serde_json::Value,
+) -> Result<(ManuscriptDocument, ChapterVersion), String> {
+    let story = &existing.story_id;
+    let id = &existing.id;
+    let path = manuscript_metadata_path(root, story, id)?;
+    let body = path.with_extension("md");
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if metadata.id != *id
+        || metadata.story_id != *story
+        || join_project_path(root, &metadata.content_path)? != body
+        || join_project_path(root, &metadata.metadata_path)? != path
+    {
+        return Err("Document identity mismatch.".into());
+    }
+    let content = fs::read_to_string(&body).map_err(|e| e.to_string())?;
+    let previous = disk_version(&[Some(&raw), Some(&content)]);
+    if let Some(guards) = guards {
+        let guard = guards
+            .iter()
+            .find(|g| g.story_id == *story && g.document_id == *id)
+            .ok_or("save_conflict: Missing reviewed chapter version.")?;
+        check_version(Some(&guard.disk_version), &previous)?;
+        if guard.reviewed.as_ref().is_some_and(|reviewed| reviewed != existing) {
+            return Err("save_conflict: Chapter metadata changed. Refresh before editing.".into());
+        }
+    }
+    let after = structural::merged(&raw, patch)?;
+    let updated = serde_json::from_str(&after).map_err(|e| e.to_string())?;
+    let version = ChapterVersion {
+        story_id: story.clone(),
+        document_id: id.clone(),
+        previous,
+        disk_version: disk_version(&[Some(&after), Some(&content)]),
+    };
+    tx.stage(&body, Some(content.clone()), content)?;
+    tx.stage(&path, Some(raw), after)?;
+    Ok((updated, version))
 }

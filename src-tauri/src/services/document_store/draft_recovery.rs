@@ -1,9 +1,15 @@
-//! Recover unsaved editor snapshots by project and tab, separate from logs and project exports.
-use crate::services::project_store::atomic_write::{disk_version, read_optional, write_atomic};
+//! Recover private editor drafts by immutable project identity, qualified tab and editing session.
+use crate::services::project_store::{
+    atomic_write::{disk_version, read_optional, write_atomic},
+    manifest_repository::read_manifest,
+};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-/// Preserve edited text, identity, provenance and the last known disk precondition together.
+/// A saved baseline is distinct from an in-memory generation. Optional fields allow legacy review.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorDraft {
@@ -13,6 +19,16 @@ pub struct EditorDraft {
     pub disk_version: Option<String>,
     pub revision_source: Option<String>,
     pub revision_summary: Option<String>,
+    pub project_id: Option<String>,
+    pub session: Option<String>,
+    pub origin: Option<String>,
+    pub recorded_at: Option<String>,
+    #[serde(default)]
+    pub generation: u64,
+    /// A read token binds explicit cleanup to the exact bytes displayed for review.
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<EditorDraft>,
 }
 
 /// Prefer per-user storage, avoiding shared temporary directories for unpublished work.
@@ -24,48 +40,179 @@ fn directory() -> Result<PathBuf, String> {
         .ok_or_else(|| "No private storage available for editor recovery.".into())
 }
 
-/// No caller-supplied paths are opened. A stable opaque key identifies the private recovery file.
+/// Draft writes remain available during a project disk failure. Use the UUID from the opened project.
 pub fn recover(
     project_path: &str,
     action: &str,
     draft: EditorDraft,
 ) -> Result<Option<EditorDraft>, String> {
+    let id = draft
+        .project_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Missing recovery project identity.")?;
+    if action == "read" && read_manifest(project_path)?.id != id {
+        return Err("The project at this location changed. Reopen it to review drafts.".into());
+    }
+    recover_in(&directory()?, &id, project_path, action, draft)
+}
+
+/// Keep independent editing sessions separate, including clones and deferred older drafts.
+fn recover_in(
+    directory: &Path,
+    project_id: &str,
+    project_path: &str,
+    action: &str,
+    mut draft: EditorDraft,
+) -> Result<Option<EditorDraft>, String> {
     if draft.id.trim().is_empty() || project_path.trim().is_empty() {
         return Err("Missing editor recovery identity.".into());
     }
-    let key = disk_version(&[Some(project_path), Some(&draft.id)]);
-    let directory = directory()?;
-    let path = directory.join(format!("{key}.json"));
-    match action {
-        "read" => read_optional(&path)?
-            .map(|raw| {
-                let result: EditorDraft =
-                    serde_json::from_str(&raw).map_err(|_| "Damaged editor recovery data.")?;
-                if result.id != draft.id {
-                    return Err("Recovery target mismatch.".to_string());
-                }
-                Ok(result)
-            })
-            .transpose(),
-        "write" => {
-            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
+    let key = disk_version(&[Some(project_id), Some(&draft.id)]);
+    let bucket = directory.join(&key);
+    fs::create_dir_all(&bucket).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(bucket.join(".lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let legacy =
+        directory.join(format!("{}.json", disk_version(&[Some(project_path), Some(&draft.id)])));
+    let session_path =
+        |session: &str| bucket.join(format!("{}.json", disk_version(&[Some(session)])));
+    if action == "read" {
+        let mut paths = vec![legacy.clone()];
+        for item in fs::read_dir(&bucket).map_err(|e| e.to_string())? {
+            let item = item.map_err(|e| e.to_string())?;
+            if item.file_type().map_err(|e| e.to_string())?.is_file()
+                && item.path().extension().is_some_and(|e| e == "json")
             {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| e.to_string())?;
+                paths.push(item.path());
             }
+        }
+        let mut records = Vec::new();
+        for path in paths {
+            let Some(raw) = read_optional(&path)? else { continue };
+            let mut record: EditorDraft = serde_json::from_str(&raw)
+                .map_err(|_| "Damaged editor recovery data. Preserve the recovery folder.")?;
+            if record.id != draft.id
+                || (path != legacy
+                    && (record.project_id.as_deref() != Some(project_id)
+                        || record.session.as_deref().map(session_path).as_ref() != Some(&path)))
+            {
+                return Err("Recovery target mismatch.".into());
+            }
+            if path == legacy {
+                record.session = None;
+                record.origin = None;
+            }
+            record.token = Some(disk_version(&[Some(&raw)]));
+            record.others.clear();
+            records.push(record);
+        }
+        records.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+        return Ok(records.pop().map(|mut newest| {
+            newest.others = records;
+            newest
+        }));
+    }
+    let path = match draft.session.as_deref() {
+        Some(session) if !session.is_empty() => session_path(session),
+        None if action == "clear" && draft.token.is_some() => legacy,
+        _ => return Err("Missing editor recovery session.".into()),
+    };
+    if let Some(raw) = read_optional(&path)? {
+        let saved: EditorDraft =
+            serde_json::from_str(&raw).map_err(|_| "Damaged editor recovery data.")?;
+        if saved.id != draft.id
+            || draft.token.as_ref().is_some_and(|t| *t != disk_version(&[Some(&raw)]))
+            || saved.generation > draft.generation
+            || saved.session != draft.session
+            || (draft.session.is_some()
+                && (saved.project_id.as_deref() != Some(project_id)
+                    || (draft.token.is_none() && saved.origin.as_deref() != Some(project_path))))
+        {
+            return Err("A newer or different draft exists. Review it again.".into());
+        }
+    } else if action == "clear" {
+        return Ok(None);
+    }
+    match action {
+        "write" => {
+            draft.origin = Some(project_path.to_string());
+            draft.project_id = Some(project_id.to_string());
+            draft.recorded_at =
+                Some(crate::services::project_store::project_lifecycle::now_rfc3339());
+            draft.others.clear();
+            draft.token = None;
             write_atomic(path, &serde_json::to_vec(&draft).map_err(|e| e.to_string())?)?;
-            Ok(None)
         }
-        "clear" => {
-            if let Err(error) = fs::remove_file(path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(error.to_string());
-                }
-            }
-            Ok(None)
-        }
-        _ => Err("Unknown editor recovery operation.".into()),
+        "clear" => fs::remove_file(path).map_err(|e| e.to_string())?,
+        _ => return Err("Unknown editor recovery operation.".into()),
+    }
+    Ok(None)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same initial chapter slug occurs in every new project.
+    fn sample(generation: u64) -> EditorDraft {
+        serde_json::from_value(serde_json::json!({
+            "id":"story-main:chapter-1","title":"Chapter","content":"",
+            "diskVersion":"original","generation":generation,"session":"window-a"
+        }))
+        .unwrap()
+    }
+
+    /// A moved project may review its draft, but a reused folder cannot retrieve it.
+    #[test]
+    fn origin_and_version_protect_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = |uuid: &str, path: &str, action: &str, draft| {
+            recover_in(temp.path(), uuid, path, action, draft)
+        };
+        run("one", "original", "write", sample(2)).unwrap();
+        assert!(run("two", "original", "read", sample(0)).unwrap().is_none());
+        let record = run("one", "moved", "read", sample(0)).unwrap().unwrap();
+        assert_eq!(record.origin.as_deref(), Some("original"));
+        assert_eq!(record.content, "");
+        assert!(run("one", "original", "write", sample(1)).is_err());
+        run("one", "original", "write", sample(3)).unwrap();
+        assert!(run("one", "original", "clear", record).is_err());
+        assert_eq!(run("one", "original", "read", sample(0)).unwrap().unwrap().generation, 3);
+        run("one", "original", "clear", sample(3)).unwrap();
+        assert!(run("one", "original", "read", sample(0)).unwrap().is_none());
+    }
+
+    /// Legacy records and deferred drafts must survive an unrelated new session.
+    #[test]
+    fn deferred_records_remain_separate() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = disk_version(&[Some("here"), Some(&sample(0).id)]);
+        let legacy = temp.path().join(format!("{key}.json"));
+        fs::write(&legacy, r#"{"id":"story-main:chapter-1","title":"Old","content":"prior"}"#)
+            .unwrap();
+        let run = |action: &str, draft| recover_in(temp.path(), "one", "here", action, draft);
+        let old = run("read", sample(0)).unwrap().unwrap();
+        assert!(old.origin.is_none());
+        run("write", sample(1)).unwrap();
+        let mut second = sample(1);
+        second.session = Some("window-b".into());
+        run("write", second).unwrap();
+        let records = run("read", sample(0)).unwrap().unwrap();
+        assert_eq!(records.others.len(), 2);
+        run("clear", old).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(run("read", sample(0)).unwrap().unwrap().others.len(), 1);
     }
 }

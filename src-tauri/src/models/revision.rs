@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 /// Carries Revision data across the Revision backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Revision {
+    /// New rows bind the exact snapshot, companion reference, target identity and attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+    /// Precise milestone time avoids rounding down the autosave interval at a second boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     pub id: String,
     pub target_type: String,
     pub target_id: String,
@@ -33,6 +39,12 @@ pub struct ListRevisionsRequest {
 /// Carries List Revisions Response data across the Revision backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ListRevisionsResponse {
+    /// These project-wide line numbers can be isolated without touching the snapshots.
+    #[serde(default)]
+    pub damaged_lines: Vec<usize>,
+    /// Repair compares the exact file bytes that produced this warning.
+    #[serde(default)]
+    pub manifest_version: String,
     pub revisions: Vec<Revision>,
 }
 

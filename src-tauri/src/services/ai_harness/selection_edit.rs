@@ -21,7 +21,7 @@ use crate::models::model_profile::ModelProfile;
 use crate::models::structured_response::StructuredResponse;
 
 use super::assistant_chat::{
-    apply_requested_context_documents, build_document_catalog, context_documents_requested_by_model,
+    apply_requested_context_documents, build_document_catalog, checked_context_requests,
 };
 use super::context_assembly::{assemble_assistant_context, DEFAULT_CONTEXT_LIMIT};
 use super::instruction_packs::instruction_pack_for_workflow;
@@ -127,6 +127,10 @@ pub async fn run_selection_edit(
             context_limit,
             model_profile.as_ref(),
         )?;
+        super::disclosure::verify_followups(
+            &working_request.context_documents,
+            &prepared_request.context_candidates,
+        )?;
         let raw_response = model_response_for_pass(
             pass_index,
             &mock_responses,
@@ -142,8 +146,7 @@ pub async fn run_selection_edit(
             interpretation.response.warnings.push(reason);
         }
         let mut parsed_response = interpretation.response;
-        let requested_documents =
-            context_documents_requested_by_model(&parsed_response.proposed_actions);
+        let requested_documents = checked_context_requests(&parsed_response.proposed_actions)?;
         let (retrieval_step, added_count) = apply_requested_context_documents(
             pass_index + 1,
             requested_documents,
@@ -153,6 +156,15 @@ pub async fn run_selection_edit(
             &prepared_request.active_document.document_id,
         );
         let should_continue = added_count > 0 && pass_index + 1 < MAX_SELECTION_MODEL_PASSES;
+        if retrieval_step.is_some()
+            && !should_continue
+            && super::disclosure::pinned_profile().is_some()
+        {
+            return Err(
+                "context_unavailable: repeated, excluded, oversized or exhausted source request"
+                    .into(),
+            );
+        }
         if let Some(mut retrieval_step) = retrieval_step {
             retrieval_step.continued = should_continue;
             retrieval_steps.push(retrieval_step);
@@ -186,6 +198,10 @@ pub async fn run_selection_edit(
             }
         };
         operations::checkpoint()?;
+        super::disclosure::attach_evidence(
+            &mut parsed_response.metadata,
+            &prepared_request.context_candidates,
+        );
         return Ok(SelectionEditResponse {
             parsed_response,
             prepared_request,

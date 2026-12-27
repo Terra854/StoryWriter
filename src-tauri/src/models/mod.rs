@@ -1,6 +1,8 @@
 // Defines serialized Rust models for Mod. These serde types are part of the JSON boundary
 // between TypeScript, project files, and backend services.
 pub mod accessibility;
+/// Project-qualified sources, scene filters and versioned passage references.
+pub mod story_memory;
 /// Versioned diagnostic identities and accounting records.
 pub mod harness_execution;
 /// Groups ai conversation backend code under the Mod module.

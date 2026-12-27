@@ -5,11 +5,15 @@
 import { type ComponentRef, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   manageCapture,
+  sourceIdentity,
   type AiOperationSession,
   type AiScope,
   type CaptureStatus,
 } from './ai-operation';
 
+import type { EvidenceAnchor, ScenePolicy, SourceKey } from '../search/story-memory.types';
+import { ScenePolicyFields } from '../search/scene-policy';
+import { SourceEvidence } from '../search/source-evidence';
 import {
   contextPlanHasSelectableContext,
   contextPlanSummary,
@@ -93,11 +97,35 @@ function routeLabel(route: string) {
   return route;
 }
 
+/** Disambiguate identical chapter titles and distinct fact and note permissions. */
+function sourceLabel(item: { source?: SourceKey; story_name?: string | null; title: string }) {
+  const kind = item.source?.kind;
+  const qualifier =
+    kind === 'world_fact'
+      ? null
+      : kind === 'timeline_event'
+        ? 'Event'
+        : kind === 'world_entry'
+          ? 'Notes'
+          : item.story_name || item.source?.story_id;
+  return [qualifier, item.title].filter(Boolean).join(' · ');
+}
+
 /** Render author approval on top of the workspace without remounting its editor. */
-export function AiOperationReview({ session }: { session: AiOperationSession }) {
+export function AiOperationReview({
+  session,
+  onOpenCitation,
+  viewpoints,
+}: {
+  session: AiOperationSession;
+  onOpenCitation?: (anchor: EvidenceAnchor) => void;
+  viewpoints?: Array<{ id: string; name: string }>;
+}) {
+  const [sceneDraft, setSceneDraft] = useState<{ id: string; policy: ScenePolicy } | null>(null);
   const review = useSyncExternalStore(session.subscribe, session.snapshot);
   const dialog = useRef<ComponentRef<'dialog'>>(null);
   const [clock, setClock] = useState(0);
+  const restoreControl = useRef<string | null>(null);
   const visible = !!review;
   useEffect(() => {
     const element = dialog.current;
@@ -114,7 +142,16 @@ export function AiOperationReview({ session }: { session: AiOperationSession }) 
   useEffect(() => {
     if (!review?.preview) return;
     // Scope changes replace the local preview. Keep keyboard focus inside the dialog.
-    if (dialog.current && !dialog.current.contains(document.activeElement)) {
+    const restore = restoreControl.current;
+    restoreControl.current = null;
+    const previous =
+      restore && dialog.current
+        ? Array.from(dialog.current.querySelectorAll<HTMLElement>('[data-source-control]')).find(
+            (element) => element.dataset.sourceControl === restore,
+          )
+        : undefined;
+    if (previous) previous.focus();
+    else if (dialog.current && !dialog.current.contains(document.activeElement)) {
       dialog.current.querySelector('select')?.focus();
     }
     const refreshClock = () => setClock(window.performance.now());
@@ -130,12 +167,37 @@ export function AiOperationReview({ session }: { session: AiOperationSession }) 
   const expired = !!preview && clock >= review.expiresAt;
   const route = review.selectedRoute ?? preview?.execution.route ?? '';
   const routeAvailable = preview?.routes.includes(route);
-  const choices = [...(preview?.included ?? []), ...(preview?.omitted ?? [])].filter(
-    (item) => item.document_id !== review.targetId,
-  );
-  const cancel = () => session.cancel(id);
-  const changeScope = (mode: AiScope['mode'], document_ids: string[] = []) =>
-    session.refresh(id, { ...scope, mode, document_ids });
+  const draft = sceneDraft?.id === id ? sceneDraft.policy : null;
+  const choices = [...(preview?.included ?? []), ...(preview?.omitted ?? [])].filter((item) => {
+    const source = item.source;
+    if (!source) return false;
+    const isWorld = review.targetStoryId === 'world-entry';
+    return !(
+      source.document_id === review.targetId &&
+      (isWorld
+        ? source.kind === 'world_entry'
+        : source.kind === 'manuscript' && source.story_id === review.targetStoryId)
+    );
+  });
+  const cancel = () => {
+    restoreControl.current = null;
+    return session.cancel(id);
+  };
+  const changeScope = (mode: AiScope['mode']) =>
+    session.refresh(id, { ...scope, mode, document_ids: [], source_keys: [] });
+  // A conflicting pin must stay visible until the author resolves it, never silently drop it.
+  const toggleSource = (
+    list: 'source_keys' | 'pinned_sources' | 'excluded_sources',
+    source: SourceKey,
+  ) => {
+    restoreControl.current = list + sourceIdentity(source);
+    const current = scope[list];
+    const without = current.filter((key) => sourceIdentity(key) !== sourceIdentity(source));
+    session.refresh(id, {
+      ...scope,
+      [list]: without.length === current.length ? [...current, source] : without,
+    });
+  };
   return (
     <dialog
       ref={dialog}
@@ -195,42 +257,88 @@ export function AiOperationReview({ session }: { session: AiOperationSession }) 
               <span>Allowed context</span>
               <select
                 aria-label="Allowed context"
+                disabled={!!draft}
                 value={scope.mode}
                 onChange={(event) => changeScope(event.target.value as AiScope['mode'])}
               >
                 <option value="active">Current document only</option>
+                {review.targetStoryId !== 'world-entry' && (
+                  <option value="story">Current story</option>
+                )}
                 <option value="selected">Current and selected documents</option>
                 <option value="project">Entire project</option>
               </select>
             </label>
-            {scope.mode === 'selected' && (
-              <fieldset>
+            <ScenePolicyFields
+              value={draft ?? scope.temporal}
+              viewpoints={viewpoints}
+              dirty={!!draft}
+              onChange={(policy) => setSceneDraft({ id, policy })}
+              onApply={() => {
+                if (draft) session.refresh(id, { ...scope, temporal: draft });
+              }}
+            />
+            {scope.mode !== 'active' && choices.length > 0 && (
+              <fieldset className="story-memory-sources" disabled={!!draft}>
                 <legend>Additional sources</legend>
-                {choices.map((item) => (
-                  <label key={item.document_id}>
-                    <input
-                      type="checkbox"
-                      checked={scope.document_ids.includes(item.document_id)}
-                      onChange={(event) =>
-                        changeScope(
-                          'selected',
-                          event.target.checked
-                            ? [...scope.document_ids, item.document_id]
-                            : scope.document_ids.filter((value) => value !== item.document_id),
-                        )
-                      }
-                    />
-                    {item.title}
-                  </label>
-                ))}
+                {choices.map((item) => {
+                  const source = item.source!;
+                  const identity = sourceIdentity(source);
+                  const label = sourceLabel(item);
+                  return (
+                    <div key={identity} className="story-memory-source">
+                      <span>{label}</span>
+                      {(['source_keys', 'pinned_sources', 'excluded_sources'] as const).map(
+                        (list) => {
+                          if (list === 'source_keys' && scope.mode !== 'selected') return null;
+                          const action =
+                            list === 'source_keys'
+                              ? 'Include'
+                              : list === 'pinned_sources'
+                                ? 'Pin'
+                                : 'Exclude';
+                          return (
+                            <label key={list}>
+                              <input
+                                type="checkbox"
+                                data-source-control={list + identity}
+                                aria-label={action + ' ' + label}
+                                checked={scope[list].some(
+                                  (key) => sourceIdentity(key) === identity,
+                                )}
+                                onChange={() => toggleSource(list, source)}
+                              />
+                              {action}
+                            </label>
+                          );
+                        },
+                      )}
+                    </div>
+                  );
+                })}
               </fieldset>
             )}
+            <SourceEvidence
+              evidence={preview.evidence}
+              heading="Planned excerpts"
+              action="Cancel preview and open source"
+              onOpenCitation={
+                onOpenCitation
+                  ? (anchor) => {
+                      void cancel();
+                      onOpenCitation(anchor);
+                    }
+                  : undefined
+              }
+            />
             <p>
-              Follow-up retrieval stays within this scope. Include required pins or unpin them
-              before sending.
+              Available sources can be requested later. Excluding a note also excludes its facts.
+              Include required pins or unpin them before sending.
             </p>
             <p>
-              {scope.mode === 'project'
+              {scope.mode === 'project' &&
+              !scope.excluded_sources.length &&
+              scope.temporal.mode === 'research'
                 ? 'Chat history may be included.'
                 : 'Prior chat messages are excluded in this scope.'}
             </p>
@@ -241,8 +349,12 @@ export function AiOperationReview({ session }: { session: AiOperationSession }) 
                   ? 'None'
                   : preview[group].map((item, index) => (
                       <div key={group + index} className="context-selection-item">
-                        <span>{item.title}</span>
-                        <small>{item.reason}</small>
+                        <span>{sourceLabel(item)}</span>
+                        <small>
+                          {[item.status, item.pinned ? 'required pin' : null, item.reason]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </small>
                       </div>
                     ))}
               </section>
@@ -288,7 +400,12 @@ export function AiOperationReview({ session }: { session: AiOperationSession }) 
           Cancel
         </button>
         {(expired || review.error) && (
-          <button type="button" className="btn-primary" onClick={() => session.refresh(id, scope)}>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => session.refresh(id, scope)}
+            disabled={!!draft}
+          >
             Refresh preview
           </button>
         )}
@@ -296,7 +413,7 @@ export function AiOperationReview({ session }: { session: AiOperationSession }) 
           <button
             type="button"
             className="btn-primary"
-            disabled={!preview || !!preview.blockers.length || !routeAvailable}
+            disabled={!preview || !!preview.blockers.length || !routeAvailable || !!draft}
             onClick={() => {
               if (preview) void session.approve(id, route);
             }}

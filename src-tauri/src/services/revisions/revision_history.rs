@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::models::revision::{
     ListRevisionsRequest, ListRevisionsResponse, PreviewRevisionRequest, PreviewRevisionResponse,
-    RestoreRevisionRequest, RestoreRevisionResponse, Revision,
+    RestoreRevisionRequest, RestoreRevisionResponse, Revision, WorldRevisionSnapshot,
 };
 use crate::services::project_store::atomic_write::{read_optional, SaveTransaction};
 use crate::services::project_store::project_lifecycle;
@@ -72,6 +72,32 @@ pub fn stage_revision(
     summary: &str,
     content: &str,
 ) -> Result<Revision, String> {
+    stage_snapshot(tx, root, target, source, summary, content, None)
+}
+
+/// Publish the previous files with the same transaction as the world change.
+pub(crate) fn stage_world_revision(
+    tx: &mut SaveTransaction<'_>,
+    root: &Path,
+    target: RevisionTarget,
+    source: &str,
+    summary: &str,
+    notes: &str,
+    snapshot: WorldRevisionSnapshot,
+) -> Result<Revision, String> {
+    stage_snapshot(tx, root, target, source, summary, notes, Some(snapshot))
+}
+
+/// The original Markdown stays directly readable. The optional companion is bound to its bytes.
+fn stage_snapshot(
+    tx: &mut SaveTransaction<'_>,
+    root: &Path,
+    target: RevisionTarget,
+    source: &str,
+    summary: &str,
+    content: &str,
+    world: Option<WorldRevisionSnapshot>,
+) -> Result<Revision, String> {
     let id = format!("rev_{}", Uuid::new_v4().simple());
     let snapshot_path = format!(
         "revisions/patches/{}_{}_{}.md",
@@ -81,6 +107,14 @@ pub fn stage_revision(
     );
     tx.stage(&root.join(&snapshot_path), None, content.to_string())?;
 
+    let patch_path = if let Some(snapshot) = world {
+        let raw = serde_json::to_string(&snapshot).map_err(|e| e.to_string())?;
+        let path = companion_path(&id, content, &raw);
+        tx.stage(&root.join(&path), None, raw)?;
+        Some(path)
+    } else {
+        None
+    };
     let revision = Revision {
         id,
         target_type: target.target_type,
@@ -91,7 +125,7 @@ pub fn stage_revision(
         title: target.title,
         source: normalize_source(source),
         summary: summary.trim().to_string(),
-        patch_path: None,
+        patch_path,
         snapshot_path,
         word_count: word_count(content),
         created_at: project_lifecycle::now_rfc3339(),
@@ -129,12 +163,21 @@ pub fn preview_revision(
     let root = Path::new(&request.project_path);
     let revision = find_revision(root, &request.revision_id)?;
     let content = read_revision_snapshot(root, &revision)?;
-    Ok(PreviewRevisionResponse { revision, content })
+    let world_snapshot = read_companion(root, &revision, &content)?;
+    Ok(PreviewRevisionResponse { revision, content, world_snapshot })
 }
 
 /// Implements the restore revision operation for Revision history.
 pub fn restore_revision(
     request: RestoreRevisionRequest,
+) -> Result<RestoreRevisionResponse, String> {
+    restore_revision_checked(request, None)
+}
+
+/// Validate both reviewed content and metadata, which may have changed without altering prose.
+pub fn restore_revision_checked(
+    request: RestoreRevisionRequest,
+    expected: Option<&str>,
 ) -> Result<RestoreRevisionResponse, String> {
     let root_path = PathBuf::from(&request.project_path);
     let root = root_path.as_path();
@@ -143,7 +186,7 @@ pub fn restore_revision(
 
     match revision.target_type.as_str() {
         "manuscript" => restore_manuscript_revision(root, revision, content, request),
-        "world_entry" => restore_world_entry_revision(root, revision, content, request),
+        "world_entry" => restore_world_entry_revision(root, revision, content, request, expected),
         _ => Err("Revision target type is not supported for restore.".to_string()),
     }
 }
@@ -188,6 +231,7 @@ fn restore_world_entry_revision(
     revision: Revision,
     content: String,
     request: RestoreRevisionRequest,
+    expected: Option<&str>,
 ) -> Result<RestoreRevisionResponse, String> {
     let entry_id = revision
         .entry_id
@@ -201,14 +245,16 @@ fn restore_world_entry_revision(
     )?;
     ensure_expected_current_matches(&request.expected_current_content, current.notes.trim_end())?;
 
-    let (restored_world_entry, created_revision) =
-        edit_world_entries::restore_world_entry_notes_checked(
-            root,
-            &entry_id,
-            &content,
-            Some(&current.disk_version),
-            &format!("Before restoring {}", revision.id),
-        )?;
+    crate::services::project_store::atomic_write::check_version(expected, &current.disk_version)?;
+    let companion = read_companion(root, &revision, &content)?;
+    let (restored_world_entry, created_revision) = edit_world_entries::restore_world_entry_checked(
+        root,
+        &entry_id,
+        &content,
+        companion,
+        Some(&current.disk_version),
+        &format!("Before restoring {}", revision.id),
+    )?;
 
     Ok(RestoreRevisionResponse {
         revision,
@@ -265,7 +311,48 @@ fn find_revision(root: &Path, revision_id: &str) -> Result<Revision, String> {
 
 /// Implements the read revision snapshot operation for Revision history.
 fn read_revision_snapshot(root: &Path, revision: &Revision) -> Result<String, String> {
-    fs::read_to_string(root.join(&revision.snapshot_path)).map_err(|error| error.to_string())
+    let path = crate::services::project_store::path_safety::join_project_path(
+        root,
+        &revision.snapshot_path,
+    )?;
+    if path.parent() != Some(root.join("revisions/patches").as_path())
+        || path.extension().is_none_or(|s| s != "md")
+        || path.is_symlink()
+    {
+        return Err("Invalid revision snapshot location.".into());
+    }
+    fs::read_to_string(path).map_err(|error| error.to_string())
+}
+
+/// Bind the complete state to the original text so an edited or moved companion cannot be restored.
+fn companion_path(id: &str, content: &str, raw: &str) -> String {
+    let digest =
+        crate::services::project_store::atomic_write::disk_version(&[Some(content), Some(raw)]);
+    format!("revisions/patches/{}_{}.world.json", safe_segment(id), digest)
+}
+
+/// Missing companions for new revisions are an error, never a silent downgrade to notes only.
+fn read_companion(
+    root: &Path,
+    revision: &Revision,
+    content: &str,
+) -> Result<Option<WorldRevisionSnapshot>, String> {
+    let Some(relative) = revision
+        .patch_path
+        .as_deref()
+        .filter(|p| revision.target_type == "world_entry" && p.ends_with(".world.json"))
+    else {
+        return Ok(None);
+    };
+    let path = crate::services::project_store::path_safety::join_project_path(root, relative)?;
+    if path.parent() != Some(root.join("revisions/patches").as_path()) || path.is_symlink() {
+        return Err("Invalid world revision location.".into());
+    }
+    let raw = fs::read_to_string(path).map_err(|_| "Missing world revision data.")?;
+    if companion_path(&revision.id, content, &raw) != relative {
+        return Err("World revision data changed. Refresh history before restoring.".into());
+    }
+    serde_json::from_str(&raw).map(Some).map_err(|_| "Damaged world revision data.".into())
 }
 
 /// Implements the target id from request operation for Revision history.
@@ -312,6 +399,49 @@ fn safe_segment(value: &str) -> String {
         }
     }
     segment.trim_matches('-').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Interrupt publication before the history manifest and companion are visible. A second open
+    /// must be idempotent, and a corrupt companion cannot silently downgrade to notes-only restore.
+    #[test]
+    fn recovery_republishes_the_complete_world_history_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = project_lifecycle::create_project(tmp.path(), "World recovery").unwrap();
+        let root = Path::new(&project.path);
+        let mut tx = SaveTransaction::begin(root).unwrap();
+        let path = root.join("world/entries/subject.md");
+        tx.stage(&path, None, "New notes".into()).unwrap();
+        let snapshot = WorldRevisionSnapshot {
+            metadata: r#"{"name":"Previous"}"#.into(),
+            raw_facts: Some("{\"id\":\"prior\"}\n".into()),
+        };
+        let revision = stage_world_revision(
+            &mut tx,
+            root,
+            world_entry_target("subject", "Previous"),
+            "manual",
+            "Reviewed fact",
+            "Original",
+            snapshot.clone(),
+        )
+        .unwrap();
+        tx.prepare().unwrap();
+        fs::write(&path, "New notes").unwrap();
+        drop(tx);
+        project_lifecycle::open_project(root).unwrap();
+        project_lifecycle::open_project(root).unwrap();
+        let request =
+            PreviewRevisionRequest { project_path: project.path.clone(), revision_id: revision.id };
+        let preview = preview_revision(request.clone()).unwrap();
+        assert_eq!(preview.content, "Original");
+        assert_eq!(preview.world_snapshot, Some(snapshot));
+        assert_eq!(read_revisions(root).unwrap().len(), 1);
+        fs::write(root.join(revision.patch_path.unwrap()), "{}").unwrap();
+        assert!(preview_revision(request).unwrap_err().contains("changed"));
+    }
 }
 
 /// Implements the word count operation for Revision history.

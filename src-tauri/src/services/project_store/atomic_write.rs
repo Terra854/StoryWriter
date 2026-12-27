@@ -127,7 +127,9 @@ impl<'a> SaveTransaction<'a> {
                 name.ends_with(".md") || name.ends_with(".json") || name.ends_with(".facts.jsonl")
             }
             ["stories", _, "manuscript", name] => name.ends_with(".md") || name.ends_with(".json"),
-            ["revisions", "patches", name] => name.ends_with(".md"),
+            ["revisions", "patches", name] => {
+                name.ends_with(".md") || name.ends_with(".world.json")
+            }
             ["revisions", "manifest.jsonl"] => true,
             _ => false,
         };

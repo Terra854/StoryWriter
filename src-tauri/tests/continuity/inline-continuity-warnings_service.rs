@@ -42,5 +42,6 @@ fn issue(
         suggested_action: None,
         suggested_edit: None,
         status: status.to_string(),
+        ..Default::default()
     }
 }

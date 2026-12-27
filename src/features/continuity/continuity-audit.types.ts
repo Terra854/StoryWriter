@@ -2,6 +2,7 @@
  * Defines TypeScript contracts for Continuity audit. These shapes mirror backend responses,
  * project files, or shared UI state used by the continuity code.
  */
+import type { EvidenceAnchor, SourceDependency, SourceKey } from '../search/story-memory.types';
 import type { AiApproval } from '../ai/ai-operation';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
 import type {
@@ -74,6 +75,12 @@ export interface ContinuityIssueRange {
  * Describes the Continuity Issue shape used by the Continuity audit workflow.
  */
 export interface ContinuityIssue {
+  story_id?: string | null;
+  current_fact?: string | null;
+  interpretation?: string | null;
+  evidence?: EvidenceAnchor[];
+  dependencies?: SourceDependency[];
+  verification?: 'verified' | 'unverified' | 'disputed';
   id: string;
   document_id: string;
   range?: ContinuityIssueRange | null;
@@ -103,6 +110,8 @@ export interface ContinuityAuditResponse {
   /** Per-target coverage and exact UTF-16 locations keyed by stable issue identity. */
   coverage?: {
     completed: string[];
+    gaps?: Record<string, string>;
+    unresolved_decisions?: ContinuityIssueState[];
     missing: string[];
     evidence: Record<string, AuditCitation[]>;
   } | null;
@@ -133,6 +142,7 @@ export interface ContinuityAuditPhaseTrace {
  * Describes the Continuity Issue State shape used by the Continuity audit workflow.
  */
 export interface ContinuityIssueState {
+  source?: SourceKey | null;
   document_id: string;
   issue_id: string;
   status: 'open' | 'resolved' | 'ignored' | 'planned_revision' | string;

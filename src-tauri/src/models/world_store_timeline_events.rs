@@ -45,6 +45,9 @@ pub struct DeleteTimelineEventRequest {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TimelineEventsResponse {
+    /// Preserve malformed legacy event rows while surfacing broken dependencies.
+    #[serde(default)]
+    pub diagnostics: Vec<String>,
     pub events: Vec<TimelineEvent>,
     pub workspace: ProjectWorkspace,
 }

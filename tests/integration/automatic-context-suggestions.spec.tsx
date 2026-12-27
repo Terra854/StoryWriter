@@ -58,7 +58,9 @@ it('lets automatic suggestions be pinned or ignored', () => {
   );
 
   fireEvent.click(screen.getByRole('button', { name: 'Pin Yuzuki' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Ignore Yuzuki' }));
+  const hide = screen.getByRole('button', { name: 'Hide suggestion for Yuzuki' });
+  expect(hide).toHaveAttribute('title', expect.stringContaining('exclude the source'));
+  fireEvent.click(hide);
 
   expect(screen.getByText('Automatically selected')).toBeInTheDocument();
   expect(onSetEntryPinned).toHaveBeenCalledWith('entry_yuzuki', true);

@@ -37,3 +37,17 @@ export interface InlineEntityLinkInteraction {
   text: string;
   rect: DOMRect;
 }
+
+/** Guarded editor writes include the selected quote and version captured when choosing. */
+export interface EntityLinkChoice extends InlineEntityLinkDraft {
+  text: string;
+  expectedDiskVersion: string;
+  replaceLinkId?: string;
+}
+
+/** Apply this metadata to the matching open tab without replacing any newer draft text. */
+export interface BoundEntityLinks extends EntityLinksResult {
+  story_id: string;
+  document_id: string;
+  disk_version: string;
+}

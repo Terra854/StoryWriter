@@ -10,6 +10,7 @@ import { workspaceEmptyState } from '../workspace/empty-states.store';
 import {
   listRevisions,
   previewRevision,
+  restoreRevision,
   summarizeRevisionAttribution,
 } from './revision-history.api';
 import {
@@ -29,6 +30,10 @@ import type {
  * Describes the Revision History View Props shape used by the Revision history workflow.
  */
 interface RevisionHistoryViewProps {
+  diskVersion?: string | null;
+  onWorldRestored?: (
+    details: import('../world/edit-world-entries.types').WorldEntryDetails,
+  ) => void;
   projectPath: string;
   target: RevisionTarget | null;
   dirty: boolean;
@@ -48,7 +53,11 @@ export function RevisionHistoryView({
   dirty,
   currentContent,
   onPreviewRevisionDiff,
+  diskVersion,
+  onWorldRestored,
 }: RevisionHistoryViewProps) {
+  const [worldPreview, setWorldPreview] = useState<PreviewRevisionResult | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const [loading, setLoading] = useState(false);
   const [revisions, setRevisions] = useState<RevisionRecord[]>([]);
   const [attribution, setAttribution] = useState<RevisionAttributionResult | null>(null);
@@ -69,6 +78,7 @@ export function RevisionHistoryView({
 
     const loadHistory = async () => {
       setPreviewedRevisionId(null);
+      setWorldPreview(null);
       setError(null);
 
       if (!projectPath || !target) {
@@ -109,12 +119,17 @@ export function RevisionHistoryView({
     return () => {
       cancelled = true;
     };
-  }, [projectPath, target, targetKey]);
+  }, [projectPath, target, targetKey, diskVersion]);
 
   const openPreview = async (revision: RevisionRecord) => {
     try {
       setError(null);
       const result = await previewRevision(projectPath, revision.id);
+      if (result.revision.target_type === 'world_entry') {
+        setWorldPreview(result);
+        setPreviewedRevisionId(result.revision.id);
+        return;
+      }
       const staged = onPreviewRevisionDiff?.(result, currentContent);
       setPreviewedRevisionId(staged === false ? null : result.revision.id);
     } catch (err: unknown) {
@@ -125,6 +140,35 @@ export function RevisionHistoryView({
           fallbackRecovery: ['Try another revision or reopen the document.'],
         }),
       );
+    }
+  };
+  // Notes and structured files belong to the same undo step. An inline text diff cannot restore facts.
+  const restoreWorld = async () => {
+    if (
+      dirty ||
+      restoring ||
+      !diskVersion ||
+      !onWorldRestored ||
+      !worldPreview ||
+      !target?.entryId ||
+      worldPreview.revision.entry_id !== target.entryId
+    )
+      return;
+    setRestoring(true);
+    try {
+      const result = await restoreRevision(projectPath, {
+        revisionId: worldPreview.revision.id,
+        expectedCurrentContent: currentContent,
+        expectedDiskVersion: diskVersion,
+      });
+      if (!result.restored_world_entry || result.restored_world_entry.entry.id !== target.entryId)
+        throw new Error('Entry changed. Refresh revision history.');
+      setWorldPreview(null);
+      onWorldRestored(result.restored_world_entry);
+    } catch (err: unknown) {
+      setError(String(err));
+    } finally {
+      setRestoring(false);
     }
   };
   const emptyRevisions = workspaceEmptyState('revisions');
@@ -156,6 +200,51 @@ export function RevisionHistoryView({
           </div>
         )}
         {error && <div className="world-entry-error">{error}</div>}
+        {worldPreview &&
+          target?.targetType === 'world_entry' &&
+          worldPreview.revision.entry_id === target.entryId && (
+            <div className="audit-note" aria-label="World revision preview">
+              <strong>
+                {worldPreview.world_snapshot
+                  ? 'Complete world entry'
+                  : 'Legacy revision · Notes only'}
+              </strong>
+              <p>
+                {worldPreview.world_snapshot
+                  ? 'Restores notes, metadata and facts together.'
+                  : 'Metadata and facts will stay unchanged.'}
+              </p>
+              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                {worldPreview.content || 'No notes'}
+              </pre>
+              {worldPreview.world_snapshot && (
+                <details>
+                  <summary>Inspect metadata and facts</summary>
+                  <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                    {worldPreview.world_snapshot.metadata}
+                    {'\n'}
+                    {worldPreview.world_snapshot.raw_facts || 'No facts'}
+                  </pre>
+                </details>
+              )}
+              <button
+                type="button"
+                className="rev-act"
+                disabled={dirty || restoring || !diskVersion || !onWorldRestored}
+                onClick={() => void restoreWorld()}
+              >
+                {worldPreview.world_snapshot ? 'Restore complete entry' : 'Restore notes only'}
+              </button>
+              <button
+                type="button"
+                className="rev-act"
+                disabled={restoring}
+                onClick={() => setWorldPreview(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
         {loading && <p className="audit-empty revision-empty">Loading revision history...</p>}
         {!loading && target && attribution && revisions.length > 0 && (
           <div className="revision-attribution-card">

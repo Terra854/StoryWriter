@@ -22,10 +22,19 @@ use storytelling_ai_canvas_lib::services::project_store::project_lifecycle;
 struct AuditProvider {
     replies: Vec<Option<Value>>,
     captured: Vec<AttemptRequest>,
+    bodies: Vec<Value>,
+    cancel: Option<Box<dyn Fn() + Send>>,
 }
 impl AttemptProvider for AuditProvider {
+    fn observe_request(&mut self, body: &Value) {
+        self.bodies.push(body.clone());
+    }
+
     fn provide(&mut self, request: &AttemptRequest) -> Result<Vec<ProviderEvent>, String> {
         self.captured.push(request.clone());
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
         let response = self.replies.get(self.captured.len() - 1).ok_or("replay_exhausted")?;
         let Some(response) = response else { return Err("interrupted".into()) };
         let data =
@@ -53,7 +62,12 @@ fn run(
     project: &str,
     replies: Vec<Option<Value>>,
 ) -> (ContinuityAuditResponse, Vec<AttemptRequest>) {
-    let provider = Arc::new(Mutex::new(AuditProvider { replies, captured: vec![] }));
+    let provider = Arc::new(Mutex::new(AuditProvider {
+        replies,
+        captured: vec![],
+        bodies: vec![],
+        cancel: None,
+    }));
     let profile:ModelProfile=serde_json::from_value(json!({
         "id":"disposable","name":"Audit fixture","model_service_address":"https://never-contact.invalid/v1",
         "model_name":"simulated","request_mode":"chat","context_limit":32768,"decomposition_enabled":true,
@@ -380,6 +394,9 @@ fn decomposed_continuity_audit_reports_route_trace_and_persists_issue_state() {
     let state = update_continuity_issue_state(UpdateContinuityIssueStateRequest {
         project_path: project.path.clone(),
         document_id: "chapter-1".to_string(),
+        story_id: Some("story-main".into()),
+        issue: Some(issue.clone()),
+        loaded_documents: vec![],
         issue_id: issue.id.clone(),
         status: "ignored".to_string(),
         note: Some("Intentional exception.".to_string()),
@@ -394,8 +411,375 @@ fn decomposed_continuity_audit_reports_route_trace_and_persists_issue_state() {
             project_path: project.path,
             document_id: "chapter-1".to_string(),
             issue: rerun.issues[0].clone(),
+            story_id: Some("story-main".into()),
+            loaded_documents: vec![],
             note: None,
         })
         .expect("planned");
     assert_eq!(planned.state.status, "planned_revision");
+}
+
+/// Keep these scenarios on the production provider path so assertions can inspect actual sends.
+fn review_with(
+    root: &str,
+    story: &str,
+    sections: bool,
+    replies: Vec<Option<Value>>,
+) -> (ContinuityAuditResponse, Vec<Value>) {
+    let provider = Arc::new(Mutex::new(AuditProvider {
+        replies,
+        captured: vec![],
+        bodies: vec![],
+        cancel: None,
+    }));
+    let profile = serde_json::from_value(json!({
+        "id":"audit", "name":"Offline", "model_service_address":"https://never-contact.invalid/v1",
+        "model_name":"scripted","request_mode":"chat","context_limit":32768,
+        "decomposition_enabled":sections
+    }))
+    .unwrap();
+    let request = serde_json::from_value(json!({
+        "project_path":root, "story_id":story, "document_id":"chapter-1"
+    }))
+    .unwrap();
+    let result = tauri::async_runtime::block_on(model_client::with_provider(
+        profile,
+        provider.clone(),
+        run_continuity_audit(request),
+    ))
+    .unwrap();
+    let bodies = provider.lock().unwrap().bodies.clone();
+    (result, bodies)
+}
+
+/// Both chapter owners deliberately start with the same text and local document ID.
+fn duplicate_owners() -> (tempfile::TempDir, String) {
+    use storytelling_ai_canvas_lib::services::document_store::create_stories::create_story;
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Stories").unwrap();
+    let second = create_story(
+        serde_json::from_value(json!({
+            "project_path":project.path,"name":"Other","kind":"novel","status":"draft","logline":""
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(second.story.id, "story-other");
+    for story in ["story-main", "story-other"] {
+        project_lifecycle::save_document(
+            &project.path,
+            story,
+            "chapter-1",
+            "# First\n\n🌊 The ferry left Monday.\n\n# Second\n\nThe tide fell.",
+        )
+        .unwrap();
+    }
+    (parent, project.path)
+}
+
+/// A reworded warning should reconnect to one unchanged, source-backed decision.
+fn warning(message: &str) -> Value {
+    json!({"action_type":"create_continuity_issue","message":message,"current_fact":"Monday",
+        "evidence":[{"quote":"The ferry left Monday."}]})
+}
+
+/// The renderer returns the original issue for independent server-side freshness checks.
+fn ignore(
+    root: &str,
+    issue: &storytelling_ai_canvas_lib::models::continuity_issue::ContinuityIssue,
+) -> UpdateContinuityIssueStateRequest {
+    serde_json::from_value(json!({"project_path":root,"document_id":"chapter-1",
+        "story_id":issue.story_id, "issue_id":issue.id, "issue":issue,"status":"ignored"}))
+    .unwrap()
+}
+
+/// A project-wide legacy row cannot be guessed into one of two current owners.
+#[test]
+fn same_chapter_decisions_are_qualified_and_route_independent() {
+    let (_temp, root) = duplicate_owners();
+    let audit = |story| {
+        review_with(
+            &root,
+            story,
+            false,
+            vec![reply(json!([warning("Check departure.")]), json!([]))],
+        )
+        .0
+    };
+    let initial = audit("story-main");
+    let file = std::path::Path::new(&root).join("ai/continuity-issue-states.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file,json!({"issues":[{"document_id":"chapter-1","issue_id":initial.issues[0].id,"status":"ignored","updated_at":"earlier"}]}).to_string()).unwrap();
+    let a = audit("story-main");
+    assert_eq!(a.issues[0].status, "open");
+    assert_eq!(a.coverage.unwrap().unresolved_decisions.len(), 1);
+    let stored = update_continuity_issue_state(ignore(&root, &a.issues[0])).unwrap();
+    assert_eq!(stored.states.len(), 2);
+    let b = audit("story-other");
+    assert_eq!(b.issues[0].status, "open");
+    assert_ne!(b.issues[0].id, a.issues[0].id);
+    let sections = review_with(
+        &root,
+        "story-main",
+        true,
+        vec![reply(json!([warning("Schedule mismatch.")]), json!([])), reply(json!([]), json!([]))],
+    )
+    .0;
+    assert_eq!(sections.route_mode, "decomposed");
+    assert_eq!(sections.issues[0].status, "ignored");
+    assert_eq!(sections.issues[0].id, a.issues[0].id);
+    let mut tampered = ignore(&root, &a.issues[0]);
+    tampered.issue.as_mut().unwrap().current_fact = Some("Tuesday".into());
+    assert!(update_continuity_issue_state(tampered).is_err());
+    project_lifecycle::save_document(
+        &root,
+        "story-main",
+        "chapter-1",
+        "🌊 The ferry left Monday. Updated details.",
+    )
+    .unwrap();
+    assert_eq!(audit("story-main").issues[0].status, "open");
+}
+
+/// The same request is valid in direct mode and midway through a bounded section.
+fn need(path: &str) -> Option<Value> {
+    Some(
+        json!({"workflow":"continuity_audit","status":"needs_context","user_visible_text":"Need a source.",
+        "proposed_actions":[{"action_type":"request_context_documents","document_ids":[path]}],
+        "metadata":{},"warnings":[],"errors":[]}),
+    )
+}
+
+/// Validate a second manuscript only after its actual text enters the prompt.
+#[test]
+fn both_routes_retrieve_the_same_authorized_chapter_and_recheck_dirty_sources() {
+    let (_temp, root) = duplicate_owners();
+    let path = "manuscript/story-other/chapter-1";
+    let quote = "The ferry left Friday.";
+    project_lifecycle::save_document(&root, "story-other", "chapter-1", &format!("🧭 {quote}"))
+        .unwrap();
+    let mut action = warning("The schedules differ.");
+    action["evidence"].as_array_mut().unwrap().push(json!({"source_id":path,"quote":quote}));
+    for sections in [false, true] {
+        let (audit, bodies) = review_with(
+            &root,
+            "story-main",
+            sections,
+            vec![need(path), reply(json!([action]), json!([])), reply(json!([]), json!([]))],
+        );
+        assert!(!bodies[0].to_string().contains(quote));
+        assert!(bodies[1].to_string().contains(quote));
+        assert!(audit.retrieval_steps[0].continued);
+        let issue = &audit.issues[0];
+        assert_eq!(issue.verification, "verified");
+        assert!(issue.evidence.iter().any(|a| a.source.story_id.as_deref() == Some("story-other")
+            && a.start == 3
+            && a.quote == quote));
+        let mut state = ignore(&root, issue);
+        state.loaded_documents=serde_json::from_value(json!([{"story_id":"story-other","document_id":"chapter-1","title":"First","content":""}])).unwrap();
+        assert!(update_continuity_issue_state(state).unwrap_err().contains("stale"));
+    }
+}
+
+/// An absent, repeated or unfit source must not turn into another identical call or a clean audit.
+#[test]
+fn unresolved_followups_stop_and_preserve_other_sections() {
+    let (_temp, root) = duplicate_owners();
+    let path = "manuscript/story-other/chapter-1";
+    for sections in [false, true] {
+        for (requested, repeated, large) in [
+            ("manuscript/no-owner/chapter-1", false, false),
+            (path, true, false),
+            (path, false, true),
+        ] {
+            let text = if large { "x".repeat(90_000) } else { "A valid note.".into() };
+            project_lifecycle::save_document(&root, "story-other", "chapter-1", &text).unwrap();
+            let mut replies = vec![need(requested)];
+            if repeated {
+                replies.push(need(requested));
+            }
+            if sections {
+                replies.push(reply(json!([]), json!([])));
+            }
+            let count = replies.len();
+            let (audit, bodies) = review_with(&root, "story-main", sections, replies);
+            assert_eq!(bodies.len(), count);
+            assert_eq!(audit.parsed_response.status, "partial");
+            let coverage = audit.coverage.unwrap();
+            assert_eq!(coverage.missing.len(), 1);
+            assert_eq!(coverage.gaps.len(), 1);
+            assert_eq!(coverage.completed.len(), usize::from(sections));
+        }
+    }
+}
+
+/// A quote with a foreign label cannot borrow the active document's matching words.
+#[test]
+fn unsent_citations_cannot_authorize_review_or_edits() {
+    let (_temp, root) = duplicate_owners();
+    let mut action = warning("Unseen evidence.");
+    action["suggested_edit"] = json!({"original_text":"Monday","replacement_text":"Tuesday"});
+    for label in [
+        json!({"source_id":"manuscript/story-other/chapter-1"}),
+        json!({"source_key":{"project_id":"different-project","kind":"manuscript",
+            "story_id":"story-main","document_id":"chapter-1"}}),
+    ] {
+        let mut item = label;
+        item["quote"] = json!("The ferry left Monday.");
+        action["evidence"][0] = item;
+        let (result, _) =
+            review_with(&root, "story-main", false, vec![reply(json!([action]), json!([]))]);
+        let issue = &result.issues[0];
+        assert_eq!(issue.verification, "unverified");
+        assert!(issue.suggested_edit.is_none());
+        assert!(issue.evidence.is_empty());
+        assert!(update_continuity_issue_state(ignore(&root, issue)).is_err());
+    }
+}
+
+/// Cancellation during the initial reply must prevent the newly requested source being sent.
+#[test]
+fn cancellation_prevents_a_followup_on_either_route() {
+    use storytelling_ai_canvas_lib::services::ai_harness::{
+        execution::MonotonicClock,
+        operations::{OperationOwner, Registry},
+    };
+    let (_temp, root) = duplicate_owners();
+    for sections in [false, true] {
+        let registry = Arc::new(Registry::new(Arc::new(MonotonicClock::default())));
+        let id = uuid::Uuid::new_v4();
+        let run = registry
+            .register(
+                OperationOwner {
+                    operation_id: id,
+                    window: "audit".into(),
+                    session_id: "session".into(),
+                    target_id: "target".into(),
+                },
+                100_000,
+                2,
+                |_| {},
+            )
+            .unwrap();
+        let provider = Arc::new(Mutex::new(AuditProvider {
+            replies: vec![need("manuscript/story-other/chapter-1")],
+            captured: vec![],
+            bodies: vec![],
+            cancel: Some(Box::new(move || {
+                registry.cancel("audit", id);
+            })),
+        }));
+        let profile=serde_json::from_value(json!({
+            "id":"audit","name":"Offline","model_service_address":"https://never-contact.invalid/v1",
+            "model_name":"scripted","request_mode":"chat","context_limit":32768,
+            "decomposition_enabled":sections
+        })).unwrap();
+        let request = serde_json::from_value(
+            json!({"project_path":root,"story_id":"story-main","document_id":"chapter-1"}),
+        )
+        .unwrap();
+        let error = tauri::async_runtime::block_on(async {
+            run.run(model_client::with_provider(
+                profile,
+                provider.clone(),
+                run_continuity_audit(request),
+            ))
+            .await
+            .unwrap_err()
+        });
+        assert!(error.contains("cancelled"));
+        assert_eq!(provider.lock().unwrap().captured.len(), 1);
+    }
+}
+
+/// Preserve safe single-owner decisions from versions that stored a provider-specific ID.
+#[test]
+fn legacy_decision_with_one_exact_owner_remains_reviewable() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Legacy").unwrap();
+    project_lifecycle::save_document(
+        &project.path,
+        "story-main",
+        "chapter-1",
+        "The ferry left Monday.",
+    )
+    .unwrap();
+    let path = std::path::Path::new(&project.path).join("ai/continuity-issue-states.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let old = json!({"issues":[{"document_id":"chapter-1","issue_id":"older-finding",
+        "status":"planned_revision","note":"Explain timing","updated_at":"earlier"}]})
+    .to_string();
+    std::fs::write(&path, &old).unwrap();
+    let mut finding = warning("Departure date.");
+    finding["id"] = json!("older-finding");
+    let (result, _) =
+        review_with(&project.path, "story-main", false, vec![reply(json!([finding]), json!([]))]);
+    assert_eq!(result.issues[0].status, "planned_revision");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+}
+/// Reject a mixed batch before retrieving any body. An invalid owner must never
+/// be stripped off an otherwise resolvable local ID or silently disappear.
+#[test]
+fn denied_structured_request_cannot_hide_behind_a_valid_sibling() {
+    let (_temp, root) = duplicate_owners();
+    for sections in [false, true] {
+        for denied in [
+            json!("invalid-path"),
+            json!({"source_key":{
+                "project_id":"another-project","kind":"manuscript","story_id":"story-other","document_id":"chapter-1"
+            }}),
+        ] {
+            let mut mixed = need("manuscript/story-other/chapter-1").unwrap();
+            mixed["proposed_actions"][0] = json!({"action_type":"request_context_documents","documents":[
+                {"story_id":"story-other","document_id":"chapter-1"},denied
+            ]});
+            let (audit, wire) = review_with(
+                &root,
+                "story-main",
+                sections,
+                vec![Some(mixed), reply(json!([]), json!([]))],
+            );
+            assert_eq!(wire.len(), if sections { 2 } else { 1 });
+            assert_eq!(audit.parsed_response.status, "partial");
+            let coverage = audit.coverage.unwrap();
+            assert_eq!(coverage.missing.len(), 1);
+            assert_eq!(coverage.completed.len(), usize::from(sections));
+            assert!(!serde_json::to_string(&coverage.gaps).unwrap().contains("another-project"));
+        }
+    }
+}
+
+/// Two pending decisions share one JSON file. Both must survive overlapping acknowledgements.
+#[test]
+fn concurrent_story_decisions_preserve_both_owners() {
+    let (_temp, root) = duplicate_owners();
+    let requests = ["story-main", "story-other"].map(|story| {
+        let result = review_with(
+            &root,
+            story,
+            false,
+            vec![reply(json!([warning("Check departure.")]), json!([]))],
+        )
+        .0;
+        ignore(&root, &result.issues[0])
+    });
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for request in requests {
+            let ready = &barrier;
+            scope.spawn(move || {
+                ready.wait();
+                update_continuity_issue_state(request).unwrap();
+            });
+        }
+    });
+    let saved = std::fs::read_to_string(
+        std::path::Path::new(&root).join("ai/continuity-issue-states.json"),
+    )
+    .unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    let rows = saved["issues"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["source"]["story_id"], rows[1]["source"]["story_id"]);
+    assert!(rows.iter().all(|row| row["status"] == "ignored"));
 }

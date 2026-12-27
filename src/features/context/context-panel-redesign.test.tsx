@@ -168,10 +168,11 @@ it('builds a manuscript context panel from live content, findings, and AI contex
 
   const onOpenWorldEntry = vi.fn();
   const onSelectContinuityIssue = vi.fn();
+  const onIgnoreAutomaticEntry = vi.fn();
   render(
     <DerivedContextPanelView
       model={model}
-      actions={{ onOpenWorldEntry, onSelectContinuityIssue }}
+      actions={{ onOpenWorldEntry, onSelectContinuityIssue, onIgnoreAutomaticEntry }}
     />,
   );
 
@@ -181,6 +182,9 @@ it('builds a manuscript context panel from live content, findings, and AI contex
   expect(onSelectContinuityIssue).toHaveBeenCalledWith('issue-1');
   expect(screen.getByText('Timeline Context')).toBeInTheDocument();
   expect(screen.getByText('AI Context Packet')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Hide suggestion' }));
+  expect(onIgnoreAutomaticEntry).toHaveBeenCalledWith('entry_lyra');
+  expect(screen.getByText(/exclude the source/i)).toBeInTheDocument();
 });
 
 /**
@@ -201,4 +205,39 @@ it('switches to world-entry context without showing manuscript form controls', (
   expect(screen.getByText('Scene And Story Usage')).toBeInTheDocument();
   expect(screen.queryByText('Save entry')).not.toBeInTheDocument();
   expect(screen.queryByLabelText('Name')).not.toBeInTheDocument();
+});
+
+/** The panel, editor and automatic eligibility must share the same explicit override. */
+it('uses the saved owner for one occurrence while an empty draft suppresses saved mentions', () => {
+  const owner = workspace.world_entries![0];
+  const collision = { ...owner, id: 'other', name: 'Ari', aliases: ['Lyra'] };
+  const input = {
+    workspace: { ...workspace, world_entries: [owner, collision] },
+    activeDocument: {
+      story_id: 'story-main',
+      document_id: 'chapter-1',
+      title: 'Chapter',
+      content: 'Lyra',
+      word_count: 1,
+      scene_count: 1,
+      last_saved_at: null,
+      entity_links: [
+        {
+          id: 'choice',
+          document_id: 'chapter-1',
+          entry_id: 'other',
+          range_start: 0,
+          range_end: 4,
+          text: 'Lyra',
+          status: 'verified',
+        },
+      ],
+    },
+  };
+  const mentions = (activeDocumentContent: string) =>
+    buildDerivedContextPanelModel({ ...input, activeDocumentContent }).sections.find(
+      (section) => section.id === 'linked-mentions',
+    )!.items;
+  expect(mentions('Lyra')[0].entryId).toBe('other');
+  expect(mentions('')).toEqual([]);
 });

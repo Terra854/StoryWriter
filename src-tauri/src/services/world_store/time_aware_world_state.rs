@@ -16,10 +16,28 @@ pub fn time_aware_world_state(
         project_path: request.project_path,
         entry_id: request.entry_id,
     })?;
-    let context_facts =
-        details.facts.iter().filter(|fact| fact_is_available_for_context(fact)).cloned().collect();
-    let (active_facts, inactive_facts): (Vec<_>, Vec<_>) =
-        details.facts.into_iter().partition(|fact| fact_is_active_in_year(fact, request.year));
+    let research = super::fact_policy::classify_facts(&details.facts, None);
+    // Retain the historical author-research list separately from current scene evidence.
+    let context_facts = details
+        .facts
+        .iter()
+        .zip(research)
+        .filter_map(|(f, s)| s.eligible.then(|| f.clone()))
+        .collect();
+    let scene = crate::models::story_memory::ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(request.year),
+        viewpoint_id: None,
+    };
+    let states = super::fact_policy::classify_facts(&details.facts, Some(&scene));
+    let (mut active_facts, mut inactive_facts) = (vec![], vec![]);
+    for (fact, state) in details.facts.into_iter().zip(states) {
+        if state.eligible {
+            active_facts.push(fact)
+        } else {
+            inactive_facts.push(fact)
+        }
+    }
 
     Ok(TimeAwareWorldStateResponse {
         entry: details.entry,
@@ -33,17 +51,15 @@ pub fn time_aware_world_state(
 
 /// Implements the fact is active in year operation for Time aware world state.
 pub fn fact_is_active_in_year(fact: &WorldFact, year: i32) -> bool {
-    if !fact_is_available_for_context(fact) {
-        return false;
-    }
-
-    let starts_before_or_at = fact.valid_from.map(|from| year >= from).unwrap_or(true);
-    let ends_after_or_at = fact.valid_to.map(|to| year <= to).unwrap_or(true);
-    starts_before_or_at && ends_after_or_at
+    let scene = crate::models::story_memory::ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(year),
+        viewpoint_id: None,
+    };
+    super::fact_policy::classify_facts(std::slice::from_ref(fact), Some(&scene))[0].eligible
 }
 
-/// Implements the fact is available for context operation for Time aware world state.
+/// Research still excludes provisional, rejected and malformed claims.
 pub fn fact_is_available_for_context(fact: &WorldFact) -> bool {
-    let status = fact.status.trim().to_lowercase();
-    status != "rejected" && status != "deprecated"
+    super::fact_policy::classify_facts(std::slice::from_ref(fact), None)[0].eligible
 }

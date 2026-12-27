@@ -43,6 +43,7 @@ export function createOpenDocumentTab(input: OpenDocumentTabInput): OpenDocument
     submittedGeneration: null,
     revisionGeneration: 0,
     pendingClose: false,
+    entityLinks: input.entityLinks,
     diskVersion: input.diskVersion ?? null,
     savedTitle: input.title,
     savedContent: input.content,
@@ -179,6 +180,7 @@ export function markOpenDocumentTabSaved(
       savedTitle: savedTab.title,
       savedUndoDepth: snapshot.historyUndoDepth,
       lastSavedAt: savedTab.lastSavedAt,
+      entityLinks: saved.entityLinks ?? tab.entityLinks,
       diskVersion: savedTab.diskVersion,
       dirty,
       revisionSource:
@@ -255,4 +257,30 @@ export function adjacentOpenDocumentTabId(
   const index = tabs.findIndex((tab) => tab.id === activeTabId);
   if (index < 0) return tabs[0]?.id ?? null;
   return tabs[(index + direction + tabs.length) % tabs.length]?.id ?? null;
+}
+
+/** A metadata save or restore is independent of any in-flight text save.
+ * Move only the saved baseline if newer typing, attribution or a pending close owns this tab.
+ */
+export function acknowledgeWorldMemory(
+  tab: OpenDocumentTab,
+  saved: OpenDocumentTabInput,
+  expectedVersion: string | null,
+): OpenDocumentTab {
+  if (
+    tab.kind !== 'worldEntry' ||
+    tab.entryId !== saved.entryId ||
+    tab.diskVersion !== expectedVersion
+  )
+    return tab;
+  const next = createOpenDocumentTab(saved);
+  const retain = tab.dirty || tab.saving || tab.pendingClose;
+  if (!retain) return markOpenDocumentTabSaved([tab], saved, tab)[0];
+  return {
+    ...tab,
+    savedTitle: next.title,
+    savedContent: next.content,
+    diskVersion: next.diskVersion,
+    dirty: tab.dirty || tab.title !== next.title || tab.content !== next.content,
+  };
 }

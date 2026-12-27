@@ -4,6 +4,8 @@
  */
 import { useEffect, useRef, useState } from 'react';
 
+import { SourceEvidence } from '../search/source-evidence';
+import type { EvidenceAnchor } from '../search/story-memory.types';
 import type { PinContextCandidate } from '../context/pin-context-entries.types';
 import {
   assistantChatCanAsk,
@@ -36,6 +38,7 @@ import { modelProfileIsUsable } from './model-connection-profiles.store';
  * Describes the Assistant Chat View Props shape used by the Assistant chat workflow.
  */
 interface AssistantChatViewProps {
+  onOpenCitation?: (anchor: EvidenceAnchor) => void;
   activeDocument: AssistantActiveDocumentInput | null;
   contextCandidates: PinContextCandidate[];
   messages: AssistantChatMessage[];
@@ -106,6 +109,7 @@ function assistantNowMs(): number {
  * Renders or coordinates Assistant Chat View for the Assistant chat UI flow.
  */
 export function AssistantChatView({
+  onOpenCitation,
   activeDocument,
   contextCandidates,
   messages,
@@ -559,6 +563,9 @@ export function AssistantChatView({
                 >
                   <span>{message.role}</span>
                   <p>{message.text}</p>
+                  {message.role === 'assistant' && (
+                    <SourceEvidence evidence={message.evidence} onOpenCitation={onOpenCitation} />
+                  )}
                   {!!message.reviewAdvice?.length && (
                     <section aria-label="Optional editorial advice">
                       {message.reviewAdvice.map((advice, i) => (

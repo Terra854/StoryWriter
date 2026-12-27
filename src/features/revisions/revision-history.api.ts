@@ -72,6 +72,7 @@ export function restoreRevision(
   input: RestoreRevisionInput,
 ): Promise<RestoreRevisionResult> {
   return invokeCommand<RestoreRevisionResult>('restore_revision', {
+    expectedDiskVersion: input.expectedDiskVersion ?? null,
     request: {
       project_path: projectPath,
       revision_id: input.revisionId,

@@ -1,0 +1,330 @@
+//! Bind extracted claims to the precise passages actually present in a single model pass.
+//! Available catalog rows are labels, never proof of a manuscript or record value.
+use crate::models::{
+    context_pin_context_entries::ContextEntryCandidate,
+    continuity_audit::{AuditCitation, ContinuityPreparedRequest},
+    continuity_issue::ContinuityIssue,
+    project_workspace::{ProjectDocumentContent, ProjectWorkspace},
+    story_memory::{make_anchor, source_version, EvidenceAnchor, SourceDependency, SourceKey},
+};
+use crate::services::ai_harness::{disclosure, text_edit::find_unique_text_range};
+use serde_json::Value;
+
+/// A source label changes the lookup domain even if a local passage happens to match.
+pub(super) fn external(item: &Value) -> bool {
+    [
+        "source_id",
+        "source",
+        "story_id",
+        "document_id",
+        "entry_id",
+        "sourceId",
+        "document_path",
+        "source_key",
+        "sourceKey",
+        "project_id",
+    ]
+    .iter()
+    .any(|field| item.get(*field).is_some())
+}
+
+/// Never resolve model-generated IDs as paths. Compare to opaque labels of supplied items.
+pub(super) fn label(candidate: &ContextEntryCandidate) -> String {
+    match candidate.item_type.as_str() {
+        "world_entry" => format!("world-entry:{}", candidate.id),
+        "document" | "manuscript" => format!("manuscript/{}", candidate.id.replacen(':', "/", 1)),
+        kind => format!("{kind}/{}", candidate.id),
+    }
+}
+
+/// Accept a qualified source key or a label copied directly from the evidence list.
+fn matches_source(
+    item: &Value,
+    candidate: &ContextEntryCandidate,
+    source: &SourceKey,
+    field: &str,
+) -> bool {
+    if item["field"].as_str().is_some_and(|f| f != field) {
+        return false;
+    }
+    if let Some(key) = item
+        .get("source_key")
+        .or_else(|| item.get("sourceKey"))
+        .or_else(|| item.get("source").filter(|k| k.is_object()))
+        .or_else(|| item.get("project_id").map(|_| item))
+    {
+        return serde_json::from_value::<SourceKey>(key.clone()).as_ref().ok() == Some(source);
+    }
+    if let Some(story) = item["story_id"].as_str() {
+        return (source.story_id.as_deref() == Some(story)
+            || (story == "world-entry" && source.kind == "world_entry"))
+            && item["document_id"].as_str() == Some(source.document_id.as_str());
+    }
+    if let Some(id) = item["entry_id"].as_str() {
+        return source.kind == "world_entry" && id == source.document_id;
+    }
+    let Some(id) = ["source_id", "source", "sourceId", "document_path", "document_id"]
+        .iter()
+        .find_map(|k| item[*k].as_str())
+    else {
+        return false;
+    };
+    id == label(candidate)
+        || id == candidate.id
+        || (source.kind == "world_entry" && id == format!("world_entry/{}", source.document_id))
+}
+
+/// Fixed excerpts retain the original full-field version and global offsets. Explicit
+/// full-document follow-ups use the complete supplied body, including open drafts.
+fn candidate_quote(
+    workspace: &ProjectWorkspace,
+    candidate: &ContextEntryCandidate,
+    item: &Value,
+    quote: &str,
+) -> Option<EvidenceAnchor> {
+    if quote.trim().is_empty() || !candidate.content.contains(quote) {
+        return None;
+    }
+    let base = disclosure::candidate_anchor(candidate);
+    let (source, field, text, offset) = if let Some(anchor) = base.as_ref() {
+        (anchor.source.clone(), anchor.field.as_str(), anchor.quote.as_str(), anchor.start)
+    } else {
+        if matches!(
+            candidate.content.as_str(),
+            "[Open editor version is blank.]" | "[Document is blank.]"
+        ) {
+            return None;
+        }
+        let (kind, story, doc) = match candidate.item_type.as_str() {
+            "world_entry" => ("world_entry", None, candidate.id.as_str()),
+            "document" | "manuscript" => {
+                let (story, id) = candidate.id.split_once(':')?;
+                ("manuscript", Some(story.into()), id)
+            }
+            _ => return None,
+        };
+        (
+            SourceKey {
+                project_id: workspace.project_id.clone(),
+                kind: kind.into(),
+                story_id: story,
+                document_id: doc.into(),
+            },
+            "body",
+            candidate.content.as_str(),
+            0,
+        )
+    };
+    if !matches_source(item, candidate, &source, field) {
+        return None;
+    }
+    let (start, end, _) = find_unique_text_range(text, quote, "Audit source").ok()?;
+    let story_name = workspace
+        .stories
+        .iter()
+        .find(|s| Some(&s.id) == source.story_id.as_ref())
+        .map(|s| s.name.clone());
+    let mut result = make_anchor(source, field, &candidate.title, story_name, text, start, end)?;
+    if let Some(base) = base {
+        result.version = base.version;
+        result.start += offset;
+        result.end += offset;
+    }
+    Some(result)
+}
+
+/// Verify an external reference against exactly one sent source, never its catalog summary.
+fn external_quote(
+    workspace: &ProjectWorkspace,
+    prepared: &ContinuityPreparedRequest,
+    item: &Value,
+    quote: &str,
+) -> Option<EvidenceAnchor> {
+    let mut matching = prepared
+        .context_candidates
+        .iter()
+        .filter_map(|c| candidate_quote(workspace, c, item, quote));
+    let anchor = matching.next()?;
+    matching.next().is_none().then_some(anchor)
+}
+
+/// Enrich verified active ranges and external quotations with versioned owner identity.
+/// Bare numbers, failed quotes and unsupported edits cannot create actionable evidence.
+pub(super) fn bind(
+    issue: &mut ContinuityIssue,
+    action: &Value,
+    citations: &[AuditCitation],
+    document: &ProjectDocumentContent,
+    workspace: &ProjectWorkspace,
+    prepared: &ContinuityPreparedRequest,
+) {
+    let owner = SourceKey {
+        project_id: workspace.project_id.clone(),
+        kind: "manuscript".into(),
+        story_id: Some(document.story_id.clone()),
+        document_id: document.document_id.clone(),
+    };
+    let story_name =
+        workspace.stories.iter().find(|s| s.id == document.story_id).map(|s| s.name.clone());
+    let mut anchors = citations
+        .iter()
+        .filter_map(|c| {
+            make_anchor(
+                owner.clone(),
+                "body",
+                &document.title,
+                story_name.clone(),
+                &document.content,
+                c.start,
+                c.end,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut supported = !anchors.is_empty() && anchors.len() == citations.len();
+    if let Some(fact) = issue.current_fact.as_ref() {
+        supported &= !fact.is_empty() && anchors.iter().any(|a| a.quote.contains(fact));
+    }
+    for item in action["evidence"].as_array().into_iter().flatten() {
+        let Some(quote) = item["quote"].as_str().or_else(|| item.as_str()) else {
+            supported = false;
+            continue;
+        };
+        if external(item) {
+            if let Some(verified) = external_quote(workspace, prepared, item, quote) {
+                anchors.push(verified);
+            } else {
+                supported = false;
+            }
+        } else if !anchors.iter().any(|a| a.source == owner && a.quote == quote) {
+            supported = false;
+        }
+    }
+    // Preserve independent links to the two values even when the authorities conflict.
+    if let Some(records) = action["conflicting_records"].as_array() {
+        for record in records {
+            let (Some(title), Some(value)) = (record["title"].as_str(), record["value"].as_str())
+            else {
+                continue;
+            };
+            let mut entries = prepared.context_candidates.iter().filter(|c| {
+                c.item_type == "world_entry"
+                    && (c.title == title || c.id == title || label(c) == title)
+            });
+            let Some(entry) = entries.next() else {
+                continue;
+            };
+            if entries.next().is_some() {
+                continue;
+            }
+            if let Some(verified) =
+                candidate_quote(workspace, entry, &serde_json::json!({"entry_id":entry.id}), value)
+            {
+                // The model may already have quoted this value within a longer passage.
+                if !anchors.iter().any(|a| {
+                    a.source == verified.source
+                        && a.field == verified.field
+                        && a.start <= verified.start
+                        && a.end >= verified.end
+                }) {
+                    anchors.push(verified);
+                }
+            }
+        }
+    }
+    anchors.sort();
+    anchors.dedup();
+    // A model may copy the full catalog label into related_entry_ids. Strip its
+    // namespace only when a verified quote from this exact owner was supplied.
+    for id in &mut issue.related_entry_ids {
+        if let Some(bare) = id.strip_prefix("world-entry:") {
+            if anchors
+                .iter()
+                .any(|a| a.source.kind == "world_entry" && a.source.document_id == bare)
+            {
+                *id = bare.to_owned();
+            }
+        }
+    }
+    // A named record that was never cited cannot authorize a manuscript correction.
+    supported &= issue.related_entry_ids.iter().all(|id| {
+        anchors.iter().any(|a| a.source.kind.starts_with("world_") && a.source.document_id == *id)
+    });
+    supported &= issue
+        .related_fact_ids
+        .iter()
+        .all(|id| anchors.iter().any(|a| a.source.kind == "world_fact" && a.field == *id));
+    let mut dependencies = anchors
+        .iter()
+        .map(|a| SourceDependency {
+            source: a.source.clone(),
+            field: a.field.clone(),
+            version: a.version.clone(),
+        })
+        .collect::<Vec<_>>();
+    let approved = disclosure::approved_dependencies();
+    for anchor in &anchors {
+        if anchor.source.kind == "world_fact" {
+            // A note alias can make an accepted fact relevant to a particular name.
+            // Recheck its parent metadata without introducing the note body.
+            dependencies.extend(
+                approved
+                    .iter()
+                    .filter(|d| {
+                        d.field == "metadata"
+                            && d.source.kind == "world_entry"
+                            && d.source.project_id == anchor.source.project_id
+                            && d.source.document_id == anchor.source.document_id
+                    })
+                    .cloned(),
+            );
+        }
+        if anchor.source.kind == "world_entry" {
+            if let Some(entry) =
+                workspace.world_entries.iter().find(|e| e.id == anchor.source.document_id)
+            {
+                if !approved.iter().any(|d| d.source == anchor.source && d.field == "metadata") {
+                    if let Ok(serialized) = serde_json::to_string(entry) {
+                        dependencies.push(SourceDependency {
+                            source: anchor.source.clone(),
+                            field: "metadata".into(),
+                            version: source_version(&serialized),
+                        });
+                    }
+                }
+            }
+        }
+        dependencies.extend(
+            approved
+                .iter()
+                .filter(|d| {
+                    d.source == anchor.source
+                        && (d.field == "metadata"
+                            || d.field == anchor.field
+                            || d.field == format!("metadata:{}", anchor.field))
+                })
+                .cloned(),
+        );
+    }
+    dependencies.sort();
+    dependencies.dedup();
+    issue.evidence = anchors;
+    issue.dependencies = dependencies;
+    issue.verification =
+        if action["conflicting_records"].as_array().is_some_and(|r| r.len() >= 2) {
+            "disputed"
+        } else if supported {
+            "verified"
+        } else {
+            "unverified"
+        }
+        .into();
+    if issue.verification != "verified"
+        || issue.suggested_edit.as_ref().is_some_and(|edit| {
+            !edit.range.as_ref().is_some_and(|range| {
+                citations.iter().any(|c| c.start <= range.start && c.end >= range.end)
+            })
+        })
+    {
+        issue.suggested_edit = None;
+    }
+}

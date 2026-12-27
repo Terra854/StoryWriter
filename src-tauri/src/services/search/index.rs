@@ -1,9 +1,9 @@
 // Implements project search behavior for Index. Search data is derived from project files and
 // can be rebuilt when content changes.
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::Path;
 
+use super::retrieval::read_owned_text;
 use crate::models::manuscript_document::ManuscriptDocument;
 use crate::models::project_workspace::ProjectWorkspace;
 use crate::models::search_result::{
@@ -12,7 +12,6 @@ use crate::models::search_result::{
 };
 use crate::models::world_entry::WorldEntry;
 use crate::services::markdown_projection::readable_markdown_snippet;
-use crate::services::project_store::path_safety::join_project_path;
 use crate::services::project_store::project_lifecycle;
 
 /// Defines the DEFAULT LIMIT constant used by Index.
@@ -76,14 +75,31 @@ pub fn search_project(request: SearchQueryRequest) -> Result<SearchResponse, Str
 pub fn search_filter_options(
     request: SearchFilterOptionsRequest,
 ) -> Result<SearchFilterOptionsResponse, String> {
-    let workspace = project_lifecycle::read_workspace(request.project_path)?;
+    use crate::services::world_store::fact_policy::{classify_chronology_event, read_world_facts};
+    let root = Path::new(&request.project_path);
+    let workspace = project_lifecycle::read_workspace(root)?;
     let mut status_counts = BTreeMap::<String, usize>::new();
+    let mut fact_counts = BTreeMap::<String, usize>::new();
 
     for document in &workspace.documents {
         *status_counts.entry(document.status.clone()).or_default() += 1;
     }
     for entry in &workspace.world_entries {
         *status_counts.entry(entry.status.clone()).or_default() += 1;
+        // The query reports failures separately. Never count malformed files as verified records.
+        if let Ok(facts) = read_world_facts(root, &entry.id) {
+            for fact in facts.into_iter().filter(|fact| fact.entry_id == entry.id) {
+                *status_counts.entry(fact.status).or_default() += 1;
+                *fact_counts.entry(entry.category_id.clone()).or_default() += 1;
+            }
+        }
+    }
+    for event in &workspace.timeline_events {
+        *status_counts
+            .entry(
+                classify_chronology_event(event, &workspace.timeline_events, None).classification,
+            )
+            .or_default() += 1;
     }
 
     Ok(SearchFilterOptionsResponse {
@@ -97,6 +113,16 @@ pub fn search_filter_options(
                 id: "world_entry".to_string(),
                 label: "World entries".to_string(),
                 count: workspace.world_entries.len(),
+            },
+            SearchFilterOption {
+                id: "world_fact".into(),
+                label: "World facts".into(),
+                count: fact_counts.values().sum(),
+            },
+            SearchFilterOption {
+                id: "timeline_event".into(),
+                label: "Timeline events".into(),
+                count: workspace.timeline_events.len(),
             },
         ],
         stories: workspace
@@ -122,7 +148,8 @@ pub fn search_filter_options(
                     .world_entries
                     .iter()
                     .filter(|entry| entry.category_id == category.id)
-                    .count(),
+                    .count()
+                    + fact_counts.get(&category.id).copied().unwrap_or(0),
             })
             .collect(),
         statuses: status_counts
@@ -155,8 +182,8 @@ pub fn search_text(haystack: &str, query: &str) -> Vec<SearchResult> {
         source_label: "Active document".to_string(),
         snippet: snippet_around(haystack, hit.start, hit.end),
         line: Some(line_number(haystack, hit.start)),
-        match_start: Some(hit.start),
-        match_end: Some(hit.end),
+        match_start: Some(haystack[..hit.start].encode_utf16().count()),
+        match_end: Some(haystack[..hit.end].encode_utf16().count()),
         open_target_id: "active".to_string(),
         is_open_editor_version: false,
         score: 100,
@@ -176,8 +203,7 @@ fn manuscript_result(
     let title = loaded.map(|loaded| loaded.title.as_str()).unwrap_or(&document.title);
     let content = match loaded {
         Some(loaded) => loaded.content.clone(),
-        None => fs::read_to_string(join_project_path(root, &document.content_path)?)
-            .map_err(|error| error.to_string())?,
+        None => read_owned_text(root, &document.content_path, &document.story_id, &document.id)?,
     };
     let story_name = workspace
         .stories
@@ -218,8 +244,8 @@ fn manuscript_result(
             snippet_around(&metadata, hit.start, hit.end)
         },
         line: content_match.then(|| line_number(&content, hit.start)),
-        match_start: content_match.then_some(hit.start),
-        match_end: content_match.then_some(hit.end),
+        match_start: content_match.then(|| content[..hit.start].encode_utf16().count()),
+        match_end: content_match.then(|| content[..hit.end].encode_utf16().count()),
         open_target_id: target_id,
         is_open_editor_version: loaded.is_some(),
         score,
@@ -239,7 +265,7 @@ fn world_entry_result(
     let title = loaded.map(|loaded| loaded.title.as_str()).unwrap_or(&entry.name);
     let notes = match loaded {
         Some(loaded) => loaded.content.clone(),
-        None => fs::read_to_string(join_project_path(root, &entry.notes_path)?).unwrap_or_default(),
+        None => read_owned_text(root, &entry.notes_path, "world-entry", &entry.id)?,
     };
     let category_name = workspace
         .world_categories
@@ -248,8 +274,9 @@ fn world_entry_result(
         .map(|category| category.name.as_str())
         .unwrap_or("World");
     let aliases = entry.aliases.join(", ");
-    let metadata =
-        format!("{title}\n{category_name}\n{}\n{}\n{aliases}", entry.status, entry.summary);
+    // A visible blank note must not resurrect the saved prose through its derived summary.
+    let summary = if loaded.is_none() { entry.summary.as_str() } else { "" };
+    let metadata = format!("{title}\n{category_name}\n{}\n{}\n{aliases}", entry.status, summary);
     let notes_hit = find_match(&notes, query);
     let metadata_hit = find_match(&metadata, query);
     let Some(hit) = notes_hit.or(metadata_hit) else {
@@ -258,7 +285,7 @@ fn world_entry_result(
     let notes_match = notes_hit.is_some();
     let score = if find_match(title, query).is_some() {
         125
-    } else if find_match(&entry.summary, query).is_some() {
+    } else if find_match(summary, query).is_some() {
         95
     } else if notes_match {
         90
@@ -284,8 +311,8 @@ fn world_entry_result(
             snippet_around(&metadata, hit.start, hit.end)
         },
         line: notes_match.then(|| line_number(&notes, hit.start)),
-        match_start: notes_match.then_some(hit.start),
-        match_end: notes_match.then_some(hit.end),
+        match_start: notes_match.then(|| notes[..hit.start].encode_utf16().count()),
+        match_end: notes_match.then(|| notes[..hit.end].encode_utf16().count()),
         open_target_id: target_id,
         is_open_editor_version: loaded.is_some(),
         score,
@@ -348,11 +375,9 @@ fn find_match(haystack: &str, query: &str) -> Option<MatchSpan> {
     if query.is_empty() {
         return None;
     }
-    let normalized_haystack = haystack.to_lowercase();
-    let normalized_query = query.to_lowercase();
-    normalized_haystack
-        .find(&normalized_query)
-        .map(|start| MatchSpan { start, end: start + normalized_query.len() })
+    super::retrieval::matches_original(haystack, query)
+        .first()
+        .map(|&(start, end)| MatchSpan { start, end })
 }
 
 /// Implements the snippet around operation for Index.

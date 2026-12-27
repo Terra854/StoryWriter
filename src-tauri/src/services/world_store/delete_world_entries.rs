@@ -20,8 +20,9 @@ pub fn delete_world_entry(
 ) -> Result<DeleteWorldEntryResponse, String> {
     let root = Path::new(&request.project_path);
     let mut manifest = read_manifest(root)?;
+    let _lock = crate::services::project_store::atomic_write::SaveTransaction::begin(root)?;
     let entry_id = request.entry_id.trim();
-    if entry_id.is_empty() {
+    if entry_id.is_empty() || entry_id.contains(['/', '\\', ':']) {
         return Err("World entry id is required before deleting an entry.".to_string());
     }
 
@@ -30,6 +31,13 @@ pub fn delete_world_entry(
         .find(|candidate| candidate.id == entry_id)
         .ok_or_else(|| "World entry was not found.".to_string())?;
 
+    // Write the tombstone first. A crash here only reserves an ID still owned by this entry.
+    let mut retired = super::create_world_entries::retired_ids(root)?;
+    retired.insert(entry.id.clone());
+    crate::services::project_store::atomic_write::write_atomic(
+        root.join("world/retired-entry-ids.json"),
+        &serde_json::to_vec(&retired).map_err(|err| err.to_string())?,
+    )?;
     remove_if_exists(root.join("world").join("entries").join(format!("{}.json", entry.id)))?;
     remove_if_exists(root.join("world").join("entries").join(format!("{}.facts.jsonl", entry.id)))?;
     remove_if_exists(join_project_path(root, &entry.notes_path)?)?;

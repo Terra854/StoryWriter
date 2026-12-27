@@ -92,7 +92,7 @@ function buildWarningDecorations(
           .join(' '),
         attributes: {
           'data-continuity-issue-id': warning.issueId,
-          'data-passage-start': String(warning.range.start),
+          'data-passage-start': String(warning.sourceStart ?? warning.range.start),
           role: 'button',
           tabindex: '0',
           title: warning.message,

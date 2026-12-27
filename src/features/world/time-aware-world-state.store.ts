@@ -10,7 +10,10 @@ import type { WorldEntryFactDraft } from './edit-world-entries.types';
  */
 export function isWorldFactAvailableForContext(fact: WorldEntryFactDraft): boolean {
   const status = (fact.status || 'accepted').trim().toLowerCase();
-  return status !== 'rejected' && status !== 'deprecated';
+  return (
+    (status === 'accepted' || status === 'canon') &&
+    !(fact.valid_from != null && fact.valid_to != null && fact.valid_from > fact.valid_to)
+  );
 }
 
 /**
@@ -18,7 +21,8 @@ export function isWorldFactAvailableForContext(fact: WorldEntryFactDraft): boole
  * workflow.
  */
 export function isWorldFactActiveInYear(fact: WorldEntryFactDraft, year: number): boolean {
-  if (!isWorldFactAvailableForContext(fact)) return false;
+  if (!isWorldFactAvailableForContext(fact) || (fact.valid_from == null && fact.valid_to == null))
+    return false;
   const startsBeforeOrAt = fact.valid_from == null || year >= fact.valid_from;
   const endsAfterOrAt = fact.valid_to == null || year <= fact.valid_to;
   return startsBeforeOrAt && endsAfterOrAt;
@@ -31,9 +35,25 @@ export function isWorldFactActiveInYear(fact: WorldEntryFactDraft, year: number)
 export function splitWorldFactsForYear(facts: WorldEntryFactDraft[], year: number) {
   return facts.reduce(
     (acc, fact) => {
-      if (isWorldFactActiveInYear(fact, year)) acc.activeFacts.push(fact);
+      const duplicate = facts.some((other) => other !== fact && other.id === fact.id);
+      const alternatives = facts.filter(
+        (other) =>
+          other !== fact &&
+          isWorldFactAvailableForContext(other) &&
+          other.predicate.trim().toLowerCase() === fact.predicate.trim().toLowerCase() &&
+          other.value !== fact.value,
+      );
+      const disputed = alternatives.some((other) => isWorldFactActiveInYear(other, year));
+      const researchDispute = alternatives.some(
+        (other) =>
+          (other.valid_from ?? -Infinity) <= (fact.valid_to ?? Infinity) &&
+          (fact.valid_from ?? -Infinity) <= (other.valid_to ?? Infinity),
+      );
+      if (!duplicate && !disputed && isWorldFactActiveInYear(fact, year))
+        acc.activeFacts.push(fact);
       else acc.inactiveFacts.push(fact);
-      if (isWorldFactAvailableForContext(fact)) acc.contextFacts.push(fact);
+      if (!duplicate && !researchDispute && isWorldFactAvailableForContext(fact))
+        acc.contextFacts.push(fact);
       return acc;
     },
     {

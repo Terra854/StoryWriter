@@ -13,6 +13,8 @@ pub mod context_selection_transparency;
 pub mod document_sections;
 /// Enforce single-use author permission across asynchronous workflows.
 pub mod disclosure;
+/// Freeze scoped bodies and rank versioned passages for all provider workflows.
+mod memory_scope;
 /// Shared admission clock and attempt provider.
 pub mod execution;
 /// Operation ownership, deadlines and cancellation.

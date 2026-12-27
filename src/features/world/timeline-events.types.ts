@@ -26,6 +26,7 @@ export interface TimelineEventDraft {
  * Describes the Timeline Events Result shape used by the Timeline events workflow.
  */
 export interface TimelineEventsResult {
+  diagnostics?: string[];
   events: TimelineEventRecord[];
   workspace: ProjectWorkspace;
 }

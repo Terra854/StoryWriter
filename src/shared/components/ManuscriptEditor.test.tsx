@@ -442,3 +442,77 @@ function selectionIsWholeDocument(view: EditorView): boolean {
   const selection = view.state.selection.main;
   return selection.from === 0 && selection.to === view.state.doc.length;
 }
+
+/** The pending jump must wait for the right story even when both tabs have the same text. */
+it('selects exact UTF-16 evidence only after its target tab renders and rejects changed quotes', () => {
+  const value = '😀İ e\u0301 quartz compass';
+  const stale = vi.fn();
+  const onChange = vi.fn();
+  const target = {
+    revision: 2,
+    position: value.indexOf('quartz'),
+    evidence: {
+      documentKey: 'B:opening',
+      historyScopeKey: 'project',
+      quote: 'quartz',
+      onStale: stale,
+    },
+  };
+  const props = { historyScopeKey: 'project', value, onChange };
+  const { rerender } = render(<ManuscriptEditor documentKey="A:opening" {...props} />);
+  rerender(<ManuscriptEditor documentKey="A:opening" {...props} scrollTarget={target} />);
+  const view = EditorView.findFromDOM(document.querySelector('.cm-content')!)!;
+  expect(view.state.selection.main.empty).toBe(true);
+  rerender(<ManuscriptEditor documentKey="B:opening" {...props} scrollTarget={target} />);
+  expect(view.state.selection.main.from).toBe(target.position);
+  expect(view.state.selection.main.to).toBe(target.position + 6);
+  expect(view.hasFocus).toBe(true);
+  rerender(
+    <ManuscriptEditor
+      documentKey="B:opening"
+      {...props}
+      scrollTarget={{ ...target, revision: 3, position: 0 }}
+    />,
+  );
+  expect(stale).toHaveBeenCalledOnce();
+  expect(view.state.selection.main.from).toBe(target.position);
+  expect(onChange).not.toHaveBeenCalled();
+});
+
+/** CodeMirror counts a CRLF as one position. Rust and the raw document count two. */
+it('projects CRLF evidence to editor lines and rejects a repeated phrase with changed neighbors', () => {
+  const stale = vi.fn();
+  const raw = '😀\r\nleft quartz right';
+  const props = {
+    documentKey: 'A:opening',
+    historyScopeKey: 'project',
+    value: raw,
+    onChange: vi.fn(),
+  };
+  const target = {
+    position: raw.indexOf('quartz'),
+    revision: 1,
+    evidence: {
+      documentKey: 'A:opening',
+      historyScopeKey: 'project',
+      quote: 'quartz',
+      before: 'left ',
+      after: ' right',
+      onStale: stale,
+    },
+  };
+  const { rerender } = render(<ManuscriptEditor {...props} scrollTarget={target} />);
+  const view = EditorView.findFromDOM(document.querySelector('.cm-content')!)!;
+  const selection = view.state.selection.main;
+  expect(view.state.sliceDoc(selection.from, selection.to)).toBe('quartz');
+  expect(view.state.doc.toString()).toBe(raw.replace('\r\n', '\n'));
+  expect(props.onChange).not.toHaveBeenCalled();
+  rerender(
+    <ManuscriptEditor
+      {...props}
+      value={raw.replace('left', 'lost')}
+      scrollTarget={{ ...target, revision: 2 }}
+    />,
+  );
+  expect(stale).toHaveBeenCalledOnce();
+});

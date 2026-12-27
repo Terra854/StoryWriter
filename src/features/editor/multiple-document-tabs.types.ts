@@ -2,6 +2,8 @@
  * Defines TypeScript contracts for Multiple document tabs. These shapes mirror backend
  * responses, project files, or shared UI state used by the editor code.
  */
+import type { WorkspaceEntityLink } from '../workspace/projectWorkspace.types';
+
 export type OpenDocumentTabKind = 'manuscript' | 'worldEntry';
 
 /**
@@ -20,6 +22,7 @@ export interface OpenDocumentTab {
   submittedGeneration: number | null;
   revisionGeneration: number;
   pendingClose: boolean;
+  entityLinks?: WorkspaceEntityLink[];
   diskVersion: string | null;
   savedTitle: string;
   savedContent: string;
@@ -39,6 +42,7 @@ export interface OpenDocumentTab {
  */
 export interface OpenDocumentTabInput {
   kind?: OpenDocumentTabKind;
+  entityLinks?: WorkspaceEntityLink[];
   diskVersion?: string | null;
   storyId?: string | null;
   documentId?: string | null;

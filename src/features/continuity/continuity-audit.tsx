@@ -7,6 +7,8 @@ import type {
   AssistantRetrievalStep,
 } from '../ai/assistant-chat.types';
 import { useState } from 'react';
+import type { EvidenceAnchor } from '../search/story-memory.types';
+import { SourceEvidence } from '../search/source-evidence';
 import {
   activeContinuityIssues,
   continuityAuditCanRun,
@@ -25,6 +27,8 @@ import type {
  * Describes the Continuity Audit View Props shape used by the Continuity audit workflow.
  */
 interface ContinuityAuditViewProps {
+  onOpenCitation?: (anchor: EvidenceAnchor) => void;
+  staleIssueIds?: string[];
   activeDocument: AssistantActiveDocumentInput | null;
   result?: ContinuityAuditResponse | null;
   loading?: boolean;
@@ -52,17 +56,24 @@ export function ContinuityAuditView({
   onStageIssueEdit,
   onStageAllIssueEdits,
   selectedIssueId = null,
+  onOpenCitation,
+  staleIssueIds = [],
   onSelectIssue,
   onUpdateIssueState,
 }: ContinuityAuditViewProps) {
   const unavailable = result?.parsed_response.status === 'not_run';
   const missing = result?.coverage?.missing ?? [];
-  const partial = missing.length > 0 || result?.parsed_response.status === 'partial';
+  const gaps = Object.entries(result?.coverage?.gaps ?? {});
+  const unresolved = result?.coverage?.unresolved_decisions ?? [];
+  const partial =
+    gaps.length > 0 || missing.length > 0 || result?.parsed_response.status === 'partial';
   const allIssues = unavailable ? [] : (result?.issues ?? []);
   const issues = activeContinuityIssues(allIssues);
   const hiddenIssueCount = allIssues.length - issues.length;
   const counts = continuityAuditIssueCounts(allIssues);
-  const diffSuggestions = issues.filter((issue) => !!issue.suggested_edit);
+  const diffSuggestions = issues.filter(
+    (issue) => !!issue.suggested_edit && actionable(issue, staleIssueIds.includes(issue.id)),
+  );
   const canRun = continuityAuditCanRun(activeDocument) && !loading;
   const requestedSourceCount = requestedContinuityDocumentCount(result);
   const summaryText = result ? auditSummaryText(result) : null;
@@ -131,6 +142,25 @@ export function ContinuityAuditView({
                 {missing.length > 0 && ' Missing ' + missing.join(', ') + '.'}
               </p>
             )}
+            {gaps.map(([name, reason]) => (
+              <p key={name} className="audit-note">
+                {name} · {reason}
+              </p>
+            ))}
+            {unresolved.length > 0 && (
+              <details className="audit-note">
+                <summary>{unresolved.length} earlier review decisions need identification</summary>
+                <p>
+                  These decisions could not be assigned to one source. No findings were hidden by
+                  them.
+                </p>
+                {unresolved.map((state, index) => (
+                  <p key={index}>
+                    {state.document_id} · {state.status} · {state.note ?? state.updated_at}
+                  </p>
+                ))}
+              </details>
+            )}
             {!unavailable && (
               <div className="audit-summary" aria-label="Continuity audit summary">
                 <AuditStat className="sev-high" value={counts.high} label="High" />
@@ -167,6 +197,8 @@ export function ContinuityAuditView({
                     <ContinuityIssueCard
                       key={issue.id}
                       issue={issue}
+                      onOpenCitation={onOpenCitation}
+                      stale={staleIssueIds.includes(issue.id)}
                       citations={result.coverage?.evidence[issue.id]}
                       onStageIssueEdit={onStageIssueEdit}
                       selected={issue.id === selectedIssueId}
@@ -230,11 +262,18 @@ function AuditStat({
   );
 }
 
+/** Legacy and unsupported findings are still useful to read, but never authorize a write. */
+function actionable(issue: ContinuityIssue, stale: boolean) {
+  return !stale && issue.verification === 'verified' && !!issue.evidence?.length;
+}
+
 /**
  * Renders or coordinates Continuity Issue Card for the Continuity audit UI flow.
  */
 function ContinuityIssueCard({
   issue,
+  stale,
+  onOpenCitation,
   citations,
   onStageIssueEdit,
   selected = false,
@@ -242,6 +281,8 @@ function ContinuityIssueCard({
   onUpdateIssueState,
 }: {
   issue: ContinuityIssue;
+  stale: boolean;
+  onOpenCitation?: (anchor: EvidenceAnchor) => void;
   citations?: AuditCitation[];
   onStageIssueEdit?: (issue: ContinuityIssue) => void;
   selected?: boolean;
@@ -251,6 +292,8 @@ function ContinuityIssueCard({
     status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
   ) => void;
 }) {
+  const blocked = !actionable(issue, stale);
+  const legacyRanges = !issue.verification && !issue.evidence && !!citations?.length;
   const severityClass = continuityAuditIssueSeverityClass(issue.severity);
   const severityLabel = continuityAuditIssueSeverityLabel(issue.severity);
   const where = issue.range ? `${issue.range.start}-${issue.range.end}` : null;
@@ -267,7 +310,23 @@ function ContinuityIssueCard({
           <strong>Issue</strong>
           <span>{issue.message}</span>
         </div>
-        {citations && (
+        {stale ? (
+          <p role="status">Evidence changed. Run the audit again before acting.</p>
+        ) : issue.verification === 'disputed' ? (
+          <p role="status">
+            Disputed evidence. Review both sources before changing the manuscript.
+          </p>
+        ) : blocked && !legacyRanges ? (
+          <p>Unverified finding. Review only.</p>
+        ) : null}
+        {!stale && issue.verification !== 'unverified' && (
+          <SourceEvidence
+            heading="Supporting evidence"
+            evidence={issue.evidence?.map((anchor) => ({ anchor, reason: 'Verified passage' }))}
+            onOpenCitation={onOpenCitation}
+          />
+        )}
+        {legacyRanges && (
           <div className="aud-line">
             <strong>Sources</strong>
             <span>
@@ -290,42 +349,56 @@ function ContinuityIssueCard({
             type="button"
             className="audit-diff-toggle"
             onClick={() => onStageIssueEdit?.(issue)}
-            disabled={!onStageIssueEdit}
+            disabled={blocked || !onStageIssueEdit}
           >
             View diff in manuscript
           </button>
         )}
-        {citations && citations.length > 1
-          ? citations.map((citation, index) => (
-              <button
-                key={`${citation.start}-${citation.end}`}
-                type="button"
-                className="audit-diff-toggle audit-locate-toggle"
-                onClick={() => onSelectIssue?.(issue.id, citation.start)}
-                disabled={!onSelectIssue}
-              >
-                Show passage {index + 1} in manuscript
-              </button>
-            ))
-          : issue.range && (
-              <button
-                type="button"
-                className="audit-diff-toggle audit-locate-toggle"
-                onClick={() => onSelectIssue?.(issue.id)}
-                disabled={!onSelectIssue}
-              >
-                Show in manuscript
-              </button>
-            )}
+        {!stale &&
+          legacyRanges &&
+          (citations && citations.length > 1
+            ? citations.map((citation, index) => (
+                <button
+                  key={`${citation.start}-${citation.end}`}
+                  type="button"
+                  className="audit-diff-toggle audit-locate-toggle"
+                  onClick={() => onSelectIssue?.(issue.id, citation.start)}
+                  disabled={!onSelectIssue}
+                >
+                  Show passage {index + 1} in manuscript
+                </button>
+              ))
+            : issue.range && (
+                <button
+                  type="button"
+                  className="audit-diff-toggle audit-locate-toggle"
+                  onClick={() => onSelectIssue?.(issue.id)}
+                  disabled={!onSelectIssue}
+                >
+                  Show in manuscript
+                </button>
+              ))}
         {onUpdateIssueState && (
           <div className="audit-state-actions" aria-label="Continuity issue state actions">
-            <button type="button" onClick={() => onUpdateIssueState(issue, 'resolved')}>
+            <button
+              type="button"
+              disabled={blocked}
+              onClick={() => onUpdateIssueState(issue, 'resolved')}
+            >
               Resolve
             </button>
-            <button type="button" onClick={() => onUpdateIssueState(issue, 'ignored')}>
+            <button
+              type="button"
+              disabled={blocked}
+              onClick={() => onUpdateIssueState(issue, 'ignored')}
+            >
               Ignore
             </button>
-            <button type="button" onClick={() => onUpdateIssueState(issue, 'planned_revision')}>
+            <button
+              type="button"
+              disabled={blocked}
+              onClick={() => onUpdateIssueState(issue, 'planned_revision')}
+            >
               Plan revision
             </button>
           </div>

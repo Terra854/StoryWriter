@@ -96,3 +96,74 @@ pub struct SearchFilterOptionsResponse {
     pub categories: Vec<SearchFilterOption>,
     pub statuses: Vec<SearchFilterOption>,
 }
+
+use super::story_memory::{EvidenceAnchor, ScenePolicy, SourceDependency, SourceKey};
+
+/// Local lookup is paged separately from the legacy one-row-per-document interface.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct StoryMemoryRequest {
+    pub project_path: String,
+    pub query: String,
+    pub filters: SearchFilters,
+    pub loaded_documents: Vec<SearchLoadedDocument>,
+    pub page: usize,
+    pub page_size: usize,
+    pub temporal: Option<ScenePolicy>,
+    pub current_story_id: Option<String>,
+    pub allowed_sources: Option<Vec<SourceKey>>,
+}
+
+/// An original field match with human-readable provenance and a safe navigation target.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoryMemoryHit {
+    pub anchor: EvidenceAnchor,
+    pub reason: String,
+    pub snippet: String,
+    pub score: i32,
+}
+
+/// Count only selected sources. Missing text is distinguishable from a complete search with no hits.
+#[derive(Debug, Default, Serialize)]
+pub struct SearchCoverage {
+    pub searched: usize,
+    pub failed: Vec<String>,
+    pub reused: usize,
+    pub reindexed: usize,
+}
+
+/// Total counts every reachable occurrence before applying the one-based page.
+#[derive(Debug, Serialize)]
+pub struct StoryMemoryResponse {
+    pub results: Vec<StoryMemoryHit>,
+    pub total: usize,
+    pub returned: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub coverage: SearchCoverage,
+}
+
+/// Evaluate references against current project ownership and authoritative open buffers.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct ValidateStoryEvidenceRequest {
+    pub project_path: String,
+    pub anchors: Vec<EvidenceAnchor>,
+    pub dependencies: Vec<SourceDependency>,
+    pub loaded_documents: Vec<SearchLoadedDocument>,
+    pub allowed_sources: Option<Vec<SourceKey>>,
+}
+
+/// An unresolved or ambiguous passage never returns an actionable position.
+#[derive(Debug, Serialize)]
+pub struct AnchorValidation {
+    pub status: String,
+    pub anchor: Option<EvidenceAnchor>,
+}
+
+/// Relocation can allow a jump while an associated edit remains stale.
+#[derive(Debug, Serialize)]
+pub struct EvidenceValidation {
+    pub results: Vec<AnchorValidation>,
+    pub dependencies_current: bool,
+}

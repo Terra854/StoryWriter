@@ -23,10 +23,14 @@ pub fn create_world_entry(request: CreateWorldEntryRequest) -> Result<WorldEntry
         return Err("Choose an existing world category before creating an entry.".to_string());
     }
 
+    // Retirements and creation share the editor lock so an identity is never recycled mid-delete.
+    let _lock = crate::services::project_store::atomic_write::SaveTransaction::begin(root)?;
     let existing = read_world_entries(root)?;
+    let retired = retired_ids(root)?;
     let name = required_name(&request.name, "World entry name is required.")?;
-    let id =
-        unique_id("entry", &name, |candidate| existing.iter().any(|entry| entry.id == candidate));
+    let id = unique_id("entry", &name, |candidate| {
+        retired.contains(candidate) || existing.iter().any(|entry| entry.id == candidate)
+    });
     let notes_path = format!("world/entries/{id}.md");
     let entry = WorldEntry {
         id: id.clone(),
@@ -46,6 +50,17 @@ pub fn create_world_entry(request: CreateWorldEntryRequest) -> Result<WorldEntry
     write_markdown(root.join(notes_path), "")?;
 
     Ok(WorldEntryResponse { entry, workspace: project_lifecycle::read_workspace(root)? })
+}
+
+/// An unreadable ledger blocks creation rather than risking inheritance of an old reference.
+pub(super) fn retired_ids(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    let Some(raw) = crate::services::project_store::atomic_write::read_optional(
+        &root.join("world/retired-entry-ids.json"),
+    )?
+    else {
+        return Ok(Default::default());
+    };
+    serde_json::from_str(&raw).map_err(|_| "Unreadable retired world identity ledger.".into())
 }
 
 /// Implements the read world entries operation for Create world entries.

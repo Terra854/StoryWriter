@@ -844,3 +844,46 @@ it('restores the composer after a cancelled preview', async () => {
   expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
   expect(screen.getByText('No messages yet.')).toBeInTheDocument();
 });
+
+/** Evidence navigation stays local, with only role and text eligible for a later conversation. */
+it('opens the verified source of an answer without attaching its evidence to history', async () => {
+  const anchor = {
+    source: {
+      project_id: 'project-1',
+      kind: 'manuscript' as const,
+      story_id: 'b',
+      document_id: 'chapter-1',
+    },
+    field: 'body',
+    version: 'v',
+    start: 0,
+    end: 4,
+    quote: 'Lyra',
+    before: '',
+    after: ' leaves.',
+    title: 'Opening',
+    story_name: 'Second',
+  };
+  const reply = {
+    ...response,
+    parsed_response: {
+      ...response.parsed_response,
+      metadata: { evidence: [{ anchor, reason: 'Exact term' }] },
+    },
+  };
+  const onOpenCitation = vi.fn();
+  render(
+    <AssistantChatView
+      activeDocument={document}
+      contextCandidates={[]}
+      messages={[]}
+      onAsk={async () => reply}
+      onOpenCitation={onOpenCitation}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText('Ask assistant'), { target: { value: 'Where?' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
+  fireEvent.click(await screen.findByRole('button', { name: /Open source 1 · Second · Opening/ }));
+  expect(onOpenCitation).toHaveBeenCalledWith(anchor);
+  expect(screen.getByText('Exact term')).toBeInTheDocument();
+});

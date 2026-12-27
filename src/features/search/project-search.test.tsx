@@ -5,7 +5,7 @@
 /**
  * Covers the behavior where the app project search frontend behavior for Project Search.
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 
 import { ProjectSearchPanel } from './project-search';
@@ -198,4 +198,125 @@ it('clears active filters without losing the current query', async () => {
       }),
     );
   });
+});
+
+/** A partial scan cannot look like no matches, and paging must keep exact source owners. */
+it('presents all occurrence pages, scan gaps and source-qualified jumps', async () => {
+  const anchor = {
+    source: {
+      project_id: 'p',
+      kind: 'manuscript' as const,
+      story_id: 'story-b',
+      document_id: 'chapter-1',
+    },
+    version: 'v',
+    field: 'body',
+    start: 9,
+    end: 13,
+    quote: 'Nara',
+    before: '🌊 Élan. ',
+    after: '.',
+    title: 'Opening',
+    story_name: 'Second',
+  };
+  const onOpenCitation = vi.fn();
+  vi.mocked(searchProject).mockImplementation(async () => ({
+    query: 'Nara',
+    filters: { contentTypes: [], categoryIds: [], storyIds: [], statuses: [] },
+    resultCount: 1,
+    results: [{ ...searchResult, anchor, reason: 'Matched alias' }],
+    page: 1,
+    total: 40,
+    coverage: { searched: 4, failed: ['Unreadable note'] },
+  }));
+  render(
+    <ProjectSearchPanel
+      projectPath="/trial"
+      loadedDocuments={[]}
+      onOpenResult={vi.fn()}
+      onOpenCitation={onOpenCitation}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText('Search project'), { target: { value: 'Nara' } });
+  expect(await screen.findByText(/Unreadable note/)).toBeInTheDocument();
+  expect(screen.getByText(/Matched alias/)).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Chapter 1').closest('button')!);
+  expect(onOpenCitation).toHaveBeenCalledWith(anchor);
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  await waitFor(() =>
+    expect(searchProject).toHaveBeenLastCalledWith('/trial', expect.objectContaining({ page: 2 })),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh search' }));
+  await waitFor(() =>
+    expect(searchProject).toHaveBeenLastCalledWith('/trial', expect.objectContaining({ page: 1 })),
+  );
+});
+
+/** A late response must never populate the search surface of another project. */
+it('discards a reply if the project changes before matching finishes', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.mocked(searchProject).mockImplementationOnce(async (input) => {
+    await gate;
+    return {
+      query: input,
+      filters: { contentTypes: [], categoryIds: [], storyIds: [], statuses: [] },
+      resultCount: 1,
+      results: [searchResult],
+    };
+  });
+  const { rerender } = render(
+    <ProjectSearchPanel projectPath="/old" loadedDocuments={[]} onOpenResult={vi.fn()} />,
+  );
+  fireEvent.change(screen.getByLabelText('Search project'), { target: { value: 'private' } });
+  await waitFor(() => expect(searchProject).toHaveBeenLastCalledWith('/old', expect.anything()));
+  rerender(<ProjectSearchPanel projectPath="/new" loadedDocuments={[]} onOpenResult={vi.fn()} />);
+  await act(async () => {
+    release();
+    await gate;
+  });
+  expect(screen.getByLabelText('Search project')).toHaveValue('');
+  expect(screen.queryByText('Chapter 1')).not.toBeInTheDocument();
+});
+
+/** Identical snippets still need a way to identify which original occurrence will open. */
+it('distinguishes the second occurrence and marks its actual context', async () => {
+  const anchor = {
+    source: {
+      project_id: 'p',
+      kind: 'manuscript' as const,
+      story_id: 'second',
+      document_id: 'chapter',
+    },
+    version: 'v',
+    field: 'body',
+    start: 12,
+    end: 16,
+    quote: 'Nara',
+    before: 'Nara called ',
+    after: '.',
+    title: 'Opening',
+    story_name: 'Second',
+  };
+  vi.mocked(searchProject).mockResolvedValueOnce({
+    query: 'Nara',
+    filters: { contentTypes: [], categoryIds: [], storyIds: [], statuses: [] },
+    resultCount: 1,
+    results: [{ ...searchResult, anchor, snippet: 'Nara called Nara.' }],
+  });
+  render(
+    <ProjectSearchPanel
+      projectPath="/new"
+      loadedDocuments={[]}
+      onOpenResult={vi.fn()}
+      onOpenCitation={vi.fn()}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText('Search project'), { target: { value: 'Nara' } });
+  expect(await screen.findByText('12–16')).toBeInTheDocument();
+  expect(screen.getByText('Nara', { selector: 'mark' }).previousSibling?.textContent).toEqual(
+    'Nara called ',
+  );
 });

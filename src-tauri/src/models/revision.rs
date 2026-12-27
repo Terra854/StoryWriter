@@ -43,9 +43,19 @@ pub struct PreviewRevisionRequest {
     pub revision_id: String,
 }
 
+/// Exact world files complement the existing Markdown snapshot without altering old revisions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorldRevisionSnapshot {
+    pub metadata: String,
+    pub raw_facts: Option<String>,
+}
+
 /// Carries Preview Revision Response data across the Revision backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreviewRevisionResponse {
+    /// Absent on historical notes-only world revisions and manuscript snapshots.
+    #[serde(default)]
+    pub world_snapshot: Option<WorldRevisionSnapshot>,
     pub revision: Revision,
     pub content: String,
 }

@@ -3,10 +3,13 @@
  * document the expected user flow and component collaboration.
  */
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { verifiedContinuity } from '../fixtures/verified-continuity';
 
 import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
 import { renderApp } from './renderApp';
+
+afterEach(() => vi.restoreAllMocks());
 
 /**
  * Stores the workspace value used by the Inline continuity warnings workflow.
@@ -116,6 +119,8 @@ const modelProfiles = [
  * Covers the behavior where the app selects a continuity finding and shows supporting world context.
  */
 it('selects a continuity finding and shows supporting world context', async () => {
+  const { finding, manuscript, bridge } = verifiedContinuity(workspace, activeDocument);
+  const onOpenEvidenceOwner = vi.fn(async () => true);
   const onRunContinuityAudit = vi.fn().mockResolvedValue({
     parsed_response: {
       workflow: 'continuity_audit',
@@ -151,11 +156,16 @@ it('selects a continuity finding and shows supporting world context', async () =
       messages: [],
     },
     retrieval_steps: [],
+    coverage: {
+      completed: ['manuscript'],
+      missing: [],
+      evidence: { 'issue-lyra': [{ section_id: 'manuscript', ...finding.range }] },
+    },
     issues: [
       {
         id: 'issue-lyra',
         document_id: 'chapter-1',
-        range: { start: 0, end: 24 },
+        ...finding,
         severity: 'Warning',
         message: 'Lyra leaves despite canon context.',
         related_entry_ids: ['entry_lyra'],
@@ -181,6 +191,7 @@ it('selects a continuity finding and shows supporting world context', async () =
       modelProfiles={modelProfiles}
       activeModelProfileId="profile-local"
       onRunContinuityAudit={onRunContinuityAudit}
+      onOpenEvidenceOwner={onOpenEvidenceOwner}
     />,
   );
 
@@ -189,7 +200,19 @@ it('selects a continuity finding and shows supporting world context', async () =
   fireEvent.click(within(panel).getByRole('button', { name: 'Run audit' }));
 
   await waitFor(() => expect(onRunContinuityAudit).toHaveBeenCalledTimes(1));
-  fireEvent.click(await within(panel).findByRole('button', { name: 'Show in manuscript' }));
+  fireEvent.click(
+    await within(panel).findByRole('button', { name: /Open source 1 · Main Story · Chapter 1/ }),
+  );
+  await waitFor(() =>
+    expect(onOpenEvidenceOwner).toHaveBeenCalledWith(manuscript, expect.any(Function)),
+  );
+  expect(bridge).toHaveBeenCalledWith('validate_story_evidence', {
+    request: expect.objectContaining({
+      project_path: workspace.root_path,
+      anchors: [manuscript],
+    }),
+  });
+  await screen.findByText('Selected Warning');
 
   const contextPanel = container.querySelector('.derived-context-panel') as HTMLElement;
   expect(within(contextPanel).getByText('Selected Warning')).toBeInTheDocument();

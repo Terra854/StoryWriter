@@ -8,11 +8,26 @@ use crate::models::world_store_edit_world_entries::{
 
 /// Handles the read world entry Tauri command by validating inputs and delegating to backend
 /// services.
-#[tauri::command]
 pub fn read_world_entry(
     request: ReadWorldEntryRequest,
 ) -> Result<WorldEntryDetailsResponse, String> {
     crate::services::world_store::edit_world_entries::read_world_entry(request)
+}
+
+/// Use the same interpretation as search and provider disclosure when a scene is selected.
+#[tauri::command(rename = "read_world_entry")]
+pub fn read_world_entry_checked(
+    request: ReadWorldEntryRequest,
+    temporal: Option<crate::models::story_memory::ScenePolicy>,
+) -> Result<WorldEntryDetailsResponse, String> {
+    let mut details = read_world_entry(request)?;
+    if temporal.is_some() {
+        details.assessments = crate::services::world_store::fact_policy::classify_facts(
+            &details.facts,
+            temporal.as_ref(),
+        );
+    }
+    Ok(details)
 }
 
 /// Handles the update world entry Tauri command by validating inputs and delegating to backend
@@ -47,6 +62,18 @@ pub fn reject_world_entry_edit_proposal(
     request: RejectWorldEntryEditProposalRequest,
 ) -> Result<WorldEntryEditProposalResponse, String> {
     crate::services::world_store::edit_world_entries::reject_world_entry_edit_proposal(request)
+}
+
+/// Change exactly one provisional claim after author review and a complete version check.
+#[tauri::command]
+pub fn review_world_fact(
+    request: crate::models::world_store_edit_world_entries::ReviewWorldFactRequest,
+    loaded_documents: Option<Vec<crate::models::search_result::SearchLoadedDocument>>,
+) -> Result<WorldEntryDetailsResponse, String> {
+    crate::services::world_store::edit_world_entries::review_world_fact_with_drafts(
+        request,
+        loaded_documents.as_deref().unwrap_or(&[]),
+    )
 }
 
 /// Versioned editor saves retain the attribution captured at the review boundary.

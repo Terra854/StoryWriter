@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { invokeCommand } from '../../shared/api/tauriClient';
-import { AiOperationSession } from './ai-operation';
+import { AiOperationSession, AiPreviewCancelled, type AiScope } from './ai-operation';
+import { createOpenDocumentTab } from '../editor/multiple-document-tabs.store';
 import { AiOperationReview } from './context-selection-transparency';
 import { askAssistantChat } from './assistant-chat.api';
 import { rewriteSelection } from './selection-ai-actions.api';
@@ -396,4 +397,295 @@ it('blocks a stale direct choice and requires explicit splitting when the new sc
   expect(
     bridge.mock.calls.find(([name]) => name === 'ask_assistant_chat_with_progress')?.[1]?.execution,
   ).toMatchObject({ route: 'automatic' });
+});
+
+/** Duplicate local IDs are ordinary, so a selection must carry the complete source owner. */
+it('selects, excludes and pins a same-ID chapter without silently granting project permission', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  const source = { project_id: 'p', kind: 'manuscript', story_id: 'b', document_id: 'chapter' };
+  bridge.mockImplementation(async (command, args) => {
+    const base = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return base;
+    return {
+      ...(base as object),
+      included: [
+        {
+          source: { ...source, story_id: 'story' },
+          story_name: 'First',
+          title: 'Opening',
+          document_id: 'chapter',
+          reason: 'active',
+        },
+      ],
+      omitted: [
+        {
+          source,
+          story_name: 'Second',
+          title: 'Opening',
+          document_id: 'chapter',
+          reason: 'outside scope',
+        },
+      ],
+      blockers: [],
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} viewpoints={[{ id: 'lyra', name: 'Lyra' }]} />);
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Where?',
+      aiOperation: session.bind('tab', 'local'),
+    }).catch((error) => error);
+  });
+  const latest = () =>
+    bridge.mock.calls.filter(([cmd]) => cmd === 'prepare_ai_operation').pop()?.[1]?.request;
+  fireEvent.change(screen.getByLabelText('Allowed context'), { target: { value: 'selected' } });
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Include Second · Opening' }));
+  expect(latest()).toMatchObject({
+    scope: { mode: 'selected', source_keys: [source], document_ids: [] },
+  });
+  await waitFor(() =>
+    expect(screen.getByRole('checkbox', { name: 'Include Second · Opening' })).toHaveFocus(),
+  );
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Pin Second · Opening' }));
+  expect(latest()).toMatchObject({ scope: { pinned_sources: [source] } });
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Exclude Second · Opening' }));
+  expect(latest()).toMatchObject({
+    scope: { excluded_sources: [source], pinned_sources: [source] },
+  });
+  fireEvent.change(await screen.findByLabelText('Evidence mode'), { target: { value: 'scene' } });
+  expect(screen.getByRole('button', { name: 'Approve and send' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Apply scene' })).toBeDisabled();
+  fireEvent.change(await screen.findByLabelText('Scene year'), { target: { value: '5' } });
+  fireEvent.change(screen.getByLabelText('Viewpoint'), { target: { value: 'lyra' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply scene' }));
+  await waitFor(() =>
+    expect(latest()).toMatchObject({
+      scope: { temporal: { mode: 'scene', cutoff: 5, viewpoint_id: 'lyra' } },
+    }),
+  );
+  expect(
+    bridge.mock.calls.some(([command]) => command === 'ask_assistant_chat_with_progress'),
+  ).toBe(false);
+  await act(async () => {
+    session.dispose();
+    await pending;
+  });
+});
+
+/** Approval changes the active interpretation, while renewals and provisional changes cannot. */
+it('publishes stable per-tab interpretation snapshots only on approval', async () => {
+  installBridge();
+  const session = new AiOperationSession();
+  const notify = vi.fn();
+  const unsubscribe = session.interpretationSubscribe(notify);
+  const initial = session.interpretationSnapshot();
+  const submit = async (mode: 'project' | 'story') => {
+    const pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Question',
+      aiOperation: session.bind('tab', 'local'),
+    });
+    await waitFor(() => expect(session.snapshot()?.preview).toBeDefined());
+    const review = session.snapshot()!;
+    session.refresh(review.id, { ...review.scope, mode });
+    await waitFor(() => expect(session.snapshot()?.preview).toBeDefined());
+    await session.approve(session.snapshot()!.id, 'direct');
+    await pending;
+  };
+  await submit('project');
+  const first = session.interpretationSnapshot();
+  expect(first).not.toBe(initial);
+  expect(first.get('tab')).toContain('project');
+  await submit('project');
+  expect(session.interpretationSnapshot()).toBe(first);
+  await submit('story');
+  expect(session.interpretationSnapshot()).not.toBe(first);
+  expect(notify).toHaveBeenCalledTimes(2);
+  unsubscribe();
+  session.dispose();
+  expect(session.interpretationSnapshot().size).toBe(0);
+});
+
+/** Give both stories the same local chapter slug, plus a note whose ID also collides. */
+const sibling = { ...doc, storyId: 'sibling', title: 'Hidden chapter', content: 'private before' };
+const siblingOwner = {
+  project_id: 'p',
+  kind: 'manuscript' as const,
+  story_id: sibling.storyId,
+  document_id: sibling.documentId,
+};
+const noteOwner = {
+  project_id: 'p',
+  kind: 'world_entry' as const,
+  story_id: null,
+  document_id: sibling.documentId,
+};
+const targetTab = createOpenDocumentTab(doc);
+const siblingTab = createOpenDocumentTab(sibling);
+const noteTab = createOpenDocumentTab({
+  kind: 'worldEntry',
+  entryId: doc.documentId,
+  title: 'Notes',
+  content: 'Hidden note',
+});
+
+/** Simulate the native catalog independently of which drafts happened to be open. */
+async function prepareSiblingReview(open = true) {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  bridge.mockImplementation(async (command, args) => {
+    const response = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return response;
+    const { scope } = args?.request as { scope: AiScope };
+    const active = {
+      source: { ...siblingOwner, story_id: doc.storyId },
+      title: doc.title,
+      document_id: doc.documentId,
+      reason: 'active',
+    };
+    const other = {
+      source: siblingOwner,
+      title: sibling.title,
+      document_id: sibling.documentId,
+      reason: 'available',
+    };
+    const allowed =
+      (scope.mode === 'project' ||
+        scope.source_keys.some((key) => key.story_id === sibling.storyId)) &&
+      !scope.excluded_sources.some((key) => key.story_id === sibling.storyId);
+    return {
+      ...(response as object),
+      blockers: [],
+      included: allowed ? [active, other] : [active],
+      omitted: allowed ? [] : [other],
+    };
+  });
+  const session = new AiOperationSession();
+  const pending = askAssistantChat('project', {
+    ...doc,
+    loadedDocument: doc,
+    loadedContextDocuments: open ? [sibling] : [],
+    question: 'Evidence?',
+    aiOperation: session.bind('tab', 'local'),
+  }).catch((error) => error);
+  await waitFor(() => expect(session.snapshot()?.preview).toBeDefined());
+  const refresh = async (change: Partial<AiScope>) => {
+    const current = session.snapshot()!;
+    session.refresh(current.id, { ...current.scope, ...change });
+    await waitFor(() => expect(session.snapshot()?.preview).toBeDefined());
+  };
+  return { session, pending, refresh };
+}
+
+/** A hidden edit must neither revoke the active preview nor ride along in the next wire request. */
+it('keeps an excluded same-ID chapter private and reads its latest blank overlay only after permission', async () => {
+  const { session, pending, refresh } = await prepareSiblingReview();
+  const first = session.snapshot();
+  session.reconcile([targetTab, { ...siblingTab, content: 'private now' }, noteTab]);
+  expect(session.snapshot()).toBe(first);
+  expect(JSON.stringify(bridge.mock.calls)).not.toContain('private before');
+  await refresh({ mode: 'project', excluded_sources: [siblingOwner, noteOwner] });
+  const restricted = session.snapshot();
+  session.reconcile([targetTab, { ...siblingTab, title: 'New title', content: '' }]);
+  expect(session.snapshot()).toBe(restricted);
+  expect(JSON.stringify(bridge.mock.calls)).not.toContain('private now');
+  expect(JSON.stringify(bridge.mock.calls)).not.toContain('Hidden note');
+  await refresh({ mode: 'selected', excluded_sources: [], source_keys: [siblingOwner] });
+  const review = session.snapshot()!;
+  await session.approve(review.id, 'direct');
+  await pending;
+  const sent = bridge.mock.calls.find(([name]) => name === 'ask_assistant_chat_with_progress');
+  expect(sent?.[1]?.request).toMatchObject({
+    loaded_context_documents: [
+      { story_id: 'sibling', document_id: 'chapter', title: 'New title', content: '' },
+    ],
+  });
+  expect(JSON.stringify(sent)).not.toContain('private');
+});
+
+/** Both directions matter: a new blank buffer must override an allowed saved chapter. */
+it.each(['edit', 'rename', 'close', 'open'] as const)(
+  'revokes approval when an allowed overlay changes by %s',
+  async (change) => {
+    const { session, pending, refresh } = await prepareSiblingReview(change !== 'open');
+    await refresh({ mode: 'selected', source_keys: [siblingOwner] });
+    const id = session.snapshot()!.id;
+    const tabs =
+      change === 'close'
+        ? []
+        : [
+            change === 'rename'
+              ? { ...siblingTab, title: 'Renamed' }
+              : { ...siblingTab, content: '' },
+          ];
+    session.reconcile([targetTab, ...tabs]);
+    expect(session.snapshot()).toBeNull();
+    expect(await pending).toBeInstanceOf(AiPreviewCancelled);
+    await session.approve(id, 'direct');
+    expect(bridge.mock.calls.some(([name]) => name === 'ask_assistant_chat_with_progress')).toBe(
+      false,
+    );
+  },
+);
+
+it('drops closed hidden overlays and distinguishes note permissions from a chapter and its facts', async () => {
+  const { session, pending, refresh } = await prepareSiblingReview();
+  session.reconcile([targetTab, noteTab]);
+  await refresh({
+    mode: 'selected',
+    source_keys: [siblingOwner, { ...noteOwner, kind: 'world_fact' }],
+  });
+  const id = session.snapshot()!.id;
+  await session.approve(id, 'direct');
+  await pending;
+  const sent = bridge.mock.calls.find(([name]) => name === 'ask_assistant_chat_with_progress');
+  expect(sent?.[1]?.request).toMatchObject({ loaded_context_documents: [] });
+});
+
+/** Native listener registration is asynchronous. Consent still has to hold until invoke starts. */
+it('rechecks newly opened permitted buffers between approval and dispatch', async () => {
+  const { session, pending, refresh } = await prepareSiblingReview(false);
+  await refresh({ mode: 'selected', source_keys: [siblingOwner] });
+  const approved = session.approve(session.snapshot()!.id, 'direct');
+  session.reconcile([targetTab, { ...siblingTab, content: '' }]);
+  await approved;
+  expect(await pending).toBeInstanceOf(Error);
+  expect(bridge.mock.calls.some(([name]) => name === 'ask_assistant_chat_with_progress')).toBe(
+    false,
+  );
+});
+
+/** The original target is always part of the authorization even if no sibling is selected. */
+it('revokes an active-only preview when the target becomes blank', async () => {
+  const { session, pending } = await prepareSiblingReview();
+  session.reconcile([{ ...targetTab, content: '' }, siblingTab]);
+  expect(await pending).toBeInstanceOf(AiPreviewCancelled);
+  expect(session.snapshot()).toBeNull();
+});
+
+/** Story scope includes newly opened chapters of this story only, never same-ID notes or other stories. */
+it('projects only same-story buffers into a renewed story request', async () => {
+  const { session, pending, refresh } = await prepareSiblingReview();
+  session.reconcile([
+    targetTab,
+    siblingTab,
+    noteTab,
+    createOpenDocumentTab({ ...doc, documentId: 'opening', content: 'Same story.' }),
+  ]);
+  await refresh({ mode: 'story' });
+  await session.approve(session.snapshot()!.id, 'direct');
+  await pending;
+  const sent = bridge.mock.calls.find(
+    ([command]) => command === 'ask_assistant_chat_with_progress',
+  );
+  expect(sent?.[1]?.request).toMatchObject({
+    loaded_context_documents: [
+      { story_id: doc.storyId, document_id: 'opening', content: 'Same story.' },
+    ],
+  });
+  expect(JSON.stringify(sent)).not.toMatch(/private before|Hidden note/);
 });

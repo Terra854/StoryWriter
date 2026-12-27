@@ -2,7 +2,11 @@
  * Defines TypeScript contracts for Automatic context suggestions. These shapes mirror backend
  * responses, project files, or shared UI state used by the context code.
  */
-import type { ProjectWorkspace, WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
+import type {
+  ProjectWorkspace,
+  WorkspaceEntityLink,
+  WorkspaceWorldEntry,
+} from '../workspace/projectWorkspace.types';
 import type { PinContextCandidate } from './pin-context-entries.types';
 
 /**
@@ -42,6 +46,7 @@ export interface AutomaticContextSuggestionsResult {
  */
 export interface AutomaticContextSuggestionSource {
   entries: WorkspaceWorldEntry[];
+  links?: WorkspaceEntityLink[];
   activeText: string;
   selectionText?: string;
   question?: string;

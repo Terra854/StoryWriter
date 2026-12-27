@@ -57,6 +57,20 @@ it('projects all cited passages under one issue and skips invalid locations', ()
   expect(new Set(result.warnings.map((warning) => warning.id)).size).toBe(2);
 });
 
+/** Rust cites the saved text. CodeMirror displays each Windows newline as one unit. */
+it('maps both ends of a multiline warning without changing the source citation', () => {
+  const content = '🌙\r\nRed\r\nMoon.';
+  const range = { start: 4, end: 13 };
+  const { warnings } = buildInlineContinuityWarnings({
+    documentId: 'chapter-1',
+    content,
+    issues: [issue('color', range)],
+  });
+  expect(warnings[0].range).toEqual({ start: 3, end: 11 });
+  expect(warnings[0].sourceStart).toBe(4);
+  expect(range).toEqual({ start: 4, end: 13 });
+});
+
 /** Build an open finding for the active chapter. */
 function issue(id: string, range: ContinuityIssue['range']): ContinuityIssue {
   return {

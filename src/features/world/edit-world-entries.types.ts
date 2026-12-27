@@ -2,6 +2,7 @@
  * Defines TypeScript contracts for Edit world entries. These shapes mirror backend responses,
  * project files, or shared UI state used by the world code.
  */
+import type { EvidenceAnchor } from '../search/story-memory.types';
 import type { ProjectWorkspace, WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
 
 /**
@@ -12,6 +13,7 @@ export interface WorldEntryFactDraft {
   predicate: string;
   value: string;
   source?: string | null;
+  provenance?: EvidenceAnchor | null;
   status?: string | null;
   valid_from?: number | null;
   valid_to?: number | null;
@@ -23,6 +25,12 @@ export interface WorldEntryFactDraft {
  */
 export interface WorldEntryDetails {
   disk_version?: string;
+  assessments?: {
+    classification: string;
+    eligible: boolean;
+    viewpoint_known: boolean;
+    reason: string;
+  }[];
   entry: WorkspaceWorldEntry;
   notes: string;
   facts: WorldEntryFactDraft[];

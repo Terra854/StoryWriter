@@ -75,3 +75,165 @@ fn stores_and_removes_entity_links_in_document_metadata() {
     .expect("remove link");
     assert!(removed.links.is_empty());
 }
+
+/// Verify one occurrence through Unicode edits, competing saves and retirement of its target.
+/// The read path must validate external changes without writing a repair over the author's work.
+#[test]
+fn exact_links_survive_only_verifiable_moves_and_keep_the_original_target() {
+    use storytelling_ai_canvas_lib::models::context_inline_entity_links::BindEntityLinkRequest;
+    use storytelling_ai_canvas_lib::models::world_store_delete_world_entries::DeleteWorldEntryRequest;
+    use storytelling_ai_canvas_lib::services::context::inline_entity_links::bind_entity_link;
+    use storytelling_ai_canvas_lib::services::world_store::delete_world_entries::delete_world_entry;
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Anchors").unwrap();
+    let root = &project.path;
+    let category = create_world_category(CreateWorldCategoryRequest {
+        project_path: root.clone(),
+        name: "Character".into(),
+        plural_name: None,
+        icon_key: "user".into(),
+        accent_color: "#ffffff".into(),
+    })
+    .unwrap()
+    .category;
+    let entry = || {
+        create_world_entry(CreateWorldEntryRequest {
+            project_path: root.clone(),
+            category_id: category.id.clone(),
+            name: "Nara".into(),
+            status: "draft".into(),
+            summary: String::new(),
+        })
+        .unwrap()
+        .entry
+    };
+    let first = entry();
+    let save = |text: &str| {
+        project_lifecycle::save_document(root, "story-main", "chapter-1", text).unwrap()
+    };
+    let original = "🌊 Élan. Nara rang.";
+    let saved = save(original);
+    let request = BindEntityLinkRequest {
+        replace_link_id: None,
+        expected_disk_version: saved.disk_version.unwrap(),
+        link: CreateEntityLinkRequest {
+            project_path: root.clone(),
+            story_id: "story-main".into(),
+            document_id: "chapter-1".into(),
+            range_start: 9,
+            range_end: 13,
+            text: Some("Nara".into()),
+            entry_id: first.id.clone(),
+        },
+    };
+    let mut invalid = request.clone();
+    invalid.link.text = Some("Xara".into());
+    assert!(bind_entity_link(invalid).is_err());
+    let mut inside = request.clone();
+    inside.link.range_start = 1;
+    assert!(bind_entity_link(inside).is_err());
+    let bound = bind_entity_link(request.clone()).unwrap();
+    assert_eq!(bound.links[0].anchor.as_ref().unwrap().quote, "Nara");
+    assert!(bind_entity_link(request.clone()).unwrap_err().contains("save_conflict"));
+    let moved = save(&format!("Seven. {original}"));
+    assert_eq!(moved.entity_links[0].range_start, 16);
+    let body = std::path::Path::new(root).join("stories/story-main/manuscript/chapter-1.md");
+    let meta = body.with_extension("json");
+    let bytes = std::fs::read(&meta).unwrap();
+    std::fs::write(&body, "Naru rang.").unwrap();
+    let read = || {
+        project_lifecycle::read_document(root, "story-main", "chapter-1")
+            .unwrap()
+            .entity_links
+            .remove(0)
+    };
+    assert_eq!(read().status, "changed");
+    assert_eq!(std::fs::read(&meta).unwrap(), bytes);
+    save("Naru rang.");
+    assert_eq!(save(original).entity_links[0].range_start, 9);
+    assert_eq!(save(&format!("{original} {original}")).entity_links[0].status, "ambiguous");
+    // The author can select the later ambiguous occurrence without leaving the old
+    // unresolved link attached to both passages.
+    let repeated = read();
+    let mut second = request.clone();
+    second.replace_link_id = Some(repeated.id.clone());
+    second.expected_disk_version =
+        project_lifecycle::read_document(root, "story-main", "chapter-1")
+            .unwrap()
+            .disk_version
+            .unwrap();
+    second.link.range_start += original.encode_utf16().count() + 1;
+    second.link.range_end = second.link.range_start + 4;
+    let rebound = bind_entity_link(second).unwrap();
+    assert_eq!(rebound.links.len(), 1);
+    assert_eq!(rebound.links[0].id, repeated.id);
+    assert_eq!(rebound.links[0].status, "verified");
+    save(original);
+    delete_world_entry(DeleteWorldEntryRequest {
+        project_path: root.clone(),
+        entry_id: first.id.clone(),
+    })
+    .unwrap();
+    assert_eq!(read().status, "missing");
+    assert_ne!(entry().id, first.id);
+    assert_eq!(read().status, "missing");
+    assert_eq!(read().entry_id, first.id);
+}
+
+/// A shared alias has no automatic winner, even after hiding one suggestion.
+#[test]
+fn alias_collisions_do_not_depend_on_order_or_dismissal() {
+    use std::collections::HashSet;
+    use storytelling_ai_canvas_lib::models::world_entry::WorldEntry;
+    use storytelling_ai_canvas_lib::services::context::automatic_suggestions_projection::project_automatic_context_entries;
+    let entry = |id: &str| WorldEntry {
+        id: id.into(),
+        project_id: "p".into(),
+        category_id: "c".into(),
+        name: id.into(),
+        aliases: vec!["Nara".into()],
+        status: "draft".into(),
+        summary: String::new(),
+        notes_path: String::new(),
+        pinned: false,
+    };
+    for entries in [[entry("one"), entry("two")], [entry("two"), entry("one")]] {
+        let suggestions = project_automatic_context_entries(
+            &entries,
+            "İ 🌊 Nara",
+            "",
+            "",
+            &HashSet::new(),
+            &HashSet::from(["two".to_string()]),
+        );
+        assert!(suggestions.is_empty());
+    }
+}
+
+/// Legacy byte ranges become UTF-16 only after confirming the precise original substring.
+/// The conversion happens in memory until an author explicitly saves the chapter.
+#[test]
+fn legacy_bytes_are_projected_without_changing_the_file() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Legacy").unwrap();
+    let body = "🌊 Élan. Nara rang.";
+    project_lifecycle::save_document(&project.path, "story-main", "chapter-1", body).unwrap();
+    let path =
+        std::path::Path::new(&project.path).join("stories/story-main/manuscript/chapter-1.json");
+    let mut data: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let byte = body.find("Nara").unwrap();
+    data["entity_links"] = serde_json::json!([
+        {"id":"old","document_id":"chapter-1","entry_id":"retired","text":"Nara","range_start":byte,"range_end":byte+4},
+        {"id":"wrong","document_id":"chapter-1","entry_id":"retired","text":"Nara","range_start":1,"range_end":5}
+    ]);
+    let bytes = serde_json::to_vec(&data).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let links = project_lifecycle::read_document(&project.path, "story-main", "chapter-1")
+        .unwrap()
+        .entity_links;
+    assert_eq!((links[0].range_start, links[0].range_end), (9, 13));
+    assert_eq!(links[0].status, "missing");
+    assert_eq!(links[1].status, "unresolved");
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}

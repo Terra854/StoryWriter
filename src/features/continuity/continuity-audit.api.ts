@@ -3,6 +3,8 @@
  * payload changes visible and keeps React components free of command names.
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
+import { loadedDocumentToBackend, validateStoryEvidence } from '../search/project-search.api';
+import type { SearchLoadedDocument } from '../search/project-search.types';
 import { invokeReviewed } from '../ai/ai-operation';
 import type {
   ContinuityAuditInput,
@@ -67,12 +69,17 @@ export function updateContinuityIssueState(
   issueId: string,
   status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
   note?: string | null,
+  issue?: ContinuityIssue,
+  loadedDocuments: SearchLoadedDocument[] = [],
 ): Promise<ContinuityIssueStateResponse> {
   return invokeCommand<ContinuityIssueStateResponse>('update_continuity_issue_state', {
     request: {
       project_path: projectPath,
       document_id: documentId,
       issue_id: issueId,
+      story_id: issue?.story_id ?? null,
+      issue,
+      loaded_documents: loadedDocuments.map(loadedDocumentToBackend),
       status,
       note: note ?? null,
     },
@@ -88,6 +95,7 @@ export function createPlannedRevisionFromContinuityIssue(
   documentId: string,
   issue: ContinuityIssue,
   note?: string | null,
+  loadedDocuments: SearchLoadedDocument[] = [],
 ): Promise<ContinuityIssueStateResponse> {
   return invokeCommand<ContinuityIssueStateResponse>(
     'create_planned_revision_from_continuity_issue',
@@ -96,8 +104,30 @@ export function createPlannedRevisionFromContinuityIssue(
         project_path: projectPath,
         document_id: documentId,
         issue,
+        story_id: issue.story_id ?? null,
+        loaded_documents: loadedDocuments.map(loadedDocumentToBackend),
         note: note ?? null,
       },
     },
+  );
+}
+
+/** Relocation can help navigation, but it cannot validate a correction against new prose. */
+export async function validateContinuityIssue(
+  projectPath: string,
+  issue: ContinuityIssue,
+  loadedDocuments: SearchLoadedDocument[] = [],
+): Promise<boolean> {
+  if (issue.verification !== 'verified' || !issue.evidence?.length) return false;
+  const check = await validateStoryEvidence(
+    projectPath,
+    issue.evidence,
+    issue.dependencies ?? [],
+    loadedDocuments,
+  );
+  return (
+    check.dependencies_current &&
+    check.results.length === issue.evidence.length &&
+    check.results.every((item) => item.status === 'current' && item.anchor !== null)
   );
 }

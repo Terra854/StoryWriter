@@ -8,6 +8,11 @@ import { expect, it, vi } from 'vitest';
 import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
 import { renderApp } from './renderApp';
 
+// Keep the separate fact-review read local, just like the workspace metadata read.
+vi.mock('../../src/features/world/edit-world-entries.api', () => ({
+  readWorldEntry: async () => details,
+}));
+
 vi.mock('../../src/shared/components/ManuscriptEditor', () => ({
   ManuscriptEditor: ({
     value,
@@ -108,9 +113,9 @@ const details = {
 };
 
 /**
- * Covers the behavior where the app opens a world entry as a document tab and keeps context read-only.
+ * Covers the behavior where the app opens world notes in a document tab and keeps metadata separate from guarded fact review.
  */
-it('opens a world entry as a document tab and keeps context read-only', async () => {
+it('opens world notes in a document tab and keeps metadata separate from guarded fact review', async () => {
   const onReadWorldEntry = vi.fn().mockResolvedValue(details);
   const onOpenWorldEntryDocument = vi.fn();
 
@@ -182,7 +187,10 @@ it('opens a world entry as a document tab and keeps context read-only', async ()
   expect(await screen.findByText('Bell listener.')).toBeInTheDocument();
   expect(screen.queryByText('Document preview')).not.toBeInTheDocument();
   expect(screen.queryByText(/aliases/i)).not.toBeInTheDocument();
-  expect(screen.queryByText(/facts/i)).not.toBeInTheDocument();
+  expect(await screen.findByRole('region', {name:'World fact review'})).toBeInTheDocument();
+  expect(await screen.findByText('role: listener')).toBeInTheDocument();
+  // This historical response has no disk version. The proposal must remain disabled.
+  expect(screen.getByRole('button', {name: 'Propose fact'})).toBeDisabled();
   expect(screen.queryByLabelText('Category')).not.toBeInTheDocument();
   expect(screen.queryByLabelText('Status')).not.toBeInTheDocument();
   expect(screen.queryByText('Ask AI to propose edits')).not.toBeInTheDocument();

@@ -44,3 +44,24 @@ pub struct EntityLinksResponse {
     pub links: Vec<EntityLink>,
     pub workspace: ProjectWorkspace,
 }
+
+/// An author choice binds one saved quotation to the editor's exact disk snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BindEntityLinkRequest {
+    #[serde(flatten)]
+    pub link: CreateEntityLinkRequest,
+    pub expected_disk_version: String,
+    /// Resolve one previously ambiguous binding even when its chosen occurrence moved.
+    #[serde(default)]
+    pub replace_link_id: Option<String>,
+}
+
+/// A link changes metadata only. The editor rebases its version without changing the draft.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BoundEntityLinks {
+    pub links: Vec<EntityLink>,
+    pub workspace: ProjectWorkspace,
+    pub story_id: String,
+    pub document_id: String,
+    pub disk_version: String,
+}

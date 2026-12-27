@@ -1,0 +1,87 @@
+/** Shared author controls for timeline research and a deliberately dated scene. */
+import type { ScenePolicy } from './story-memory.types';
+
+/** Only a complete, explicit year may restrict an approved request. */
+function validScene(policy: ScenePolicy) {
+  return (
+    policy.mode === 'research' ||
+    (typeof policy.cutoff === 'number' &&
+      Number.isInteger(policy.cutoff) &&
+      policy.cutoff >= -2147483648 &&
+      policy.cutoff <= 2147483647)
+  );
+}
+
+/** Stage year and viewpoint together so typing a year never submits a partial cutoff. */
+export function ScenePolicyFields({
+  value,
+  viewpoints = [],
+  onChange,
+  onApply,
+  dirty,
+}: {
+  value: ScenePolicy;
+  viewpoints?: Array<{ id: string; name: string }>;
+  onChange: (next: ScenePolicy) => void;
+  onApply: () => void;
+  dirty: boolean;
+}) {
+  return (
+    <div className="story-memory-scene">
+      <label className="field">
+        Evidence mode
+        <select
+          aria-label="Evidence mode"
+          value={value.mode}
+          onChange={(event) =>
+            onChange({ mode: event.target.value === 'scene' ? 'scene' : 'research' })
+          }
+        >
+          <option value="research">Author research</option>
+          <option value="scene">Scene-aware</option>
+        </select>
+      </label>
+      {value.mode === 'scene' && (
+        <>
+          <label className="field">
+            Scene year
+            <input
+              type="number"
+              aria-label="Scene year"
+              step="1"
+              value={value.cutoff ?? ''}
+              onChange={(event) =>
+                onChange({
+                  ...value,
+                  cutoff: event.target.value === '' ? null : event.target.valueAsNumber,
+                })
+              }
+            />
+          </label>
+          <label className="field">
+            Viewpoint
+            <select
+              aria-label="Viewpoint"
+              value={value.viewpoint_id ?? ''}
+              onChange={(event) => onChange({ ...value, viewpoint_id: event.target.value || null })}
+            >
+              <option value="">Unknown viewpoint</option>
+              {viewpoints.map((point) => (
+                <option key={point.id} value={point.id}>
+                  {point.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p>Character knowledge is unknown. A date alone cannot establish what someone knows.</p>
+          {!validScene(value) && <p role="status">Enter a whole year for this scene.</p>}
+        </>
+      )}
+      {dirty && (
+        <button className="btn-ghost" type="button" onClick={onApply} disabled={!validScene(value)}>
+          {value.mode === 'scene' ? 'Apply scene' : 'Apply research mode'}
+        </button>
+      )}
+    </div>
+  );
+}

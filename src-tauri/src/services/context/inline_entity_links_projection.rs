@@ -17,6 +17,7 @@ pub struct InlineEntityLinkProjection {
 pub fn project_inline_entity_links(links: &[EntityLink]) -> Vec<InlineEntityLinkProjection> {
     links
         .iter()
+        .filter(|link| link.status == "verified")
         .map(|link| InlineEntityLinkProjection {
             link_id: link.id.clone(),
             entry_id: link.entry_id.clone(),

@@ -3,6 +3,8 @@
  * and store state into author-facing controls.
  */
 import * as React from 'react';
+import { ScenePolicyFields } from './scene-policy';
+import type { EvidenceAnchor, ScenePolicy } from './story-memory.types';
 
 import { Icon } from '../../app/storywriter-ui/icons';
 import { shortcutLabel } from '../../shared/platformShortcuts';
@@ -17,6 +19,7 @@ import {
 import type {
   ProjectSearchFilters,
   ProjectSearchResult,
+  ProjectSearchResponse,
   SearchContentType,
   SearchFilterOption,
   SearchLoadedDocument,
@@ -29,6 +32,9 @@ interface ProjectSearchPanelProps {
   projectPath: string;
   loadedDocuments: SearchLoadedDocument[];
   onOpenResult: (result: ProjectSearchResult) => void;
+  onOpenCitation?: (anchor: EvidenceAnchor) => void;
+  currentStoryId?: string | null;
+  viewpoints?: Array<{ id: string; name: string }>;
 }
 
 /**
@@ -37,16 +43,32 @@ interface ProjectSearchPanelProps {
 const CONTENT_FILTERS: Array<{ id: SearchContentType; label: string }> = [
   { id: 'manuscript', label: 'Manuscripts' },
   { id: 'world_entry', label: 'World entries' },
+  { id: 'world_fact', label: 'Facts' },
+  { id: 'timeline_event', label: 'Timeline' },
 ];
 
 /**
  * Renders or coordinates Project Search Panel for the Project search UI flow.
  */
-export function ProjectSearchPanel({
+export function ProjectSearchPanel(props: ProjectSearchPanelProps) {
+  // Never expose a previous project's terms, source names or pending results after a switch.
+  return <ProjectSearchSession key={props.projectPath} {...props} />;
+}
+
+/** Keep pending requests and filters isolated to one open project. */
+function ProjectSearchSession({
   projectPath,
   loadedDocuments,
   onOpenResult,
+  onOpenCitation,
+  currentStoryId,
+  viewpoints,
 }: ProjectSearchPanelProps) {
+  const [page, setPage] = React.useState(1);
+  const [refresh, setRefresh] = React.useState(0);
+  const [temporal, setTemporal] = React.useState<ScenePolicy>({ mode: 'research' });
+  const [pendingPolicy, setPendingPolicy] = React.useState<ScenePolicy | null>(null);
+  const pageSize = 20;
   const [query, setQuery] = React.useState('');
   const [filters, setFilters] = React.useState<ProjectSearchFilters>(() =>
     emptyProjectSearchFilters(),
@@ -56,16 +78,42 @@ export function ProjectSearchPanel({
     categories: SearchFilterOption[];
     statuses: SearchFilterOption[];
   }>({ stories: [], categories: [], statuses: [] });
-  const [results, setResults] = React.useState<ProjectSearchResult[]>([]);
-  const [loading, setLoading] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const searchRequestId = React.useRef(0);
+  const [filterError, setFilterError] = React.useState<string | null>(null);
+  // Only render results for the exact inputs that produced them, including overlays and refresh.
+  const request = React.useMemo(
+    () => ({
+      projectPath,
+      refresh,
+      input: {
+        query: query.trim(),
+        filters,
+        loadedDocuments,
+        limit: pageSize,
+        page,
+        currentStoryId,
+        temporal,
+      },
+    }),
+    [projectPath, refresh, query, filters, loadedDocuments, page, currentStoryId, temporal],
+  );
+  const [completed, setCompleted] = React.useState<{
+    request: typeof request;
+    response?: ProjectSearchResponse;
+    error?: string;
+  }>();
+  const current = completed?.request === request ? completed : null;
+  const results = current?.response?.results ?? [];
+  const total = current?.response?.total ?? current?.response?.resultCount ?? 0;
+  const coverage = current?.response?.coverage;
+  const loading = !!query.trim() && !current;
+  const error = current?.error ?? filterError;
 
   React.useEffect(() => {
     let cancelled = false;
     void loadProjectSearchFilters(projectPath)
       .then((options) => {
         if (!cancelled) {
+          setFilterError(null);
           setFilterOptions({
             stories: options.stories,
             categories: options.categories,
@@ -75,7 +123,7 @@ export function ProjectSearchPanel({
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setError(
+          setFilterError(
             formatRecoverableError({
               error: err,
               fallbackMessage: 'Could not load search filters.',
@@ -87,60 +135,42 @@ export function ProjectSearchPanel({
     return () => {
       cancelled = true;
     };
-  }, [projectPath]);
+  }, [projectPath, refresh]);
 
   React.useEffect(() => {
     let cancelled = false;
-    const requestId = searchRequestId.current + 1;
-    searchRequestId.current = requestId;
-    const trimmedQuery = query.trim();
-    if (!trimmedQuery) {
-      return () => {
-        cancelled = true;
-      };
-    }
-
+    if (!request.input.query) return;
     const timer = window.setTimeout(() => {
-      if (!cancelled) {
-        setLoading(true);
-        setError(null);
-      }
-      void searchProject(projectPath, {
-        query: trimmedQuery,
-        filters,
-        loadedDocuments,
-        limit: 80,
-      })
+      void searchProject(request.projectPath, request.input)
         .then((response) => {
-          if (!cancelled && searchRequestId.current === requestId) {
-            setResults(response.results);
-            setError(null);
+          if (cancelled) return;
+          const count = response.total ?? response.resultCount;
+          // A refreshed or edited corpus may have fewer pages.
+          if (request.input.page > 1 && (request.input.page - 1) * pageSize >= count) {
+            setPage(1);
+            return;
           }
+          setCompleted({ request, response });
         })
         .catch((err: unknown) => {
-          if (!cancelled && searchRequestId.current === requestId) {
-            setResults([]);
-            setError(
-              formatRecoverableError({
+          if (!cancelled)
+            setCompleted({
+              request,
+              error: formatRecoverableError({
                 error: err,
                 fallbackMessage: 'Search failed.',
                 fallbackRecovery: [
                   'Try a shorter query or reopen the project if the folder moved.',
                 ],
               }),
-            );
-          }
-        })
-        .finally(() => {
-          if (!cancelled && searchRequestId.current === requestId) setLoading(false);
+            });
         });
     }, 160);
-
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [filters, loadedDocuments, projectPath, query]);
+  }, [request]);
 
   const updateArrayFilter = (key: keyof ProjectSearchFilters, value: string, exclusive = false) => {
     prepareFilterChange();
@@ -162,8 +192,8 @@ export function ProjectSearchPanel({
       return {
         ...current,
         contentTypes: [value],
-        storyIds: value === 'world_entry' ? [] : current.storyIds,
-        categoryIds: value === 'manuscript' ? [] : current.categoryIds,
+        storyIds: value === 'manuscript' ? current.storyIds : [],
+        categoryIds: value === 'world_entry' || value === 'world_fact' ? current.categoryIds : [],
       };
     });
   };
@@ -189,7 +219,10 @@ export function ProjectSearchPanel({
       const selected = current.categoryIds.includes(id);
       return {
         ...current,
-        contentTypes: selected ? current.contentTypes : ['world_entry'],
+        contentTypes:
+          selected || current.contentTypes.includes('world_fact')
+            ? current.contentTypes
+            : ['world_entry'],
         storyIds: selected ? current.storyIds : [],
         categoryIds: selected
           ? current.categoryIds.filter((candidate) => candidate !== id)
@@ -199,12 +232,8 @@ export function ProjectSearchPanel({
   };
 
   const updateQuery = (value: string) => {
+    setPage(1);
     setQuery(value);
-    if (!value.trim()) {
-      setResults([]);
-      setLoading(false);
-      setError(null);
-    }
   };
 
   const activeFilterCount =
@@ -215,11 +244,7 @@ export function ProjectSearchPanel({
   const emptySearch = workspaceEmptyState('search');
 
   const prepareFilterChange = () => {
-    if (query.trim()) {
-      setResults([]);
-      setLoading(true);
-      setError(null);
-    }
+    setPage(1);
   };
 
   const clearFilters = () => {
@@ -232,7 +257,17 @@ export function ProjectSearchPanel({
       <div className="mode-panel project-search-panel">
         <div className="mode-head">
           <h3>Search</h3>
-          <span className="mode-sub">manuscripts and world entries</span>
+          <span className="mode-sub">local passage lookup</span>
+          <button
+            className="chip"
+            type="button"
+            onClick={() => {
+              setPage(1);
+              setRefresh((value) => value + 1);
+            }}
+          >
+            Refresh search
+          </button>
         </div>
 
         <div className="search-bar">
@@ -271,6 +306,19 @@ export function ProjectSearchPanel({
           )}
         </div>
 
+        <ScenePolicyFields
+          value={pendingPolicy ?? temporal}
+          dirty={!!pendingPolicy}
+          viewpoints={viewpoints}
+          onChange={setPendingPolicy}
+          onApply={() => {
+            if (pendingPolicy) {
+              setPage(1);
+              setTemporal(pendingPolicy);
+              setPendingPolicy(null);
+            }
+          }}
+        />
         <FilterGroup
           label="Stories"
           values={filterOptions.stories}
@@ -291,15 +339,54 @@ export function ProjectSearchPanel({
         />
 
         <div className="results">
-          <div className="results-head">
+          <div className="results-head" role="status" aria-live="polite">
             {loading
               ? 'Searching...'
               : query.trim()
-                ? `${results.length} result${results.length === 1 ? '' : 's'}`
+                ? results.length + ' of ' + total + ' matches · Page ' + page
                 : 'Type to search'}
           </div>
 
-          {error && <div className="search-message error">{error}</div>}
+          {error && (
+            <div className="search-message error" role="alert">
+              {error}
+            </div>
+          )}
+          {pendingPolicy && (
+            <div className="search-message" role="status">
+              Apply the new evidence mode to update results.
+            </div>
+          )}
+          {coverage && (
+            <div className="search-message">
+              <span>{coverage.searched} sources searched</span>
+              {!!coverage.failed.length && (
+                <div role="status">
+                  Incomplete search. Could not read {coverage.failed.join(', ')}.
+                </div>
+              )}
+            </div>
+          )}
+          {total > pageSize && (
+            <div className="filter-row search-filter-row">
+              <button
+                type="button"
+                className="chip"
+                disabled={page <= 1}
+                onClick={() => setPage(page - 1)}
+              >
+                Previous page
+              </button>
+              <button
+                type="button"
+                className="chip"
+                disabled={page * pageSize >= total}
+                onClick={() => setPage(page + 1)}
+              >
+                Next page
+              </button>
+            </div>
+          )}
           {!error &&
             !loading &&
             !query.trim() &&
@@ -311,7 +398,11 @@ export function ProjectSearchPanel({
               </div>
             )}
           {!error && !loading && query.trim() && results.length === 0 && (
-            <div className="search-message">No matching manuscripts or world entries.</div>
+            <div className="search-message">
+              {coverage?.failed.length
+                ? 'No matches in readable sources.'
+                : 'No matching passages.'}
+            </div>
           )}
 
           {results.map((result) => (
@@ -319,23 +410,40 @@ export function ProjectSearchPanel({
               key={result.id}
               type="button"
               className="result search-result"
-              onClick={() => onOpenResult(result)}
+              disabled={!!pendingPolicy || (!!result.anchor && !onOpenCitation)}
+              onClick={() =>
+                result.anchor ? onOpenCitation?.(result.anchor) : onOpenResult(result)
+              }
             >
               <div className="result-head search-result-head">
                 <span className={'result-kind kind-' + result.targetType}>
                   <Icon name={result.targetType === 'manuscript' ? 'doc' : 'scroll'} size={10} />
-                  {result.targetType === 'manuscript' ? 'Manuscript' : 'World'}
+                  {
+                    {
+                      manuscript: 'Manuscript',
+                      world_entry: 'World',
+                      world_fact: 'Fact',
+                      timeline_event: 'Event',
+                    }[result.targetType]
+                  }
                 </span>
                 <span className="search-result-title">{result.title}</span>
               </div>
               <div className="search-result-meta">
                 <span>{result.sourceLabel}</span>
+                {result.anchor && (
+                  <span title="Character range">
+                    {result.anchor.start}–{result.anchor.end}
+                  </span>
+                )}
                 {result.line && <span>Ln {result.line}</span>}
                 <span>{Math.round(result.score)}</span>
               </div>
-              <div className="result-snippet">{highlightSnippet(result.snippet, query)}</div>
+              <div className="result-snippet">
+                {highlightSnippet(result.snippet, result.anchor?.quote ?? query, result.anchor)}
+              </div>
               <div className="result-note">
-                {result.status ? result.status : 'available'}
+                {result.reason || result.status || 'available'}
                 {result.isOpenEditorVersion ? ' · open editor version' : ''}
               </div>
             </button>
@@ -365,7 +473,7 @@ function FilterGroup({
   return (
     <div className="filter-row search-filter-row">
       <span className="filter-label">{label}</span>
-      {values.slice(0, 8).map((option) => (
+      {values.map((option) => (
         <button
           key={option.id}
           type="button"
@@ -383,19 +491,27 @@ function FilterGroup({
 /**
  * Renders or coordinates highlight Snippet for the Project search UI flow.
  */
-function highlightSnippet(snippet: string, query: string) {
-  const normalizedQuery = query.trim().toLowerCase();
-  if (!normalizedQuery) return snippet;
-
-  const normalizedSnippet = snippet.toLowerCase();
-  const index = normalizedSnippet.indexOf(normalizedQuery);
+function highlightSnippet(snippet: string, query: string, anchor?: EvidenceAnchor) {
+  // A passage can contain the term several times. Its verified neighbors identify the selected hit.
+  if (anchor && snippet.indexOf(anchor.quote) !== snippet.lastIndexOf(anchor.quote)) {
+    return (
+      <>
+        {anchor.before}
+        <mark>{anchor.quote}</mark>
+        {anchor.after}
+      </>
+    );
+  }
+  // Slice the original string. Lowercasing a full copy can shift indices after characters such as İ.
+  if (!query) return snippet;
+  const index = snippet.indexOf(query);
   if (index < 0) return snippet;
 
   return (
     <>
       {snippet.slice(0, index)}
-      <mark>{snippet.slice(index, index + normalizedQuery.length)}</mark>
-      {snippet.slice(index + normalizedQuery.length)}
+      <mark>{snippet.slice(index, index + query.length)}</mark>
+      {snippet.slice(index + query.length)}
     </>
   );
 }

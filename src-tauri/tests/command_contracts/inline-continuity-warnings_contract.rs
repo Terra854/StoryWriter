@@ -42,5 +42,6 @@ fn issue(
         suggested_action: Some("Review the marked passage.".to_string()),
         suggested_edit: None,
         status: status.to_string(),
+        ..Default::default()
     }
 }

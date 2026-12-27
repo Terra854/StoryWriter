@@ -6,13 +6,14 @@ import type { ContinuityIssue } from '../continuity/continuity-audit.types';
 import type { AssistantActiveDocumentInput } from '../ai/assistant-chat.types';
 import type {
   ProjectWorkspace,
+  WorkspaceEntityLink,
   WorkspaceTimelineEvent,
   WorkspaceWorldCategory,
   WorkspaceWorldEntry,
 } from '../workspace/projectWorkspace.types';
 import type { ContextBudgetAwarenessResult } from './context-budget-awareness.types';
 import type { PinContextCandidate } from './pin-context-entries.types';
-import { buildInlineEntityLinks } from './inline-entity-links.store';
+import { buildInlineEntityLinks, resolveEntityMentions } from './inline-entity-links.store';
 import type {
   DerivedContextPanelItem,
   DerivedContextPanelModel,
@@ -25,7 +26,7 @@ import type {
  */
 interface BuildContextPanelModelInput {
   workspace: ProjectWorkspace | null;
-  activeDocument?: AssistantActiveDocumentInput | null;
+  activeDocument?: (AssistantActiveDocumentInput & { entity_links?: WorkspaceEntityLink[] }) | null;
   activeDocumentTitle?: string | null;
   activeDocumentContent?: string | null;
   documentDirty?: boolean;
@@ -139,7 +140,12 @@ function buildManuscriptContextModel(
   const title =
     input.activeDocumentTitle || document.title || workspaceDocument?.title || 'Document';
   const mentionItems = uniqueMentionItems(
-    buildInlineEntityLinks(content, worldEntries, document.document_id),
+    buildInlineEntityLinks(
+      content,
+      worldEntries,
+      document.document_id,
+      document.entity_links ?? workspaceDocument?.entity_links ?? [],
+    ),
     worldEntries,
     categories,
   );
@@ -378,16 +384,10 @@ function relatedEntryItems(
   entries: WorkspaceWorldEntry[],
   categories: WorkspaceWorldCategory[],
 ): DerivedContextPanelItem[] {
-  const text =
-    `${entry.name} ${entry.aliases?.join(' ') || ''} ${entry.summary || ''}`.toLocaleLowerCase();
+  const text = [entry.name, ...(entry.aliases ?? []), entry.summary].join(' ');
+  const mentions = new Set(resolveEntityMentions(text, entries).map((mention) => mention.entryId));
   return entries
-    .filter((candidate) => candidate.id !== entry.id)
-    .filter((candidate) => {
-      const labels = [candidate.name, ...(candidate.aliases || [])]
-        .filter(Boolean)
-        .map((label) => label.toLocaleLowerCase());
-      return labels.some((label) => label && text.includes(label));
-    })
+    .filter((candidate) => candidate.id !== entry.id && mentions.has(candidate.id))
     .slice(0, 6)
     .map((candidate) => entryPanelItem(candidate, categories));
 }
@@ -401,7 +401,11 @@ function worldEntryUsageItems(
 ): DerivedContextPanelItem[] {
   const documents = workspace?.documents ?? [];
   return documents
-    .filter((document) => (document.entity_links || []).some((link) => link.entry_id === entry.id))
+    .filter((document) =>
+      (document.entity_links || []).some(
+        (link) => link.status === 'verified' && link.entry_id === entry.id,
+      ),
+    )
     .slice(0, 8)
     .map((document) => ({
       id: `${document.story_id}:${document.id}`,
@@ -487,7 +491,7 @@ function contextCandidatePanelItems(
       icon: entry ? 'pin-outline' : 'sparkles',
       entryId: candidate.id,
       selected: candidate.inclusion === 'guaranteed',
-      actionLabel: candidate.source === 'automatic' ? 'Dismiss' : 'Unpin context',
+      actionLabel: candidate.source === 'automatic' ? 'Hide suggestion' : 'Unpin context',
     };
   });
 }

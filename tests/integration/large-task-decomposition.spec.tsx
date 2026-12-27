@@ -3,17 +3,24 @@
  * document the expected user flow and component collaboration.
  */
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { verifiedContinuity } from '../fixtures/verified-continuity';
 
 import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
 import fixture from '../fixtures/large-task-decomposition.json';
 import { renderApp } from './renderApp';
 
+afterEach(() => vi.restoreAllMocks());
+
 /**
  * Covers the behavior where the app routes a decomposition-enabled profile through decomposed continuity audit traces.
  */
 it('routes a decomposition-enabled profile through decomposed continuity audit traces', async () => {
-  const onRunContinuityAudit = vi.fn().mockResolvedValue(fixture.decomposedAuditResponse);
+  const { finding, bridge } = verifiedContinuity(fixture.workspace, fixture.activeDocument);
+  const issue = { ...fixture.decomposedAuditResponse.issues[0], ...finding };
+  const onRunContinuityAudit = vi
+    .fn()
+    .mockResolvedValue({ ...fixture.decomposedAuditResponse, issues: [issue] });
   const onUpdateContinuityIssueState = vi.fn().mockResolvedValue({});
   const { container } = renderApp(
     <StoryWriterWorkspace
@@ -59,11 +66,25 @@ it('routes a decomposition-enabled profile through decomposed continuity audit t
   await waitFor(() =>
     expect(onUpdateContinuityIssueState).toHaveBeenCalledWith(
       fixture.activeDocument.document_id,
-      fixture.decomposedAuditResponse.issues[0],
+      issue,
       'resolved',
+      [
+        expect.objectContaining({
+          storyId: fixture.activeDocument.story_id,
+          documentId: fixture.activeDocument.document_id,
+          content: fixture.activeDocument.content,
+        }),
+      ],
     ),
   );
-  expect(within(panel).getByText('1 hidden')).toBeInTheDocument();
+  expect(bridge).toHaveBeenCalledWith('validate_story_evidence', {
+    request: expect.objectContaining({
+      project_path: fixture.workspace.root_path,
+      anchors: finding.evidence,
+      dependencies: finding.dependencies,
+    }),
+  });
+  expect(await within(panel).findByText('1 hidden')).toBeInTheDocument();
   expect(
     within(panel).getByText(
       'Resolved, ignored, or planned findings are hidden from active warnings.',
@@ -102,4 +123,35 @@ it('keeps decomposition-disabled profiles on the direct continuity audit route',
       'Prepared 1 worldbuilding catalog item(s) and 0 loaded context item(s).',
     ),
   ).not.toBeInTheDocument();
+});
+
+/** A supporting note may change without touching the active editor or its visible quotes. */
+it('rechecks an external supporting note before recording a decomposed decision', async () => {
+  const { finding, changeNote } = verifiedContinuity(fixture.workspace, fixture.activeDocument);
+  const issue = { ...fixture.decomposedAuditResponse.issues[0], ...finding };
+  const onUpdateContinuityIssueState = vi.fn();
+  renderApp(
+    <StoryWriterWorkspace
+      project={fixture.project}
+      workspace={fixture.workspace}
+      activeDocument={fixture.activeDocument}
+      documentTitle={fixture.activeDocument.title}
+      documentContent={fixture.activeDocument.content}
+      modelProfiles={[fixture.profiles.decomposed]}
+      activeModelProfileId={fixture.profiles.decomposed.id}
+      onRunContinuityAudit={async () => ({ ...fixture.decomposedAuditResponse, issues: [issue] })}
+      onUpdateContinuityIssueState={onUpdateContinuityIssueState}
+    />,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Continuity' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Run audit' }));
+  const resolve = await screen.findByRole('button', { name: 'Resolve' });
+  expect(resolve).toBeEnabled();
+  changeNote();
+  fireEvent.click(resolve);
+  expect(
+    await screen.findByText(/Evidence changed. Run the audit again before acting/),
+  ).toBeInTheDocument();
+  expect(resolve).toBeDisabled();
+  expect(onUpdateContinuityIssueState).not.toHaveBeenCalled();
 });

@@ -1,5 +1,6 @@
 /** Coordinates one window's local AI previews and the exact requests they authorize. */
 import { invokeCommand } from '../../shared/api/tauriClient';
+import type { ScenePolicy, SourceExcerpt, SourceKey } from '../search/story-memory.types';
 import type { OpenDocumentTab } from '../editor/multiple-document-tabs.types';
 
 /** UI workflows share disclosure and approval even though their wire requests differ. */
@@ -24,6 +25,11 @@ interface Execution {
 
 /** Source summaries stay local until their scope is approved. */
 interface Source {
+  source?: SourceKey;
+  story_name?: string | null;
+  story_id?: string | null;
+  status?: string;
+  pinned?: boolean;
   document_id: string;
   title: string;
   reason: string;
@@ -37,6 +43,7 @@ interface Preview {
   model: string;
   context_limit: number;
   settings: Record<string, string | number | boolean | null>;
+  evidence?: SourceExcerpt[];
   included: Source[];
   omitted: Source[];
   budget: {
@@ -52,7 +59,11 @@ interface Preview {
 
 /** Replacing scope always creates a new preview and revision. */
 export interface AiScope {
-  mode: 'active' | 'selected' | 'project';
+  mode: 'active' | 'story' | 'selected' | 'project';
+  source_keys: SourceKey[];
+  pinned_sources: SourceKey[];
+  excluded_sources: SourceKey[];
+  temporal: ScenePolicy;
   document_ids: string[];
   revision: number;
 }
@@ -82,6 +93,7 @@ interface Review {
   selectedRoute?: string;
   projectPath: string;
   targetId: string;
+  targetStoryId: string;
   scope: AiScope;
   expiresAt: number;
   preview?: Preview;
@@ -100,6 +112,10 @@ interface Pending {
   id: string;
   selectedRoute?: string;
   binding: AiApproval;
+  /** Renderer-only siblings. Rebuild the scoped wire request from these on every renewal. */
+  overlays: DraftSnapshot[];
+  /** Approval may precede native listener registration. Until invoke starts, edits revoke it. */
+  awaitingDispatch?: Review;
   input: WireRequest;
   workflow: AiWorkflow;
   command: string;
@@ -188,12 +204,105 @@ async function listenForOperation(handler: (event: AiOperationEvent) => void) {
   return listen<AiOperationEvent>('storywriter://ai-operation', (event) => handler(event.payload));
 }
 
+/** Stable tuple encoding avoids collisions between same-ID stories, fields and projects. */
+export function sourceIdentity(source: SourceKey) {
+  return JSON.stringify([source.project_id, source.kind, source.story_id, source.document_id]);
+}
+
+/** Ignore operation UUIDs, list ordering and renewal counters when comparing interpretations. */
+function interpretation(scope: AiScope) {
+  const sorted = (keys: SourceKey[]) => keys.map(sourceIdentity).sort();
+  const { mode, cutoff, viewpoint_id } = scope.temporal;
+  return JSON.stringify([
+    scope.mode,
+    sorted(scope.source_keys),
+    sorted(scope.pinned_sources),
+    sorted(scope.excluded_sources),
+    [...scope.document_ids].sort(),
+    mode,
+    cutoff ?? null,
+    viewpoint_id ?? null,
+  ]);
+}
+
+/** A note, its facts and two same-slug chapters grant separate permissions. */
+function matchesDraft(key: SourceKey, draft: DraftSnapshot) {
+  if (key.document_id !== draft.document_id) return false;
+  return draft.story_id === 'world-entry'
+    ? key.kind === 'world_entry'
+    : key.kind === 'manuscript' && key.story_id === draft.story_id;
+}
+
+/** Keep hidden draft bodies out of IPC. Rust independently resolves and authorizes the catalog. */
+function permittedOverlays(overlays: DraftSnapshot[], input: WireRequest, scope: AiScope) {
+  return overlays.filter((draft) => {
+    if (draft.story_id === input.story_id && draft.document_id === input.document_id) return false;
+    if (scope.excluded_sources.some((key) => matchesDraft(key, draft))) return false;
+    if (scope.mode === 'project') return true;
+    if (scope.mode === 'story')
+      return input.story_id !== 'world-entry' && draft.story_id === input.story_id;
+    if (scope.mode !== 'selected') return false;
+    return (
+      scope.source_keys.some((key) => matchesDraft(key, draft)) ||
+      scope.document_ids.includes(draft.document_id)
+    );
+  });
+}
+
+/** Re-read the latest tab projection, including intentionally empty titles and bodies. */
+function draftFromTab(tab: OpenDocumentTab): DraftSnapshot {
+  return {
+    story_id: tab.kind === 'worldEntry' ? 'world-entry' : (tab.storyId ?? ''),
+    document_id: (tab.kind === 'worldEntry' ? tab.entryId : tab.documentId) ?? '',
+    title: tab.title,
+    content: tab.content,
+    word_count: tab.wordCount,
+    scene_count: tab.sceneCount,
+  };
+}
+
+/** An authorized source switching between a saved body and an open editor also needs new approval. */
+function changedOverlays(task: Pending, review: Review) {
+  const known =
+    review.preview?.included.flatMap((item) => (item.source ? [item.source] : [])) ?? [];
+  const visible = (draft: DraftSnapshot) =>
+    !known.length || known.some((key) => matchesDraft(key, draft));
+  const previous = (task.input.loaded_context_documents ?? []).filter(visible);
+  const current = permittedOverlays(task.overlays, task.input, review.scope).filter(visible);
+  return (
+    previous.length !== current.length ||
+    previous.some(
+      (old) =>
+        !current.some(
+          (next) =>
+            old.story_id === next.story_id &&
+            old.document_id === next.document_id &&
+            old.content === next.content &&
+            old.title === next.title,
+        ),
+    )
+  );
+}
+
 /** A session owns one modal and independent dispatches for each open target. */
 export class AiOperationSession {
   readonly id = window.crypto.randomUUID();
   private readonly pending = new Map<string, Pending>();
   private readonly listeners = new Set<() => void>();
   private review: Review | null = null;
+  private interpretations = new Map<string, string>();
+  private readonly interpretationListeners = new Set<() => void>();
+
+  /** Keep snapshots referentially stable until an approved interpretation changes. */
+  interpretationSnapshot = (): ReadonlyMap<string, string> => this.interpretations;
+
+  /** Notify the shell separately from token progress and temporary previews. */
+  interpretationSubscribe = (listener: () => void) => {
+    this.interpretationListeners.add(listener);
+    return () => {
+      this.interpretationListeners.delete(listener);
+    };
+  };
   private progress = new Map<string, AiProgress>();
 
   /** Subscribe to progress independently of modal state, with no per-token live announcement. */
@@ -250,22 +359,37 @@ export class AiOperationSession {
         workflow,
         command,
         input,
+        overlays: input.loaded_context_documents ?? [],
         resolve: (value) => resolve(value as T),
         reject,
       };
       this.pending.set(binding.key, task);
-      void this.prepare(task, { mode: 'active', document_ids: [], revision: 1 });
+      void this.prepare(task, {
+        mode: 'active',
+        source_keys: [],
+        pinned_sources: [],
+        excluded_sources: [],
+        temporal: { mode: 'research' },
+        document_ids: [],
+        revision: 1,
+      });
     });
   }
 
   /** Late planning replies cannot replace a renewed preview or a different tab's approval. */
   private async prepare(task: Pending, scope: AiScope) {
     const id = task.id;
+    // Never mutate a previously reviewed payload. A scope change creates a new local snapshot.
+    task.input = {
+      ...task.input,
+      loaded_context_documents: permittedOverlays(task.overlays, task.input, scope),
+    };
     const base = {
       id,
       selectedRoute: task.selectedRoute,
       projectPath: task.input.project_path,
       targetId: task.input.document_id,
+      targetStoryId: task.input.story_id,
       scope,
       expiresAt: 0,
     };
@@ -337,7 +461,13 @@ export class AiOperationSession {
     )
       return;
     const execution = { ...review.preview.execution, route };
+    task.awaitingDispatch = review;
     const key = task.binding.key;
+    const signature = interpretation(review.scope);
+    if (this.interpretations.get(key) !== signature) {
+      this.interpretations = new Map(this.interpretations).set(key, signature);
+      this.interpretationListeners.forEach((listener) => listener());
+    }
     this.show(null);
     this.publish(key, {
       operationId: id,
@@ -359,6 +489,7 @@ export class AiOperationSession {
         if (next !== current) this.publish(key, next);
       });
       if (this.find(id) !== task) return;
+      task.awaitingDispatch = undefined;
       const result = await invokeCommand(task.command, { request: task.input, execution });
       if (this.find(id) !== task) return;
       const terminal = this.progress.get(key)?.terminal;
@@ -389,7 +520,9 @@ export class AiOperationSession {
     this.pending.delete(task.binding.key);
     if (reviewing) this.show(null);
     if (this.progress.has(task.binding.key)) this.publish(task.binding.key);
-    task.reject(reviewing ? new AiPreviewCancelled() : new AiOperationStopped());
+    task.reject(
+      reviewing || task.awaitingDispatch ? new AiPreviewCancelled() : new AiOperationStopped(),
+    );
     return invokeCommand<string>('cancel_ai_operation', { operationId: id }).catch(
       () => 'unconfirmed',
     );
@@ -407,25 +540,26 @@ export class AiOperationSession {
         this.cancel(task.id);
         continue;
       }
-      if (this.review?.id !== task.id) continue;
-      const sources = [task.input.loaded_document, ...(task.input.loaded_context_documents ?? [])];
-      const changed = sources.some((source) => {
-        if (!source) return false;
-        const current = tabs.find(
-          (candidate) =>
-            (candidate.documentId ?? candidate.entryId) === source.document_id &&
-            (candidate.kind === 'worldEntry' ? 'world-entry' : candidate.storyId) ===
-              source.story_id,
-        );
-        return !current || source.content !== current.content || source.title !== current.title;
-      });
-      if (changed) this.cancel(task.id);
+      task.overlays = tabs.filter((candidate) => candidate !== tab).map(draftFromTab);
+      const review = this.review?.id === task.id ? this.review : task.awaitingDispatch;
+      if (!review) continue;
+      const target = task.input.loaded_document;
+      if (
+        (target && (target.content !== tab.content || target.title !== tab.title)) ||
+        changedOverlays(task, review)
+      ) {
+        void this.cancel(task.id);
+      }
     }
   }
 
   /** Never carry an approval into a new project or window. */
   dispose() {
     for (const task of this.pending.values()) this.cancel(task.id);
+    if (this.interpretations.size) {
+      this.interpretations = new Map();
+      this.interpretationListeners.forEach((listener) => listener());
+    }
   }
 }
 

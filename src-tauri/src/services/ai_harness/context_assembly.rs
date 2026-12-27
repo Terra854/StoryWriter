@@ -14,7 +14,7 @@ use crate::models::project_workspace::{ProjectDocumentContent, ProjectWorkspace}
 use crate::models::world_entry::WorldEntry;
 use crate::models::world_store_edit_world_entries::ReadWorldEntryRequest;
 use crate::services::context::automatic_suggestions_projection::{
-    project_automatic_context_entries, suggestion_candidates,
+    project_linked_context_entries, suggestion_candidates,
 };
 use crate::services::context::pin_context_entries_projection::{
     merge_context_entry_candidates, project_pinned_context_entries,
@@ -90,7 +90,7 @@ pub fn assemble_assistant_context(
     // Filter before relevance ranking so excluded sources cannot affect the prompt.
     entries.retain(|entry| super::disclosure::permits("world-entry", &entry.id));
     let context_candidates =
-        resolve_context_candidates(root, request, &entries, &document.content, question)?;
+        resolve_context_candidates(root, request, &entries, &document, question)?;
     let (context_plan, context_candidates) =
         build_context_plan(&document, &context_candidates, context_limit, workflow);
     let active_uses_loaded_document = request.loaded_document.as_ref().is_some_and(|loaded| {
@@ -100,7 +100,9 @@ pub fn assemble_assistant_context(
         story_id: document.story_id.clone(),
         document_id: document.document_id.clone(),
         title: document.title.clone(),
-        excerpt: prompt_document_text(&document.content, active_uses_loaded_document),
+        excerpt: super::disclosure::selection_context().map(|(_, excerpt)| excerpt).unwrap_or_else(
+            || prompt_document_text(&document.content, active_uses_loaded_document),
+        ),
         word_count: document.word_count,
         scene_count: document.scene_count,
     };
@@ -228,17 +230,19 @@ fn build_context_candidates(
     entries: &[WorldEntry],
     manuscript: &str,
     question: &str,
+    links: &[crate::models::entity_link::EntityLink],
 ) -> Vec<ContextEntryCandidate> {
     let pinned = project_pinned_context_entries(entries);
     let pinned_ids: HashSet<String> = pinned.iter().map(|candidate| candidate.id.clone()).collect();
     let ignored_ids = HashSet::new();
-    let automatic = suggestion_candidates(&project_automatic_context_entries(
+    let automatic = suggestion_candidates(&project_linked_context_entries(
         entries,
         manuscript,
         "",
         question,
         &pinned_ids,
         &ignored_ids,
+        links,
     ));
     merge_context_entry_candidates(pinned, automatic)
 }
@@ -248,14 +252,34 @@ fn resolve_context_candidates(
     root: &Path,
     request: &AssistantChatRequest,
     entries: &[WorldEntry],
-    manuscript: &str,
+    document: &ProjectDocumentContent,
     question: &str,
 ) -> Result<Vec<ContextEntryCandidate>, String> {
-    let mut candidates = hydrate_world_entry_candidates_with_documents(
-        root,
-        request,
-        build_context_candidates(entries, manuscript, question),
-    )?;
+    let mut candidates = if let Some(frozen) = super::disclosure::approved_candidates() {
+        // Only a new approval may widen retrieval or replace an open draft.
+        frozen
+    } else {
+        let links = if document.story_id == "world-entry" {
+            Vec::new()
+        } else if request.loaded_document.is_some() {
+            crate::services::context::inline_entity_links::links_for_draft(
+                root,
+                &document.story_id,
+                &document.document_id,
+                &document.content,
+                entries,
+            )
+            .unwrap_or_default()
+        } else {
+            document.entity_links.clone()
+        };
+        hydrate_world_entry_candidates_with_documents(
+            root,
+            request,
+            entries,
+            build_context_candidates(entries, &document.content, question, &links),
+        )?
+    };
 
     for context_document in &request.context_documents {
         if !super::disclosure::permits(&context_document.story_id, &context_document.document_id) {
@@ -273,13 +297,14 @@ fn resolve_context_candidates(
 fn hydrate_world_entry_candidates_with_documents(
     root: &Path,
     request: &AssistantChatRequest,
+    entries: &[WorldEntry],
     candidates: Vec<ContextEntryCandidate>,
 ) -> Result<Vec<ContextEntryCandidate>, String> {
     candidates
         .into_iter()
         .map(|candidate| {
             if candidate.item_type == "world_entry" {
-                return hydrate_world_entry_candidate(root, request, candidate);
+                return hydrate_world_entry_candidate(root, request, entries, candidate);
             }
             Ok(candidate)
         })
@@ -290,6 +315,7 @@ fn hydrate_world_entry_candidates_with_documents(
 fn hydrate_world_entry_candidate(
     root: &Path,
     request: &AssistantChatRequest,
+    entries: &[WorldEntry],
     mut candidate: ContextEntryCandidate,
 ) -> Result<ContextEntryCandidate, String> {
     if let Some(loaded_document) =
@@ -303,9 +329,17 @@ fn hydrate_world_entry_candidate(
         return Ok(candidate);
     }
 
-    let document = read_target_world_entry(root, &candidate.id)?;
-    candidate.title = document.title;
-    candidate.content = prompt_document_text(&document.content, false);
+    // Reuse the existing metadata projection instead of rebuilding a workspace
+    // for every matched note in the standalone context inspector.
+    let entry = entries.iter().find(|entry| entry.id == candidate.id).ok_or("missing_source")?;
+    let notes = crate::services::search::retrieval::read_owned_text(
+        root,
+        &entry.notes_path,
+        "world-entry",
+        &entry.id,
+    )?;
+    candidate.title = entry.name.clone();
+    candidate.content = prompt_document_text(&notes, false);
     Ok(candidate)
 }
 
@@ -396,12 +430,26 @@ fn build_context_plan(
     context_limit: usize,
     workflow: &str,
 ) -> (ContextAssemblyPlan, Vec<ContextEntryCandidate>) {
-    let class =
-        if workflow == "continuity_audit" { OutputClass::Analysis } else { OutputClass::Chat };
+    let selection = super::disclosure::selection_context();
+    let class = if selection.is_some() {
+        OutputClass::Selection
+    } else if workflow == "continuity_audit" {
+        OutputClass::Analysis
+    } else {
+        OutputClass::Chat
+    };
     super::budget::pack_candidates(
         &document.document_id,
         workflow,
-        document.content.len(),
+        // Automatic section routes render a bounded target later. Packing against
+        // the entire manuscript here would discard every permitted optional excerpt.
+        if let Some((cost, _)) = selection {
+            cost
+        } else if super::disclosure::pinned_profile().is_some_and(|p| p.decomposition_enabled) {
+            document.content.len().min(context_limit / 2)
+        } else {
+            document.content.len()
+        },
         candidates,
         context_limit,
         class,

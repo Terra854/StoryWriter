@@ -99,6 +99,7 @@ import {
   closeOpenDocumentTabKeepingActive,
   createOpenDocumentTab,
   documentTabId,
+  acknowledgeWorldMemory,
   markOpenDocumentTabSaved,
   openDocumentTabPersistenceInput,
   renameOpenDocumentTabPersisted,
@@ -123,6 +124,10 @@ import type {
 } from './features/workspace/projectWorkspace.types';
 import { FeedbackCenter } from './shared/components/FeedbackCenter';
 import type { ManuscriptHistoryDepth } from './shared/components/ManuscriptEditor';
+import { validateStoryEvidence } from './features/search/project-search.api';
+import type { EvidenceAnchor } from './features/search/story-memory.types';
+import type { SearchLoadedDocument } from './features/search/project-search.types';
+import type { WorkspaceEntityLink } from './features/workspace/projectWorkspace.types';
 import { useAppStore } from './store';
 
 /**
@@ -159,6 +164,7 @@ function documentInputFromContent(document: ProjectDocumentContent): OpenDocumen
     sceneCount: document.scene_count,
     lastSavedAt: document.last_saved_at,
     diskVersion: document.disk_version,
+    entityLinks: document.entity_links,
   };
 }
 
@@ -192,6 +198,7 @@ function documentContentFromTab(tab: OpenDocumentTab): ProjectDocumentContent {
     word_count: tab.wordCount,
     scene_count: tab.sceneCount,
     disk_version: tab.diskVersion,
+    entity_links: tab.entityLinks,
     last_saved_at: tab.lastSavedAt,
   };
 }
@@ -490,9 +497,10 @@ function App() {
   }, [openDocumentTabs, project, setOpenDocumentTabs]);
 
   const activeOpenTab = openDocumentTabs.find((tab) => tab.id === activeDocumentTabId) ?? null;
-  const displayedActiveDocument = activeOpenTab
-    ? documentContentFromTab(activeOpenTab)
-    : activeDocument;
+  const displayedActiveDocument = useMemo(
+    () => (activeOpenTab ? documentContentFromTab(activeOpenTab) : activeDocument),
+    [activeOpenTab, activeDocument],
+  );
   const displayedDocumentTitle = activeOpenTab?.title ?? documentTitle;
   const displayedDocumentContent = activeOpenTab?.content ?? documentContent;
   const displayedDocumentDirty = activeOpenTab?.dirty ?? documentDirty;
@@ -1454,11 +1462,132 @@ function App() {
     [attachSelectedOpenSnapshotsToContinuityInput, project],
   );
 
+  /** Open the exact owner only while the originating lookup is still current.
+   * Recheck open tabs after disk IO so a newly opened draft always wins.
+   */
+  const openEvidenceOwner = useCallback(
+    async (anchor: EvidenceAnchor, current: () => boolean) => {
+      if (!project || !current() || anchor.source.project_id !== workspace?.project_id)
+        return false;
+      const { kind, story_id: storyId, document_id: id } = anchor.source;
+      const manuscript = kind === 'manuscript';
+      if (kind === 'timeline_event' || (manuscript && !storyId)) return false;
+      const key = manuscript ? documentTabId(storyId!, id) : worldEntryTabId(id);
+      const findTab = () => latestTabs.current.find((tab) => tab.id === key);
+      let tab = findTab();
+      if (!tab) {
+        const input = manuscript
+          ? documentInputFromContent(await readProjectDocument(project.path, storyId!, id))
+          : documentInputFromWorldEntryDetails(await readWorldEntry(project.path, id));
+        if (!current() || useAppStore.getState().project !== project) return false;
+        tab = findTab();
+        if (!tab) {
+          tab = createOpenDocumentTab(input);
+          if (tab.id !== key) return false;
+          // Reading a closed tab and validating the result are separate native requests.
+          // Recheck the actual loaded buffer in case an external editor changed it in between.
+          const verified = await validateStoryEvidence(
+            project.path,
+            [anchor],
+            [],
+            [
+              {
+                storyId: tab.storyId ?? 'world-entry',
+                documentId: id,
+                content: tab.content,
+                title: tab.title,
+                targetType: manuscript ? 'manuscript' : 'world_entry',
+              },
+            ],
+          );
+          if (!current() || useAppStore.getState().project !== project) return false;
+          if (verified.results[0]?.status !== 'current' || findTab()) {
+            throw new Error('The source changed during navigation.');
+          }
+          setOpenDocumentTabs([...latestTabs.current, tab]);
+        }
+      }
+      focusOpenTab(tab);
+      return true;
+    },
+    [focusOpenTab, project, setOpenDocumentTabs, workspace?.project_id],
+  );
+
+  /** A metadata acknowledgement must not discard typing or switch back to a closed tab. */
+  const synchronizeEntityLinks = useCallback(
+    (
+      result: {
+        workspace: ProjectWorkspace;
+        story_id: string;
+        document_id: string;
+        links: WorkspaceEntityLink[];
+        disk_version: string;
+      },
+      expectedVersion: string | null,
+    ) => {
+      if (
+        !project ||
+        useAppStore.getState().project !== project ||
+        project.path !== result.workspace.root_path
+      )
+        return;
+      const id = documentTabId(result.story_id, result.document_id);
+      setOpenDocumentTabs((tabs) =>
+        tabs.map((tab) =>
+          tab.id === id && tab.diskVersion === expectedVersion
+            ? { ...tab, entityLinks: result.links, diskVersion: result.disk_version }
+            : tab,
+        ),
+      );
+      setWorkspace(
+        (previous) =>
+          previous && {
+            ...previous,
+            documents: previous.documents.map((doc) =>
+              doc.id === result.document_id && doc.story_id === result.story_id
+                ? { ...doc, entity_links: result.links }
+                : doc,
+            ),
+          },
+      );
+    },
+    [project, setOpenDocumentTabs],
+  );
+
+  /** Fact decisions and full restores acknowledge only the old version submitted for that tab. */
+  const synchronizeWorldEntry = useCallback(
+    (saved: WorldEntryDetails, expectedVersion: string | null) => {
+      if (
+        !project ||
+        useAppStore.getState().project !== project ||
+        project.path !== saved.workspace.root_path
+      )
+        return;
+      const id = worldEntryTabId(saved.entry.id);
+      const tab = latestTabs.current.find((candidate) => candidate.id === id);
+      if (tab && tab.diskVersion !== expectedVersion) return;
+      setWorkspace(
+        (previous) =>
+          previous && {
+            ...previous,
+            world_entries: saved.workspace.world_entries,
+          },
+      );
+      if (!tab) return;
+      const input = documentInputFromWorldEntryDetails(saved);
+      setOpenDocumentTabs((tabs) =>
+        tabs.map((candidate) => acknowledgeWorldMemory(candidate, input, expectedVersion)),
+      );
+    },
+    [project, setOpenDocumentTabs],
+  );
+
   const updateProjectContinuityIssueState = useCallback(
     async (
       documentId: string,
       issue: ContinuityIssue,
       status: 'open' | 'resolved' | 'ignored' | 'planned_revision',
+      loadedDocuments: SearchLoadedDocument[] = [],
     ) => {
       if (!project) return null;
 
@@ -1469,9 +1598,18 @@ function App() {
           documentId,
           issue,
           issue.suggested_action ?? issue.message,
+          loadedDocuments,
         );
       }
-      return updateContinuityIssueState(project.path, documentId, issue.id, status);
+      return updateContinuityIssueState(
+        project.path,
+        documentId,
+        issue.id,
+        status,
+        null,
+        issue,
+        loadedDocuments,
+      );
     },
     [project],
   );
@@ -1965,6 +2103,9 @@ function App() {
         onAcceptWorldEntryProposal={acceptProjectWorldEntryProposal}
         onRejectWorldEntryProposal={rejectProjectWorldEntryProposal}
         onOpenDocument={openProjectDocument}
+        onOpenEvidenceOwner={openEvidenceOwner}
+        onEntityLinksSaved={synchronizeEntityLinks}
+        onWorldMemorySaved={synchronizeWorldEntry}
         onCloseDocumentTab={closeDocumentTab}
         onImportExportWorkspaceChange={setWorkspace}
         onOpenProject={openProject}

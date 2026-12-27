@@ -1,0 +1,459 @@
+//! Offline retrieval and cache regressions use disposable projects and exact source identities.
+use super::{
+    memory::{search_story_memory, validate_story_evidence},
+    retrieval::{rank_passages, RankedSource},
+};
+use crate::{
+    models::{
+        search_result::{SearchLoadedDocument, StoryMemoryRequest, ValidateStoryEvidenceRequest},
+        story_memory::{SourceDependency, SourceKey},
+    },
+    services::project_store::project_lifecycle::{create_project, read_workspace, save_document},
+};
+use std::{fs, path::Path};
+
+/// Use the production default request shape, independent of Tauri and model profiles.
+fn query(project: &str, text: &str) -> StoryMemoryRequest {
+    serde_json::from_value(serde_json::json!({"project_path":project,"query":text})).unwrap()
+}
+
+/// Unicode expansions, overlapping hits, and pagination must still refer to the original bytes.
+#[test]
+fn exact_ranges_and_relocation_are_editor_safe() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Unicode").unwrap();
+    let body = "🌊 Élan. Nara rang twice. Nara came back.\nİ xx Nara\ne\u{301} aaa";
+    save_document(&project.path, "story-main", "chapter-1", body).unwrap();
+    let mut input = query(&project.path, "NARA");
+    input.page_size = 1;
+    let search = search_story_memory(input.clone()).unwrap();
+    assert_eq!((search.total, search.results.len()), (3, 1));
+    let anchor = search.results[0].anchor.clone();
+    assert_eq!((anchor.start, anchor.end, anchor.quote.as_str()), (9, 13, "Nara"));
+    input.page = 3;
+    let third = search_story_memory(input).unwrap();
+    assert_eq!(
+        third.results[0].anchor.start,
+        body[..body.rfind("Nara").unwrap()].encode_utf16().count()
+    );
+    assert_eq!(search_story_memory(query(&project.path, "aa")).unwrap().total, 2);
+    let mut check = ValidateStoryEvidenceRequest {
+        project_path: project.path.clone(),
+        anchors: vec![anchor.clone()],
+        dependencies: vec![SourceDependency {
+            source: anchor.source.clone(),
+            field: "body".into(),
+            version: anchor.version.clone(),
+        }],
+        allowed_sources: None,
+        loaded_documents: vec![],
+    };
+    let current = validate_story_evidence(check.clone()).unwrap();
+    assert!(current.dependencies_current);
+    assert_eq!(current.results[0].status, "current");
+    check.loaded_documents.push(SearchLoadedDocument {
+        story_id: "story-main".into(),
+        document_id: "chapter-1".into(),
+        title: "Draft".into(),
+        content: body.replace("Nara", "Sela"),
+        target_type: None,
+    });
+    let stale = validate_story_evidence(check.clone()).unwrap();
+    assert!(!stale.dependencies_current);
+    assert_eq!(stale.results[0].status, "changed");
+    check.loaded_documents[0].content = format!("New sentence. {body}");
+    let relocated = validate_story_evidence(check.clone()).unwrap();
+    assert_eq!(relocated.results[0].status, "relocated");
+    assert!(!relocated.dependencies_current);
+    let foreign = create_project(parent.path(), "Other story").unwrap();
+    let mut other = check.clone();
+    other.project_path = foreign.path;
+    assert_eq!(validate_story_evidence(other).unwrap().results[0].status, "missing");
+    check.allowed_sources = Some(vec![]);
+    assert_eq!(validate_story_evidence(check).unwrap().results[0].status, "missing");
+}
+
+/// No indexed draft, revived saved text, stale disk result, or false zero on a missing body.
+#[test]
+fn cache_is_disposable_and_blank_overlays_win() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Files").unwrap();
+    let root = Path::new(&project.path);
+    save_document(root, "story-main", "chapter-1", "silver").unwrap();
+    let path = root.join(&read_workspace(root).unwrap().documents[0].content_path);
+    let index = root.join("cache/story-memory.sqlite");
+    let silver = query(&project.path, "silver");
+    let first = search_story_memory(silver.clone()).unwrap();
+    assert_eq!(first.total, 1);
+    assert!(index.is_file());
+    let warm = search_story_memory(silver.clone()).unwrap();
+    assert_eq!(warm.coverage.reindexed, 0);
+    assert!(warm.coverage.reused > 0);
+    // A reader can still find authoritative text while another process refreshes the cache.
+    let lock = rusqlite::Connection::open(&index).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let locked = search_story_memory(silver.clone()).unwrap();
+    assert_eq!((locked.total, locked.coverage.reused), (1, 0));
+    lock.execute_batch("ROLLBACK;").unwrap();
+    drop(lock);
+    let mut dirty = silver.clone();
+    dirty.loaded_documents.push(SearchLoadedDocument {
+        story_id: "story-main".into(),
+        document_id: "chapter-1".into(),
+        title: "draftPrivate".into(),
+        content: String::new(),
+        target_type: None,
+    });
+    assert_eq!(search_story_memory(dirty.clone()).unwrap().total, 0);
+    dirty.loaded_documents[0].content = "privateTerm".into();
+    dirty.query = "privateTerm".into();
+    assert_eq!(search_story_memory(dirty).unwrap().total, 1);
+    let bytes = fs::read(&index).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).to_lowercase().contains("privateterm"));
+    fs::write(&path, "copper").unwrap();
+    let changed = search_story_memory(silver.clone()).unwrap();
+    assert_eq!((changed.total, changed.coverage.reindexed), (0, 1));
+    fs::write(&index, b"corrupt cache").unwrap();
+    assert_eq!(search_story_memory(query(&project.path, "copper")).unwrap().total, 1);
+    fs::remove_file(&index).unwrap();
+    fs::write(&path, "silver").unwrap();
+    assert_eq!(search_story_memory(silver.clone()).unwrap().total, 1);
+    fs::remove_file(&path).unwrap();
+    let missing = search_story_memory(silver).unwrap();
+    assert_eq!(missing.total, 0);
+    assert_eq!(missing.coverage.failed.len(), 1);
+}
+
+/// The lexical benchmark measures evidence independently of model output or literary judgment.
+#[test]
+fn five_labeled_queries_recover_authorized_sources() {
+    let cases = [
+        ("Opening", "quartz compass"),
+        ("Harbor", "iron ferry"),
+        ("Archive", "winter oath"),
+        ("Tower", "copper map"),
+        ("Return", "silent bell"),
+    ];
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Controls").unwrap();
+    for (i, (name, phrase)) in cases.iter().enumerate() {
+        let id = if i == 0 {
+            "chapter-1".into()
+        } else {
+            crate::services::document_store::create_chapters::create_chapter(
+                crate::models::document_store_create_chapters::CreateChapterRequest {
+                    project_path: project.path.clone(),
+                    story_id: Some("story-main".into()),
+                    title: name.to_string(),
+                    kind: "chapter".into(),
+                    status: "draft".into(),
+                },
+            )
+            .unwrap()
+            .document
+            .id
+        };
+        let body=format!("Lantern. The {phrase} remained wrapped in linen. Lantern.\n\nOrchards covered the ridge.");
+        crate::services::project_store::project_lifecycle::save_document_with_title_without_revision(&project.path,"story-main",&id,&body,Some(name)).unwrap();
+    }
+    let companion_id = crate::services::document_store::create_chapters::create_chapter(
+        crate::models::document_store_create_chapters::CreateChapterRequest {
+            project_path: project.path.clone(),
+            story_id: Some("story-main".into()),
+            title: "Companion".into(),
+            kind: "chapter".into(),
+            status: "draft".into(),
+        },
+    )
+    .unwrap()
+    .document
+    .id;
+    save_document(
+        &project.path,
+        "story-main",
+        &companion_id,
+        "All five parcels remained wrapped in linen. Lantern.",
+    )
+    .unwrap();
+    let denied = crate::services::document_store::create_stories::create_story(
+        crate::models::document_store_create_stories::CreateStoryRequest {
+            project_path: project.path.clone(),
+            name: "Forbidden".into(),
+            kind: "novel".into(),
+            status: "draft".into(),
+            timeline_anchor: None,
+            logline: "".into(),
+        },
+    )
+    .unwrap();
+    save_document(
+        &project.path,
+        &denied.story.id,
+        "chapter-1",
+        &cases.iter().map(|(_, p)| *p).collect::<Vec<_>>().join(" "),
+    )
+    .unwrap();
+    let mut scope = query(&project.path, "");
+    scope.filters.story_ids = vec!["story-main".into()];
+    let sources = super::memory::scoped_manuscripts(&scope).unwrap();
+    assert_eq!(sources.len(), 6);
+    let mut recovered = 0;
+    let mut literal = 0;
+    let mut wrong_story = 0;
+    let mut stale = 0;
+    let mut false_citations = 0;
+    for (name, phrase) in cases {
+        let ranked = rank_passages(&sources, phrase, Some("story-main"), 5, 2048);
+        false_citations += ranked
+            .iter()
+            .filter(|r| r.anchor.title != name || !r.anchor.quote.contains(phrase))
+            .count();
+        recovered += usize::from(
+            ranked.iter().any(|r| r.anchor.title == name && r.anchor.quote.contains(phrase)),
+        );
+        wrong_story += ranked
+            .iter()
+            .filter(|r| r.anchor.source.story_id.as_deref() != Some("story-main"))
+            .count();
+        let mut q = query(&project.path, phrase);
+        q.filters.story_ids = vec!["story-main".into()];
+        let page = search_story_memory(q).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(search_story_memory(query(&project.path, phrase)).unwrap().total, 2);
+        assert!(page
+            .results
+            .iter()
+            .all(|hit| hit.anchor.source.story_id.as_deref() == Some("story-main")));
+        let check = validate_story_evidence(ValidateStoryEvidenceRequest {
+            project_path: project.path.clone(),
+            anchors: ranked.iter().map(|r| r.anchor.clone()).collect(),
+            dependencies: vec![],
+            allowed_sources: None,
+            loaded_documents: vec![],
+        })
+        .unwrap();
+        stale += check.results.iter().filter(|a| a.status != "current").count();
+        literal += page.results.len();
+    }
+    assert!(rank_passages(&sources, "unmatched zeppelin", Some("story-main"), 5, 2048).is_empty());
+    assert_eq!(search_story_memory(query(&project.path, "Lantern")).unwrap().total, 11);
+    assert!(recovered >= 4);
+    assert_eq!((literal, wrong_story, stale, false_citations), (5, 0, 0, 0));
+    eprintln!("Ranked recall@5 {recovered}/5, omissions {}, literal {literal}/5, wrong-story {wrong_story}, stale citations {stale}, false citations {false_citations}",5-recovered);
+}
+
+/// Research retains review labels while a scene never presents a future fact as current authority.
+#[test]
+fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
+    use crate::models::{
+        story_memory::ScenePolicy, world_store_create_world_categories::CreateWorldCategoryRequest,
+        world_store_create_world_entries::CreateWorldEntryRequest,
+        world_store_timeline_events::CreateTimelineEventRequest,
+    };
+    use crate::services::world_store::{
+        create_world_categories::create_world_category, create_world_entries::create_world_entry,
+        timeline_events::create_timeline_event,
+    };
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Typed").unwrap();
+    let root = Path::new(&project.path);
+    let category = create_world_category(CreateWorldCategoryRequest {
+        project_path: project.path.clone(),
+        name: "Locations".into(),
+        plural_name: None,
+        icon_key: "map".into(),
+        accent_color: "#119955".into(),
+    })
+    .unwrap()
+    .category;
+    let mut entry = create_world_entry(CreateWorldEntryRequest {
+        project_path: project.path.clone(),
+        category_id: category.id.clone(),
+        name: "Bay".into(),
+        status: "canon".into(),
+        summary: "secretSummary".into(),
+    })
+    .unwrap()
+    .entry;
+    entry.aliases.push("Tidemark".into());
+    let folder = root.join("world/entries");
+    fs::write(folder.join(format!("{}.json", entry.id)), serde_json::to_vec(&entry).unwrap())
+        .unwrap();
+    fs::write(root.join(&entry.notes_path), "HiddenNote").unwrap();
+    let fact_path = folder.join(format!("{}.facts.jsonl", entry.id));
+    let fact = serde_json::json!({"id":"fact-one","entry_id":entry.id, "predicate":"cargo","value":"moonstone","status":"accepted","valid_from":15,"valid_to":26,"source":"author","confidence":1.0});
+    fs::write(&fact_path, fact.to_string()).unwrap();
+    create_timeline_event(CreateTimelineEventRequest {
+        project_path: project.path.clone(),
+        title: "Goldrush".into(),
+        description: "Harbor voyage".into(),
+        date_mode: "exact".into(),
+        year: Some(18),
+        relative_to_event_id: None,
+        tags: vec![],
+    })
+    .unwrap();
+    let fact_hit =
+        search_story_memory(query(&project.path, "moonstone")).unwrap().results.remove(0);
+    assert_eq!(fact_hit.anchor.source.kind, "world_fact");
+    assert_eq!(fact_hit.anchor.field, "fact-one");
+    assert!(fact_hit.reason.contains("accepted"));
+    let alias = search_story_memory(query(&project.path, "Tidemark")).unwrap().results.remove(0);
+    assert_eq!(alias.anchor.field, "alias:0");
+    let event = search_story_memory(query(&project.path, "Goldrush")).unwrap().results.remove(0);
+    assert_eq!(event.anchor.source.kind, "timeline_event");
+    // An orphaned relative date must stay review-only even when its own row looks valid.
+    let chronology = root.join("timeline/events.jsonl");
+    let mut existing = fs::read_to_string(&chronology).unwrap();
+    existing.push('\n');
+    existing.push_str(
+        &serde_json::json!({"id":"dangling","project_id":entry.project_id,"title":"Mistfall",
+        "date_mode":"relative","relative_to_event_id":"not-present"})
+        .to_string(),
+    );
+    fs::write(&chronology, existing).unwrap();
+    let orphan = search_story_memory(query(&project.path, "Mistfall")).unwrap();
+    assert!(orphan.results[0].reason.contains("invalid"));
+    let validate = ValidateStoryEvidenceRequest {
+        project_path: project.path.clone(),
+        anchors: vec![fact_hit.anchor, alias.anchor, event.anchor],
+        ..Default::default()
+    };
+    assert!(validate_story_evidence(validate.clone())
+        .unwrap()
+        .results
+        .iter()
+        .all(|result| result.status == "current"));
+    for term in ["moonstone", "Goldrush"] {
+        let mut search = query(&project.path, term);
+        search.temporal =
+            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(5), viewpoint_id: None });
+        assert_eq!(search_story_memory(search).unwrap().total, 0);
+    }
+    for term in ["HiddenNote", "secretSummary"] {
+        let mut search = query(&project.path, term);
+        search.loaded_documents = vec![SearchLoadedDocument {
+            story_id: "world-entry".into(),
+            document_id: entry.id.clone(),
+            title: "Bay".into(),
+            content: "".into(),
+            target_type: Some("world_entry".into()),
+        }];
+        assert_eq!(search_story_memory(search).unwrap().total, 0);
+    }
+    fs::write(&fact_path, format!("{fact}\n{fact}\n")).unwrap();
+    assert_eq!(validate_story_evidence(validate.clone()).unwrap().results[0].status, "ambiguous");
+    fs::remove_file(&fact_path).unwrap();
+    assert_eq!(validate_story_evidence(validate).unwrap().results[0].status, "missing");
+    assert_eq!(search_story_memory(query(&project.path, "moonstone")).unwrap().total, 0);
+    let conn = rusqlite::Connection::open(root.join("cache/story-memory.sqlite")).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM passage_fields_v1 WHERE field='fact-one'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+}
+
+/// A unique alias may select the named record. Collisions never depend on iteration order.
+#[test]
+fn bounded_complete_passages_keep_alias_ambiguity_and_story_priority() {
+    let mut entry = RankedSource {
+        source: SourceKey {
+            kind: "world_entry".into(),
+            document_id: "first".into(),
+            ..Default::default()
+        },
+        field: "body".into(),
+        story_name: None,
+        title: "Keeper".into(),
+        text: format!("The relic was sold. {}", "x".repeat(45_000)),
+        aliases: vec!["Nara".into()],
+    };
+    let mut other = entry.clone();
+    other.source.document_id = "second".into();
+    let permitted = rank_passages(&[entry.clone()], "Nara", None, 5, 24);
+    assert_eq!(permitted[0].anchor.quote, "The relic was sold.");
+    for order in [vec![entry.clone(), other.clone()], vec![other.clone(), entry.clone()]] {
+        assert!(rank_passages(&order, "Nara", None, 5, 24).is_empty());
+    }
+    for s in [&mut entry, &mut other] {
+        s.source.kind = "manuscript".into();
+    }
+    entry.source.story_id = Some("a".into());
+    other.source.story_id = Some("z".into());
+    let ranked = rank_passages(&[entry, other], "relic", Some("z"), 5, 24);
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].anchor.source.story_id.as_deref(), Some("z"));
+}
+
+/// Altered local metadata cannot turn a permitted chapter into a path to an excluded story.
+#[test]
+fn denied_story_cannot_leak_through_metadata_or_coverage() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Owner").unwrap();
+    let root = Path::new(&project.path);
+    save_document(root, "story-main", "chapter-1", "authorized").unwrap();
+    let denied = crate::services::document_store::create_stories::create_story(
+        crate::models::document_store_create_stories::CreateStoryRequest {
+            project_path: project.path.clone(),
+            name: "Unrelated".into(),
+            kind: "novel".into(),
+            status: "draft".into(),
+            timeline_anchor: None,
+            logline: "".into(),
+        },
+    )
+    .unwrap();
+    save_document(root, &denied.story.id, "chapter-1", "forbidden").unwrap();
+    let workspace = read_workspace(root).unwrap();
+    let mut active =
+        workspace.documents.iter().find(|d| d.story_id == "story-main").unwrap().clone();
+    let hidden = workspace.documents.iter().find(|d| d.story_id == denied.story.id).unwrap();
+    let mut request = query(&project.path, "forbidden");
+    request.allowed_sources = Some(vec![SourceKey {
+        project_id: workspace.project_id.clone(),
+        kind: "manuscript".into(),
+        story_id: Some(active.story_id.clone()),
+        document_id: active.id.clone(),
+    }]);
+    let page = search_story_memory(request.clone()).unwrap();
+    assert_eq!((page.total, page.coverage.searched, page.coverage.failed.len()), (0, 1, 0));
+    active.content_path = hidden.content_path.clone();
+    fs::write(root.join(&active.metadata_path), serde_json::to_vec(&active).unwrap()).unwrap();
+    let redirected = search_story_memory(request).unwrap();
+    assert_eq!(
+        (redirected.total, redirected.coverage.searched, redirected.coverage.failed.len()),
+        (0, 0, 1)
+    );
+    assert!(!serde_json::to_string(&redirected).unwrap().contains("Unrelated"));
+}
+
+/// A note's dependent sentence can score above the assertion it explains.
+#[test]
+fn retain_the_assertion_for_a_dependent_world_note() {
+    let text = "🦉 Intro. The tower has exactly three doors. This count includes every door in the outer wall.";
+    let source = RankedSource {
+        source: SourceKey {
+            kind: "world_entry".into(),
+            document_id: "tower".into(),
+            ..Default::default()
+        },
+        field: "body".into(),
+        story_name: None,
+        title: "Survey".into(),
+        text: text.into(),
+        aliases: vec![],
+    };
+    let query = "Which door in the outer wall does this count include?";
+    let ranked = rank_passages(std::slice::from_ref(&source), query, None, 5, 512);
+    assert_eq!(
+        ranked[0].anchor.quote,
+        "The tower has exactly three doors. This count includes every door in the outer wall."
+    );
+    assert_eq!(ranked[0].anchor.start, "🦉 Intro. ".encode_utf16().count());
+    assert!(rank_passages(&[source], query, None, 5, 62)
+        .iter()
+        .all(|r| !r.anchor.quote.starts_with("This count")));
+}

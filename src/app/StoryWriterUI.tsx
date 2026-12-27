@@ -6,6 +6,13 @@
 // @ts-nocheck
 import * as React from 'react';
 import './theme.css';
+import { EntityMentionChoices } from '../features/context/entity-mention-choices';
+import { WorldFactReview } from '../features/world/world-fact-review';
+import { TimelineDiagnostics } from '../features/world/timeline-events';
+import { FocusedEvidence } from './story-evidence';
+import { useEvidenceNavigation } from './use-evidence-navigation';
+import { bindEditEvidence, checkEditEvidence } from './edit-evidence';
+import { useAuditFreshness } from './use-audit-freshness';
 import { EditorView } from '@codemirror/view';
 import { getWorkingMenuCommandStatus } from '../features/workspace/working-menu-bar.store';
 import {
@@ -71,6 +78,8 @@ import {
   revisionPreviewInlineSuggestion,
   revisionTargetFromDocument,
 } from '../features/revisions/revision-history.store';
+import { ScenePolicyFields } from '../features/search/scene-policy';
+import { responseEvidence } from '../features/search/story-memory.types';
 import { ProjectSearchPanel } from '../features/search/project-search';
 import {
   buildAskAssistantQuestionFromSelection,
@@ -1814,12 +1823,14 @@ function ProjectPaper({
             activeDocument.document_id,
             (target) => onOpenEntryRef.current?.(target),
             onPeekEntry,
+            activeDocument.entity_links ?? [],
           )
         : []),
     ],
     [
       activeDocument?.document_id,
       activeDocument?.story_id,
+      activeDocument?.entity_links,
       assistantAskSelection,
       continuityWarnings,
       selectedContinuityIssueId,
@@ -4823,6 +4834,7 @@ function TimelineMode({
   onCreateEvent = null,
   onUpdateEvent = null,
   onDeleteEvent = null,
+  focusAnchor = null,
 }) {
   const cal = calendar;
   const timelineEvents = uiTimelineEventsFromWorkspace(events);
@@ -4936,6 +4948,7 @@ function TimelineMode({
         </span>
       </div>
 
+      <TimelineDiagnostics events={events} />
       <div className="tl-editor">
         <div className="field">
           <label htmlFor="timeline-event-title">{draft.id ? 'Edit event' : 'New event'}</label>
@@ -5120,6 +5133,9 @@ function TimelineMode({
         ) : (
           timelineEvents.map((event) => (
             <div key={event.id || event.title} className="tl-event-card">
+              {focusAnchor?.source.kind === 'timeline_event' && focusAnchor.source.document_id === event.id && (
+                <FocusedEvidence anchor={focusAnchor} />
+              )}
               <button type="button" onClick={() => editEvent(event)}>
                 <strong>{event.title}</strong>
                 <span>{event.year == null ? event.dateMode : fmtYear(event.year, cal)}</span>
@@ -5581,6 +5597,9 @@ export function StoryWriterWorkspace({
   onAcceptWorldEntryProposal = null,
   onRejectWorldEntryProposal = null,
   onOpenDocument = null,
+  onOpenEvidenceOwner = null,
+  onEntityLinksSaved = null,
+  onWorldMemorySaved = null,
   onCloseDocumentTab = null,
   onImportExportWorkspaceChange = null,
   onOpenProject = () => {},
@@ -5680,6 +5699,7 @@ export function StoryWriterWorkspace({
   const [editorSelection, setEditorSelection] = useState(null);
   const [inlineSuggestion, setInlineSuggestion] = useState(null);
   const inlineSuggestionStageTokenRef = useRef(0);
+  const issueDecisions = useRef(new Set());
   const [entityPeek, setEntityPeek] = useState({
     open: false,
     entryId: null,
@@ -5693,7 +5713,10 @@ export function StoryWriterWorkspace({
   const [assistantDraftQuestion, setAssistantDraftQuestion] = useState({ text: '', revision: 0 });
   const [assistantComposerFocusRevision, setAssistantComposerFocusRevision] = useState(0);
   const [assistantAskSelection, setAssistantAskSelection] = useState(null);
-  const [ignoredAutomaticContextEntryIds, setIgnoredAutomaticContextEntryIds] = useState([]);
+  // Hiding a suggestion belongs to this exact draft and never changes send authorization.
+  const [hiddenMentions, setHiddenMentions] = useState({});
+  const mentionScope = JSON.stringify([editorHistoryScopeKey, activeDocument?.story_id, activeDocument?.document_id]);
+  const ignoredAutomaticContextEntryIds = hiddenMentions[mentionScope] ?? EMPTY_WORLD_ENTRIES;
   const [selectionAiState, setSelectionAiState] = useState({
     action: null,
     error: null,
@@ -6006,6 +6029,52 @@ export function StoryWriterWorkspace({
     () => buildCommandPaletteItems(commandContext),
     [commandContext],
   );
+  const loadedSearchDocuments = useMemo(() => {
+    const documents = openDocumentTabs
+      .map((tab) => ({
+        storyId: tab.kind === 'worldEntry' ? 'world-entry' : tab.storyId,
+        documentId: tab.kind === 'worldEntry' ? tab.entryId : tab.documentId,
+        title: tab.title,
+        content: tab.content,
+        targetType: tab.kind === 'worldEntry' ? 'world_entry' : 'manuscript',
+      }))
+      .filter((document) => document.storyId && document.documentId);
+
+    if (documents.length === 0 && activeDocument) {
+      documents.push({
+        storyId: activeDocument.story_id,
+        documentId: activeDocument.document_id,
+        title: activeDocumentTitle || activeDocument.title,
+        content: documentContent ?? activeDocument.content ?? '',
+        targetType: activeDocument.story_id === 'world-entry' ? 'world_entry' : 'manuscript',
+      });
+    }
+
+    return documents;
+  }, [activeDocument, activeDocumentTitle, documentContent, openDocumentTabs]);
+  const latestSearchDocuments = useRef(loadedSearchDocuments);
+  latestSearchDocuments.current = loadedSearchDocuments;
+  const activeAssistantConversationKey = assistantConversationKey(
+    project?.path || workspace?.root_path || '',
+    activeDocument,
+  );
+  // Scope and pending approvals belong to the project window. Bind the model before
+  // App adds open drafts so preparation and execution see the same snapshots.
+  const aiSession = useMemo(() => new AiOperationSession(), [editorHistoryScopeKey]);
+  const interpretations = React.useSyncExternalStore(
+    aiSession.interpretationSubscribe, aiSession.interpretationSnapshot,
+  );
+  const interpretation = interpretations.get(activeAssistantConversationKey);
+  // Tab focus updates the workspace object without changing authored metadata.
+  const memoryMetadata = useMemo(() => ({
+    stories: workspace?.stories,
+    documents: workspace?.documents,
+    entries: workspace?.world_entries,
+    categories: workspace?.world_categories,
+    events: workspace?.timeline_events,
+    calendar: workspace?.calendar,
+  }), [workspace?.stories, workspace?.documents, workspace?.world_entries,
+    workspace?.world_categories, workspace?.timeline_events, workspace?.calendar]);
   const activeContinuityDocumentKey = activeDocument
     ? projectDocumentKey(activeDocument.story_id, activeDocument.document_id)
     : null;
@@ -6015,24 +6084,29 @@ export function StoryWriterWorkspace({
   // A bounded response contains only the final section. Compare the entire submitted
   // draft instead, including changes made while the model was still working.
   const auditStale =
-    savedAudit && savedAudit.auditedContent !== (documentContent ?? activeDocument?.content ?? '');
+    savedAudit && (savedAudit.auditedContent !== (documentContent ?? activeDocument?.content ?? '') ||
+      savedAudit.interpretation !== interpretation);
   const continuityAuditResult = auditStale ? null : savedAudit;
   const continuityAuditError = auditStale
-    ? 'The draft has changed. Run the audit again to refresh highlights.'
+    ? 'The draft or evidence scope has changed. Run the audit again to refresh highlights.'
     : activeContinuityDocumentKey
       ? continuityAuditErrorsByDocument[activeContinuityDocumentKey] || null
       : null;
   const continuityAuditLoading =
     !!activeContinuityDocumentKey && continuityAuditLoadingKey === activeContinuityDocumentKey;
   const allContinuityIssues = continuityIssuesFromResponse(continuityAuditResult);
-  const activeContinuityIssues = activeContinuityIssuesForDisplay(allContinuityIssues);
+  const { staleIssueIds, check: checkIssueEvidence } = useAuditFreshness(
+    editorHistoryScopeKey, continuityAuditResult, loadedSearchDocuments, memoryMetadata,
+  );
+  const activeContinuityIssues = activeContinuityIssuesForDisplay(allContinuityIssues)
+    .filter((issue) => !staleIssueIds.includes(issue.id));
   const continuityIssueCount = continuityAuditIssueCounts(activeContinuityIssues).total;
   const inlineContinuityWarnings = useMemo(
     () =>
       buildInlineContinuityWarnings({
         documentId: activeDocument?.document_id || null,
         content: documentContent ?? activeDocument?.content ?? '',
-        issues: activeContinuityIssues,
+        issues: activeContinuityIssues.filter((issue) => issue.verification === 'verified'),
         evidence: continuityAuditResult?.coverage?.evidence,
       }).warnings,
     [
@@ -6060,15 +6134,19 @@ export function StoryWriterWorkspace({
   const assistantContextCandidates = useMemo(
     () =>
       buildAssistantContextCandidates(
-        documentContent || activeDocument?.content || '',
+        documentContent ?? activeDocument?.content ?? '',
         '',
         workspace?.world_entries || EMPTY_WORLD_ENTRIES,
         ignoredAutomaticContextEntryIds,
+        activeDocument?.entity_links ?? [],
+        editorSelection?.selectedText ?? '',
       ),
     [
       activeDocument?.content,
       documentContent,
       ignoredAutomaticContextEntryIds,
+      activeDocument?.entity_links,
+      editorSelection?.selectedText,
       workspace?.world_entries,
     ],
   );
@@ -6090,33 +6168,7 @@ export function StoryWriterWorkspace({
         priority: 0,
       }));
   }, [activeDocument?.document_id, activeDocument?.story_id, workspace?.documents]);
-  const loadedSearchDocuments = useMemo(() => {
-    const documents = openDocumentTabs
-      .map((tab) => ({
-        storyId: tab.kind === 'worldEntry' ? 'world-entry' : tab.storyId,
-        documentId: tab.kind === 'worldEntry' ? tab.entryId : tab.documentId,
-        title: tab.title,
-        content: tab.content,
-        targetType: tab.kind === 'worldEntry' ? 'world_entry' : 'manuscript',
-      }))
-      .filter((document) => document.storyId && document.documentId);
 
-    if (documents.length === 0 && activeDocument) {
-      documents.push({
-        storyId: activeDocument.story_id,
-        documentId: activeDocument.document_id,
-        title: activeDocumentTitle || activeDocument.title,
-        content: documentContent ?? activeDocument.content ?? '',
-        targetType: activeDocument.story_id === 'world-entry' ? 'world_entry' : 'manuscript',
-      });
-    }
-
-    return documents;
-  }, [activeDocument, activeDocumentTitle, documentContent, openDocumentTabs]);
-  const activeAssistantConversationKey = assistantConversationKey(
-    project?.path || workspace?.root_path || '',
-    activeDocument,
-  );
   activeAssistantConversationKeyRef.current = activeAssistantConversationKey;
   assistantProjectPathRef.current = project?.path || workspace?.root_path || '';
   documentContentRef.current = documentContent || '';
@@ -6137,9 +6189,7 @@ export function StoryWriterWorkspace({
   const assistantSessionForActiveDocument = activeAssistantConversationKey
     ? assistantSessionsByDocument[activeAssistantConversationKey] || EMPTY_ASSISTANT_SESSION
     : EMPTY_ASSISTANT_SESSION;
-  // Scope and pending approvals belong to the project window. Bind the model before
-  // App adds open drafts so preparation and execution see the same snapshots.
-  const aiSession = useMemo(() => new AiOperationSession(), [editorHistoryScopeKey]);
+
   // A reused title or identical passage in another document cannot authorize an edit.
   const reviewTargetId = activeProjectDocumentKey
     ? JSON.stringify([aiSession.id, activeProjectDocumentKey])
@@ -6186,9 +6236,7 @@ export function StoryWriterWorkspace({
       selectedAssistantContextLimit,
     ],
   );
-  useEffect(() => {
-    setIgnoredAutomaticContextEntryIds([]);
-  }, [activeDocument?.document_id, activeDocument?.story_id]);
+
   const updateAssistantSessionForKey = React.useCallback((sessionKey, update) => {
     if (!sessionKey) return;
     setAssistantSessionsByDocument((current) => {
@@ -6254,6 +6302,7 @@ export function StoryWriterWorkspace({
         id: `${idBase}_assistant`,
         role: 'assistant',
         text: selectionAiAssistantSummary(workflow, response, suggestion),
+        evidence: responseEvidence(response?.parsed_response?.metadata?.evidence),
         created_at: createdAt,
       };
 
@@ -6426,6 +6475,26 @@ export function StoryWriterWorkspace({
     }
     setActiveTabId(id);
   };
+  const { openCitation, focusAnchor, sourceAnchor } = useEvidenceNavigation({
+    projectId: workspace?.project_id,
+    path: editorHistoryScopeKey,
+    activeTab: activeProjectDocumentKey,
+    metadata: memoryMetadata,
+    timelineVisible: sidebarVisible && activity === 'timeline',
+    documents: loadedSearchDocuments,
+    openOwner: onOpenEvidenceOwner,
+    setScroll: setEditorScrollTarget,
+    notify: toast,
+    onTimeline: () => {
+      leaveFocusModeForWorkspacePanel();
+      setActivity('timeline');
+      setSidebarVisible(true);
+      closeContextPanelForLeftPanel();
+    },
+    onContext: () => {
+      if (!contextVisible || rightPanelMode !== 'context') toggleContextPanel();
+    },
+  });
   const openSearchResult = (result) => {
     if (!result) return;
     if (result.targetType === 'world_entry' && result.entryId) {
@@ -6763,10 +6832,11 @@ export function StoryWriterWorkspace({
     }
   };
   const ignoreAutomaticContextEntry = React.useCallback((entryId) => {
-    setIgnoredAutomaticContextEntryIds((current) =>
-      current.includes(entryId) ? current : [...current, entryId],
-    );
-  }, []);
+    setHiddenMentions((current) => ({
+      ...current,
+      [mentionScope]: [...new Set([...(current[mentionScope] ?? []), entryId])],
+    }));
+  }, [mentionScope]);
   const unpinAllContextEntries = async () => {
     const pinnedEntries = projectWorldEntries.filter((entry) => entry.pinned);
     for (const entry of pinnedEntries) {
@@ -7032,7 +7102,7 @@ export function StoryWriterWorkspace({
       const range = inlineContinuityWarnings.find(
         (warning) =>
           warning.issueId === issueId &&
-          (passageStart === undefined || warning.range.start === passageStart),
+          (passageStart === undefined || (warning.sourceStart ?? warning.range.start) === passageStart),
       )?.range;
       setSelectedContinuityIssueId(issueId);
       // Opening Context can collapse the audit panel on compact windows. Keep the
@@ -7179,7 +7249,11 @@ export function StoryWriterWorkspace({
       if (response.parsed_response?.status !== 'success') {
         throw new Error('Selection response incomplete. No changes were staged.');
       }
-      const suggestion = { ...suggestionFromResponse(response, activeSelectionRange, workflow), targetId: reviewTargetId };
+      const suggestion = {
+        ...suggestionFromResponse(response, activeSelectionRange, workflow),
+        targetId: reviewTargetId,
+        editEvidence: bindEditEvidence(response.parsed_response.metadata, aiSession.interpretationSnapshot().get(sessionKey)),
+      };
       appendSelectionAiAssistantResult(sessionKey, workflow, response, suggestion);
       stageInlineSuggestion(suggestion, suggestion.title, 'sparkles');
       setSelectionAiState({ action: null, error: null, startedAtMs: null });
@@ -7194,8 +7268,33 @@ export function StoryWriterWorkspace({
     }
   };
 
-  const acceptInlineSuggestion = (suggestionId) => {
+  /** A staged continuity diff can outlive a supporting draft or even its originating audit. */
+  const requireFreshIssues = async (issues) => {
+    if (issues.some((item) => staleIssueIds.includes(item.id)) || !(await checkIssueEvidence(issues))) {
+      toast('The supporting evidence changed or could not be verified. Run the audit again.', 'info');
+      return false;
+    }
+    return true;
+  };
+  const acceptInlineSuggestion = async (suggestionId) => {
     if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
+    if (inlineSuggestion.editEvidence) {
+      const token = inlineSuggestionStageTokenRef.current;
+      const valid = await checkEditEvidence(
+        editorHistoryScopeKey, inlineSuggestion.editEvidence, interpretation, loadedSearchDocuments,
+      );
+      if (token !== inlineSuggestionStageTokenRef.current) return;
+      if (!valid || latestSearchDocuments.current !== loadedSearchDocuments ||
+          interpretation !== aiSession.interpretationSnapshot().get(activeAssistantConversationKey)) {
+        toast('The evidence for this edit changed. Ask the assistant to review it again.', 'info');
+        return;
+      }
+    }
+    if (inlineSuggestion.auditIssues) {
+      const token = inlineSuggestionStageTokenRef.current;
+      if (!(await requireFreshIssues(inlineSuggestion.auditIssues)) ||
+          token !== inlineSuggestionStageTokenRef.current) return;
+    }
     const review = reviewInlineAcceptance(documentContentRef.current, inlineSuggestion, reviewTargetRef.current);
     if (review.status === 'relocated') {
       stageInlineSuggestion(review.suggestion, 'The passage moved. Review the new location and accept again.', 'info');
@@ -7295,7 +7394,8 @@ export function StoryWriterWorkspace({
     };
   };
 
-  const stageContinuityIssueEdit = (issue) => {
+  const stageContinuityIssueEdit = async (issue) => {
+    if (!(await requireFreshIssues([issue]))) return;
     const suggestion = continuitySuggestionFromIssue(issue);
     if (!suggestion) {
       toast('This continuity issue does not include a manuscript diff.', 'info');
@@ -7311,10 +7411,11 @@ export function StoryWriterWorkspace({
       return;
     }
 
-    stageInlineSuggestion(resolvedSuggestion, 'Continuity changes ready', 'shield');
+    stageInlineSuggestion({ ...resolvedSuggestion, auditIssues: [issue] }, 'Continuity changes ready', 'shield');
   };
 
-  const stageAllContinuityIssueEdits = (issues = []) => {
+  const stageAllContinuityIssueEdits = async (issues = []) => {
+    if (!(await requireFreshIssues(issues))) return;
     const suggestions = issues.map(continuitySuggestionFromIssue).filter(Boolean);
     if (!suggestions.length) {
       toast('No continuity diffs are available to preview.', 'info');
@@ -7345,7 +7446,7 @@ export function StoryWriterWorkspace({
       );
       return;
     }
-    stageInlineSuggestion(resolvedSuggestion, 'Continuity changes ready', 'shield');
+    stageInlineSuggestion({ ...resolvedSuggestion, auditIssues: issues }, 'Continuity changes ready', 'shield');
   };
 
   const stageRevisionPreviewDiff = (preview, currentContent) => {
@@ -7411,10 +7512,14 @@ export function StoryWriterWorkspace({
         aiOperation: aiApproval(),
         contextDocuments: pinnedDocumentContextDocuments,
       });
-      if (response) {
+      if (response && assistantProjectPathRef.current === editorHistoryScopeKey) {
         setContinuityAuditResultsByDocument((current) => ({
           ...current,
-          [auditKey]: { ...response, auditedContent: activeContinuityDocument.content },
+          [auditKey]: {
+            ...response,
+            auditedContent: activeContinuityDocument.content,
+            interpretation: aiSession.interpretationSnapshot().get(activeAssistantConversationKey),
+          },
         }));
         const issueTotal = continuityAuditIssueCounts(response.issues || []).total;
         if (response.parsed_response?.status === 'not_run') {
@@ -7454,11 +7559,19 @@ export function StoryWriterWorkspace({
       return;
     }
 
+    const pendingKey = JSON.stringify([reviewTargetId, issue.id]);
+    if (issueDecisions.current.has(pendingKey)) return;
+    issueDecisions.current.add(pendingKey);
     try {
-      await onUpdateContinuityIssueState(activeContinuityDocument.document_id, issue, status);
+      if (!(await requireFreshIssues([issue]))) return;
+      await onUpdateContinuityIssueState(
+        activeContinuityDocument.document_id, issue, status, loadedSearchDocuments,
+      );
       setContinuityAuditResultsByDocument((current) => {
         const result = current[activeContinuityDocumentKey];
-        if (!result) return current;
+        // Other decisions may already have cloned this audit. An untouched issue still
+        // has its original identity. A new audit creates new objects even for matching IDs.
+        if (!result?.issues?.includes(issue)) return current;
         return {
           ...current,
           [activeContinuityDocumentKey]: {
@@ -7478,6 +7591,8 @@ export function StoryWriterWorkspace({
       toast(`Continuity issue ${label}.`, status === 'resolved' ? 'check' : 'shield');
     } catch (error) {
       toast(String(error), 'info');
+    } finally {
+      issueDecisions.current.delete(pendingKey);
     }
   };
 
@@ -8101,6 +8216,9 @@ export function StoryWriterWorkspace({
               projectPath={project?.path || workspace?.root_path || ''}
               loadedDocuments={loadedSearchDocuments}
               onOpenResult={openSearchResult}
+              currentStoryId={activeDocumentIsManuscript ? activeDocument.story_id : null}
+              viewpoints={workspace?.world_entries}
+              onOpenCitation={openCitation}
             />
           ) : (
             <aside className="sidebar mode-aside">
@@ -8116,6 +8234,16 @@ export function StoryWriterWorkspace({
               loading={continuityAuditLoading}
               error={continuityAuditError}
               onRun={runContinuityAuditForActiveDocument}
+              onOpenCitation={async (anchor) => {
+                const issue = allContinuityIssues.find((item) => item.evidence?.includes(anchor));
+                if (await openCitation(anchor) && issue &&
+                    anchor.source.kind === 'manuscript' &&
+                    anchor.source.story_id === activeDocument?.story_id &&
+                    anchor.source.document_id === activeDocument?.document_id) {
+                  setSelectedContinuityIssueId(issue.id);
+                }
+              }}
+              staleIssueIds={staleIssueIds}
               onStageIssueEdit={stageContinuityIssueEdit}
               onStageAllIssueEdits={stageAllContinuityIssueEdits}
               selectedIssueId={selectedContinuityIssueId}
@@ -8140,6 +8268,7 @@ export function StoryWriterWorkspace({
                 onCreateEvent={onCreateTimelineEvent}
                 onUpdateEvent={onUpdateTimelineEvent}
                 onDeleteEvent={onDeleteTimelineEvent}
+              focusAnchor={focusAnchor}
               />
             </aside>
           ) : (
@@ -8161,6 +8290,8 @@ export function StoryWriterWorkspace({
               dirty={!!documentDirty}
               currentContent={documentContent || ''}
               onPreviewRevisionDiff={stageRevisionPreviewDiff}
+              diskVersion={activeOpenDocumentTab?.diskVersion}
+              onWorldRestored={(saved) => onWorldMemorySaved?.(saved, activeOpenDocumentTab?.diskVersion)}
             />
           ) : (
             <aside className="sidebar mode-aside">
@@ -8239,6 +8370,7 @@ export function StoryWriterWorkspace({
             rightPanelMode === 'assistant' ? (
               <AssistantChatView
                 key={activeAssistantConversationKey || 'assistant'}
+                onOpenCitation={openCitation}
                 activeDocument={activeDocument}
                 contextCandidates={assistantContextCandidates}
                 contextBudget={assistantContextBudget}
@@ -8312,7 +8444,17 @@ export function StoryWriterWorkspace({
                     }
                     // Hold the initiating target through tab switches and message retries.
                     if (response?.staged_edit) {
-                      return { ...response, staged_edit: { ...response.staged_edit, targetId: reviewTargetId } };
+                      return {
+                        ...response,
+                        staged_edit: {
+                          ...response.staged_edit,
+                          targetId: reviewTargetId,
+                          editEvidence: bindEditEvidence(
+                            response.parsed_response?.metadata,
+                            aiSession.interpretationSnapshot().get(sessionKey),
+                          ),
+                        },
+                      };
                     }
                     return response;
                   } catch (error) {
@@ -8351,6 +8493,12 @@ export function StoryWriterWorkspace({
                 onOpenWorldEntry={openWorldEntry}
                 onSetContextEntryPin={setWorldEntryPin}
                 onIgnoreAutomaticEntry={ignoreAutomaticContextEntry}
+                onOpenCitation={openCitation}
+                focusAnchor={focusAnchor}
+                sourceAnchor={sourceAnchor}
+                onEntityLinksSaved={onEntityLinksSaved}
+                onWorldMemorySaved={onWorldMemorySaved}
+                loadedDocuments={loadedSearchDocuments}
                 onSelectContinuityIssue={selectContinuityIssue}
               />
             )
@@ -8501,7 +8649,7 @@ export function StoryWriterWorkspace({
         }}
         onConfirm={confirmDeleteWorldEntry}
       />
-      <AiOperationReview session={aiSession} />
+      <AiOperationReview session={aiSession} viewpoints={workspace?.world_entries} onOpenCitation={openCitation} />
       {activeOperation && (!contextVisible || rightPanelMode !== 'assistant') && (
         <div className="ai-operation-stop">
           <span role="status">{activeOperation.phase}</span>
@@ -8660,12 +8808,20 @@ function ProjectWorldContextPanel({
   onSetContextEntryPin,
   onIgnoreAutomaticEntry,
   onSelectContinuityIssue,
+  onOpenCitation,
+  focusAnchor,
+  sourceAnchor,
+  loadedDocuments,
+  onEntityLinksSaved,
+  onWorldMemorySaved,
 }) {
+  const [scene, setScene] = useState({ mode: 'research' });
+  const [pendingScene, setPendingScene] = useState(null);
   const contextModel = buildDerivedContextPanelModel({
     workspace,
     activeDocument,
     activeDocumentTitle,
-    activeDocumentContent: activeDocumentContent || activeDocument?.content || '',
+    activeDocumentContent: activeDocumentContent ?? activeDocument?.content ?? '',
     documentDirty,
     activeTab,
     entry,
@@ -8696,6 +8852,45 @@ function ProjectWorldContextPanel({
         onSelectContinuityIssue,
       }}
     >
+      {focusAnchor && ['world_entry', 'manuscript'].includes(focusAnchor.source.kind) &&
+        !['body', 'title'].includes(focusAnchor.field) && <FocusedEvidence anchor={focusAnchor} />}
+      {activeTab?.kind === 'worldEntry' && (
+        <div className="story-memory-world">
+        <ScenePolicyFields
+          value={pendingScene ?? scene}
+          dirty={!!pendingScene}
+          viewpoints={workspace?.world_entries}
+          onChange={setPendingScene}
+          onApply={() => {
+            if (pendingScene) setScene(pendingScene);
+            setPendingScene(null);
+          }}
+        />
+        <WorldFactReview
+          key={JSON.stringify([workspace.root_path, activeTab.entryId])}
+          scene={scene}
+          sourceAnchor={sourceAnchor}
+          loadedDocuments={loadedDocuments}
+          projectPath={workspace.root_path}
+          entryId={activeTab.entryId}
+          dirty={documentDirty || activeTab.saving}
+          diskVersion={activeTab.diskVersion}
+          onSaved={(saved) => onWorldMemorySaved?.(saved, activeTab.diskVersion)}
+          onOpenSource={onOpenCitation}
+          focusAnchor={focusAnchor?.source.kind === 'world_fact' ? focusAnchor : null}
+        />
+        </div>
+      )}
+      {activeDocument && activeTab?.kind === 'manuscript' && (
+        <EntityMentionChoices
+          projectPath={workspace.root_path}
+          document={activeDocument}
+          text={activeDocumentContent ?? activeDocument.content}
+          dirty={documentDirty || activeTab.saving}
+          entries={workspace.world_entries ?? EMPTY_WORLD_ENTRIES}
+          onSaved={(result) => onEntityLinksSaved?.(result, activeTab.diskVersion)}
+        />
+      )}
       <InlineContinuityWarningSummary
         warning={selectedInlineContinuityWarning}
         issue={selectedContinuityIssue}

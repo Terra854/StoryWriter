@@ -13,7 +13,7 @@ import {
 
 import type { WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
 import { buildInlineEntityLinks } from './inline-entity-links.store';
-import type { InlineEntityLinkInteraction } from './inline-entity-links.types';
+import type { InlineEntityLink, InlineEntityLinkInteraction } from './inline-entity-links.types';
 
 /**
  * Performs the inline Entity Links Extension operation used by the Inline entity links
@@ -24,18 +24,19 @@ export function inlineEntityLinksExtension(
   documentId: string,
   onOpenEntry?: (entryTarget: string) => void,
   onPeekEntry?: (interaction: InlineEntityLinkInteraction) => void,
+  links: InlineEntityLink[] = [],
 ): Extension[] {
   const decorationPlugin = ViewPlugin.fromClass(
     class {
       decorations: DecorationSet;
 
       constructor(view: EditorView) {
-        this.decorations = buildDecorations(view, entries, documentId);
+        this.decorations = buildDecorations(view, entries, documentId, links);
       }
 
       update(update: ViewUpdate) {
         if (update.docChanged) {
-          this.decorations = buildDecorations(update.view, entries, documentId);
+          this.decorations = buildDecorations(update.view, entries, documentId, links);
         }
       }
     },
@@ -78,8 +79,9 @@ function buildDecorations(
   view: EditorView,
   entries: WorkspaceWorldEntry[],
   documentId: string,
+  links: InlineEntityLink[],
 ): DecorationSet {
-  const decorations = buildInlineEntityLinks(view.state.doc.toString(), entries, documentId)
+  const decorations = buildInlineEntityLinks(view.state.doc.toString(), entries, documentId, links)
     .filter((link) => link.range_end <= view.state.doc.length)
     .map((link) =>
       Decoration.mark({

@@ -25,7 +25,7 @@ export function buildInlineContinuityWarnings(
     return { warnings: [], skippedIssueIds: input.issues.map((issue) => issue.id) };
   }
 
-  return projectInlineContinuityWarnings(
+  const result = projectInlineContinuityWarnings(
     {
       documentId: input.documentId,
       documentLength: input.content.length,
@@ -33,6 +33,27 @@ export function buildInlineContinuityWarnings(
     },
     input.evidence,
   );
+  if (!result.warnings.length || !input.content.includes('\r\n')) return result;
+
+  // Map the distinct raw UTF-16 boundaries in a single scan. Ranges may overlap.
+  // Keep the original start for callbacks shared with the source-based review panel.
+  const offsets = new Map<number, number>();
+  const endpoints = result.warnings.flatMap(({ range }) => [range.start, range.end]);
+  let removed = 0;
+  let next = input.content.indexOf('\r\n');
+  for (const position of endpoints.sort((a, b) => a - b)) {
+    while (next >= 0 && next + 2 <= position) {
+      removed++;
+      next = input.content.indexOf('\r\n', next + 2);
+    }
+    offsets.set(position, position - removed);
+  }
+  for (const warning of result.warnings) {
+    const { start, end } = warning.range;
+    warning.sourceStart = start;
+    warning.range = { start: offsets.get(start)!, end: offsets.get(end)! };
+  }
+  return result;
 }
 
 /**

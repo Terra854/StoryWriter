@@ -210,23 +210,33 @@ pub fn pack_candidates(
 
 /// Canonical rendering for evidence shared by chat, broad rewrites and continuity.
 pub fn evidence_block(candidates: &[ContextEntryCandidate]) -> String {
-    if candidates.is_empty() {
-        return "None".to_owned();
+    let records = if candidates.is_empty() {
+        "None".to_owned()
+    } else {
+        candidates
+            .iter()
+            .map(|candidate| {
+                format!(
+                    "- [{} / {}] {}: {} ({})",
+                    candidate.source,
+                    candidate.inclusion,
+                    candidate.title,
+                    candidate.content,
+                    candidate.reason
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let scope = super::disclosure::approved_scene();
+    if scope.mode == "scene" {
+        if let Some(year) = scope.cutoff {
+            // A viewpoint identifier is an author-side preference, never permission
+            // to send that person's name, aliases, private sources or inferred secrets.
+            return format!("Scene cutoff year {year}. Viewpoint knowledge is unknown. Treat undated narrative as unverified.\n{records}");
+        }
     }
-    candidates
-        .iter()
-        .map(|candidate| {
-            format!(
-                "- [{} / {}] {}: {} ({})",
-                candidate.source,
-                candidate.inclusion,
-                candidate.title,
-                candidate.content,
-                candidate.reason
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    records
 }
 
 /// Re-render the last user message after each omission. The callback owns the

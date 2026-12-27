@@ -122,6 +122,24 @@ pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String
     documents.sort_by_key(|document| document.display_order);
     let world_categories = read_world_categories(root)?;
     let world_entries = read_world_entries(root)?;
+    // Projecting links is read-only. Never rewrite author files during a refresh.
+    for document in documents.iter_mut().filter(|doc| !doc.entity_links.is_empty()) {
+        let body =
+            manuscript_metadata_path(root, &document.story_id, &document.id)?.with_extension("md");
+        if let Ok(content) = fs::read_to_string(body) {
+            crate::services::context::inline_entity_links::resolve_links(
+                document,
+                &manifest.id,
+                &content,
+                &content,
+                &world_entries,
+            );
+        } else {
+            for link in &mut document.entity_links {
+                link.status = "missing".into();
+            }
+        }
+    }
     let calendar = crate::services::world_store::calendar_configuration::read_calendar(root)?;
     let timeline_events =
         crate::services::world_store::timeline_events::read_timeline_events(root)?;
@@ -173,9 +191,25 @@ pub fn read_document(
     let root = root.as_ref();
     let raw = fs::read_to_string(manuscript_metadata_path(root, story_id, document_id)?)
         .map_err(|e| e.to_string())?;
-    let metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let content_path = join_project_path(root, &metadata.content_path)?;
+    if metadata.id != document_id
+        || metadata.story_id != story_id
+        || content_path
+            != manuscript_metadata_path(root, story_id, document_id)?.with_extension("md")
+    {
+        return Err("Document identity mismatch.".into());
+    }
     let content = fs::read_to_string(content_path).map_err(|error| error.to_string())?;
+    if !metadata.entity_links.is_empty() {
+        crate::services::context::inline_entity_links::resolve_links(
+            &mut metadata,
+            &read_manifest(root)?.id,
+            &content,
+            &content,
+            &read_world_entries(root)?,
+        );
+    }
 
     Ok(ProjectDocumentContent {
         disk_version: Some(disk_version(&[Some(&raw), Some(&content)])),
@@ -507,6 +541,17 @@ pub(crate) fn save_document_internal(
     }
     let previous_content = fs::read_to_string(&content_path).map_err(|e| e.to_string())?;
     check_version(expected, &disk_version(&[Some(&raw), Some(&previous_content)]))?;
+    // Save, restoration and accepted edits share this transaction. Preserve unresolved
+    // anchors so restoring a previous quotation can recover the original binding.
+    if !metadata.entity_links.is_empty() {
+        crate::services::context::inline_entity_links::resolve_links(
+            &mut metadata,
+            &read_manifest(root)?.id,
+            &previous_content,
+            content,
+            &read_world_entries(root)?,
+        );
+    }
     metadata.word_count = word_count(content);
     metadata.scene_count = scene_count(content);
     metadata.updated_at = now.clone();
@@ -676,7 +721,7 @@ fn read_document_metadata(
 }
 
 /// Project IDs are path components, never absolute paths or relative traversal.
-fn manuscript_metadata_path(
+pub(crate) fn manuscript_metadata_path(
     root: &Path,
     story_id: &str,
     document_id: &str,

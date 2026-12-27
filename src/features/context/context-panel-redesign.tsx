@@ -83,6 +83,12 @@ function ContextSection({
         {section.meta && <span>{section.meta}</span>}
       </div>
       {section.budget && <ContextBudgetAwarenessView budget={section.budget} />}
+      {section.items.some((item) => item.actionLabel === 'Hide suggestion') && (
+        <p className="derived-context-empty">
+          Hiding only affects this panel. Exclude the source in the request preview to keep it out
+          of a send.
+        </p>
+      )}
       {section.items.length > 0 ? (
         <div className="derived-context-list">
           {section.items.map((item) => (
@@ -144,7 +150,8 @@ function ContextItem({
           type="button"
           className="derived-context-action"
           onClick={() => {
-            if (item.actionLabel === 'Dismiss') actions.onIgnoreAutomaticEntry?.(item.entryId!);
+            if (item.actionLabel === 'Hide suggestion')
+              actions.onIgnoreAutomaticEntry?.(item.entryId!);
             else
               actions.onSetContextEntryPin?.(item.entryId!, item.actionLabel !== 'Unpin context');
           }}

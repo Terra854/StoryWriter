@@ -14,6 +14,22 @@ pub struct ReadWorldEntryRequest {
     pub entry_id: String,
 }
 
+/// A proposal or single author decision bound to the exact reviewed world entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewWorldFactRequest {
+    pub project_path: String,
+    pub entry_id: String,
+    pub expected_disk_version: String,
+    pub action: String,
+    pub fact_id: Option<String>,
+    pub predicate: Option<String>,
+    pub value: Option<String>,
+    pub source: Option<String>,
+    pub provenance: Option<super::story_memory::EvidenceAnchor>,
+    pub valid_from: Option<i32>,
+    pub valid_to: Option<i32>,
+}
+
 /// Carries World Fact Input data across the World store edit world entries backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorldFactInput {
@@ -73,6 +89,9 @@ pub struct UpdateWorldEntryRequest {
 pub struct WorldEntryDetailsResponse {
     #[serde(default)]
     pub disk_version: String,
+    /// Research classifications stay aligned with fact positions even for duplicate IDs.
+    #[serde(default)]
+    pub assessments: Vec<crate::services::world_store::fact_policy::FactAssessment>,
     pub entry: WorldEntry,
     pub notes: String,
     pub facts: Vec<WorldFact>,

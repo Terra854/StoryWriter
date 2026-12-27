@@ -23,7 +23,8 @@ review.
 - Formatted Markdown editing with source-mode escape hatch.
 - Multiple document tabs, dirty-state tracking, save prompts, and restore
   behavior.
-- Search across manuscripts and world entries.
+- [Offline passage search and source review](docs/author-workflows.md#find-evidence) across chapters, world entries, facts and timeline events.
+- Author-reviewed world facts, dated scene context and reversible world-entry history.
 - Reviewable inline diffs for AI-assisted edits.
 - Optional AI assistant, rewrite, continuity, and context workflows.
 - Model profile management for local or hosted OpenAI-compatible endpoints.

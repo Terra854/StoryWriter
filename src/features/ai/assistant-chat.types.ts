@@ -2,6 +2,7 @@
  * Defines TypeScript contracts for Assistant chat. These shapes mirror backend responses,
  * project files, or shared UI state used by the ai code.
  */
+import type { SourceExcerpt } from '../search/story-memory.types';
 import type { AiApproval } from './ai-operation';
 import type { ProjectWorkspace, ProjectDocumentContent } from '../workspace/projectWorkspace.types';
 import type { PinContextCandidate } from '../context/pin-context-entries.types';
@@ -82,6 +83,8 @@ export interface AssistantContextDocumentInput {
 export interface AssistantChatMessage {
   /** Local validation guidance is never attached to subsequent prompt messages. */
   reviewAdvice?: string[];
+  /** Local links stay out of the historical role/text prompt projection. */
+  evidence?: SourceExcerpt[];
   id: string;
   role: 'user' | 'assistant' | string;
   text: string;
@@ -252,5 +255,5 @@ export interface AssistantRetrievalDocument {
  */
 export type AssistantActiveDocumentInput = Pick<
   ProjectDocumentContent,
-  'story_id' | 'document_id' | 'title' | 'content' | 'word_count' | 'scene_count'
+  'story_id' | 'document_id' | 'title' | 'content' | 'word_count' | 'scene_count' | 'entity_links'
 >;

@@ -56,14 +56,29 @@ export interface ManuscriptHistoryDepth {
 }
 
 /**
- * Describes the Manuscript Editor Props shape used by the Manuscript Editor workflow.
+ * Describes a local scroll or a guarded cross-document passage jump.
  */
+export interface ManuscriptScrollTarget {
+  position: number;
+  revision: number;
+  /** The editor may render another chapter during an asynchronous evidence jump. */
+  evidence?: {
+    documentKey: string;
+    historyScopeKey: string;
+    quote: string;
+    before?: string;
+    after?: string;
+    onStale: () => void;
+  };
+}
+
+/** Inputs for the current document and its editor state. */
 interface ManuscriptEditorProps {
   documentKey?: string | null;
   value: string;
   onChange: (value: string) => void;
   onCursorPositionChange?: (position: ManuscriptCursorPosition) => void;
-  scrollTarget?: { position: number; revision: number } | null;
+  scrollTarget?: ManuscriptScrollTarget | null;
   externalValueRevision?: number;
   externalValueAddsToHistory?: boolean;
   historyScopeKey?: string | null;
@@ -138,7 +153,9 @@ export function ManuscriptEditor({
   const extensionsRef = useRef(extensions);
   const valueRef = useRef(value);
   const lastExternalValueRevisionRef = useRef(externalValueRevision);
-  const lastScrollTargetRevisionRef = useRef(scrollTarget?.revision ?? 0);
+  const lastScrollTargetRevisionRef = useRef(
+    scrollTarget?.evidence ? null : (scrollTarget?.revision ?? 0),
+  );
 
   const reportCursorPosition = useCallback((view: EditorView) => {
     const selection = view.state.selection.main;
@@ -202,7 +219,10 @@ export function ManuscriptEditor({
   );
 
   const updateEditorValueFromProp = useCallback(
-    (view: EditorView, nextValue: string, addToHistory = false) => {
+    (view: EditorView, rawValue: string, addToHistory = false) => {
+      // CodeMirror normalizes existing line endings at construction. Comparing a raw CRLF
+      // prop to that document would insert another line break and dirty it on open.
+      const nextValue = rawValue.replace(/\r\n?/g, '\n');
       if (view.state.doc.toString() === nextValue) {
         valueRef.current = nextValue;
         return;
@@ -332,12 +352,42 @@ export function ManuscriptEditor({
     const view = viewRef.current;
     if (!view || !scrollTarget) return;
     if (scrollTarget.revision === lastScrollTargetRevisionRef.current) return;
+    const { evidence, position: rawStart } = scrollTarget;
+    if (
+      evidence &&
+      (documentKey !== evidence.documentKey || historyScopeKey !== evidence.historyScopeKey)
+    )
+      return;
     lastScrollTargetRevisionRef.current = scrollTarget.revision;
+    if (evidence) {
+      // Raw file offsets include both halves of CRLF. CodeMirror stores a single line break.
+      const prefix = value.slice(0, rawStart);
+      const from = prefix.replace(/\r\n?/g, '\n').length;
+      const quote = evidence.quote.replace(/\r\n?/g, '\n');
+      const to = from + quote.length;
+      if (
+        !quote ||
+        rawStart < 0 ||
+        to > view.state.doc.length ||
+        !prefix.endsWith(evidence.before ?? '') ||
+        !value.slice(rawStart + evidence.quote.length).startsWith(evidence.after ?? '') ||
+        view.state.sliceDoc(from, to) !== quote
+      ) {
+        evidence.onStale();
+        return;
+      }
+      view.dispatch({
+        selection: { anchor: from, head: to },
+        effects: EditorView.scrollIntoView(from, { y: 'center' }),
+      });
+      view.focus();
+      return;
+    }
     const position = Math.min(Math.max(0, scrollTarget.position), view.state.doc.length);
     view.dispatch({
       effects: EditorView.scrollIntoView(position, { y: 'center' }),
     });
-  }, [scrollTarget]);
+  }, [documentKey, historyScopeKey, scrollTarget, value]);
 
   return <div ref={hostRef} className={className} />;
 }

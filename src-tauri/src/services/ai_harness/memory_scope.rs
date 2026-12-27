@@ -1,0 +1,756 @@
+//! Project approved manuscript and record text into one frozen, versioned evidence set.
+//! The search ranker receives only eligible sources. A model request can never grant access.
+use super::disclosure::{project_input, Scope, Sources};
+use crate::models::{
+    ai_harness_assistant_chat::{AssistantAvailableDocument, AssistantLoadedDocument},
+    context_pin_context_entries::ContextEntryCandidate,
+    project_workspace::ProjectWorkspace,
+    story_memory::{make_anchor, source_version, EvidenceAnchor, SourceDependency, SourceKey},
+    world_entry::WorldEntry,
+};
+use crate::services::{
+    search::retrieval::{rank_passages, read_owned_text, RankedSource},
+    world_store::fact_policy::{
+        classify_chronology_event, classify_facts, fact_text, read_world_facts,
+    },
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
+
+/// Scope decisions use canonical owner keys even though older provider paths use story/item.
+fn owner(project: &str, story: &str, document: &str) -> SourceKey {
+    let manuscript = story != "world-entry";
+    SourceKey {
+        project_id: project.into(),
+        kind: if manuscript { "manuscript" } else { "world_entry" }.into(),
+        story_id: manuscript.then(|| story.into()),
+        document_id: document.into(),
+    }
+}
+
+/// An excerpt is tied to the exact version used for ranking, including unsaved drafts.
+#[derive(Default, Serialize)]
+pub(super) struct Evidence {
+    pub candidates: Vec<ContextEntryCandidate>,
+    pub anchors: Vec<EvidenceAnchor>,
+    pub dependencies: Vec<SourceDependency>,
+    /// Selection workflows render the exact selected text separately from this
+    /// bounded neighborhood. The charged input includes both.
+    pub selection: Option<(usize, String)>,
+    #[serde(skip)]
+    pub body_sizes: BTreeMap<(String, String), usize>,
+    /// Full bodies stay in the request. This index lets a permitted, later follow-up
+    /// prove the exact identity of a complete body without a second copy of its text.
+    #[serde(skip)]
+    full_sources: BTreeMap<(String, String), (SourceKey, Option<String>, String, String)>,
+}
+
+/// Match only a candidate actually drawn from the frozen set. Never trust provider metadata.
+impl Evidence {
+    /// Full follow-up bodies must match the same version as the authorized snapshot.
+    pub fn anchor(&self, candidate: &ContextEntryCandidate) -> Option<EvidenceAnchor> {
+        self.candidates
+            .iter()
+            .position(|c| {
+                c.item_type == candidate.item_type
+                    && c.id == candidate.id
+                    && c.content == candidate.content
+            })
+            .map(|i| self.anchors[i].clone())
+            .or_else(|| {
+                let (source, story_name, title, version) =
+                    self.full_sources.get(&(candidate.item_type.clone(), candidate.id.clone()))?;
+                if *version != source_version(&candidate.content) {
+                    return None;
+                }
+                make_anchor(
+                    source.clone(),
+                    "body",
+                    title,
+                    story_name.clone(),
+                    &candidate.content,
+                    0,
+                    candidate.content.encode_utf16().count(),
+                )
+            })
+    }
+
+    /// Preserve original identifiers consumed by record dispute checks and follow-ups.
+    fn include(&mut self, anchor: EvidenceAnchor, reason: String, pinned: bool) {
+        let source = &anchor.source;
+        let (kind, id) = match source.kind.as_str() {
+            "manuscript" => (
+                "document",
+                format!(
+                    "{}:{}",
+                    source.story_id.as_deref().unwrap_or_default(),
+                    source.document_id
+                ),
+            ),
+            "world_entry" => ("world_entry", source.document_id.clone()),
+            _ => (source.kind.as_str(), format!("{}:{}", source.document_id, anchor.field)),
+        };
+        if self.candidates.iter().any(|c| c.item_type == kind && c.id == id) {
+            return;
+        }
+        let title = anchor
+            .story_name
+            .as_ref()
+            .map(|s| format!("{s} / {}", anchor.title))
+            .unwrap_or_else(|| anchor.title.clone());
+        self.candidates.push(ContextEntryCandidate {
+            item_type: kind.into(),
+            id,
+            title,
+            content: anchor.quote.clone(),
+            reason,
+            priority: if pinned { 0 } else { 20 + self.candidates.len() as i32 },
+            source: if pinned { "pinned" } else { "automatic" }.into(),
+            inclusion: if pinned { "guaranteed" } else { "selected" }.into(),
+        });
+        self.anchors.push(anchor);
+    }
+
+    /// Bind each permitted field to its source text and associated interpretation.
+    fn depend(&mut self, source: &SourceKey, field: &str, text: &str) {
+        self.dependencies.push(SourceDependency {
+            source: source.clone(),
+            field: field.into(),
+            version: source_version(text),
+        });
+    }
+}
+
+/// Internal builder result includes local explanations separately from the permitted catalog.
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub allowed: Sources,
+    pub catalog: Vec<AssistantAvailableDocument>,
+    pub world: Vec<WorldEntry>,
+    pub included: Vec<Value>,
+    pub omitted: Vec<Value>,
+    pub blockers: Vec<String>,
+    pub evidence: Evidence,
+    pub required_bytes: usize,
+}
+
+/// Resolve legacy IDs against the complete catalog before narrowing it to the approved set.
+fn selected_keys(
+    scope: &Scope,
+    project: &str,
+    catalog: &[AssistantAvailableDocument],
+    workspace: &ProjectWorkspace,
+) -> Result<HashSet<SourceKey>, String> {
+    if !matches!(scope.mode.as_str(), "" | "active" | "story" | "selected" | "project")
+        || scope.temporal.as_ref().is_some_and(|t| !matches!(t.mode.as_str(), "research" | "scene"))
+    {
+        return Err("invalid_scope".into());
+    }
+    let mut selected = HashSet::new();
+    let mut known: HashSet<_> =
+        catalog.iter().map(|d| owner(project, &d.story_id, &d.document_id)).collect();
+    if known.len() != catalog.len() {
+        return Err("invalid_scope".into());
+    }
+    for item in &workspace.world_entries {
+        known.insert(SourceKey {
+            project_id: project.into(),
+            kind: "world_fact".into(),
+            story_id: None,
+            document_id: item.id.clone(),
+        });
+    }
+    for event in &workspace.timeline_events {
+        known.insert(SourceKey {
+            project_id: project.into(),
+            kind: "timeline_event".into(),
+            story_id: None,
+            document_id: event.id.clone(),
+        });
+    }
+    if scope.mode == "selected" {
+        for key in &scope.source_keys {
+            if !known.contains(key) || !selected.insert(key.clone()) {
+                return Err("invalid_scope".into());
+            }
+        }
+        for id in &scope.document_ids {
+            let mut matches = catalog.iter().filter(|d| d.document_id == *id);
+            let doc = matches.next().ok_or("invalid_scope")?;
+            if matches.next().is_some() || !selected.insert(owner(project, &doc.story_id, id)) {
+                return Err("invalid_scope".into());
+            }
+        }
+    }
+    if scope.excluded_sources.iter().any(|key| key.project_id != project || !known.contains(key)) {
+        return Err("invalid_scope".into());
+    }
+    Ok(selected)
+}
+
+/// Read exactly one body using the workspace's validated metadata, with an explicit blank
+/// buffer winning over the saved file. Do not build the UI details response per document.
+fn load_body(
+    root: &Path,
+    workspace: &ProjectWorkspace,
+    doc: &AssistantAvailableDocument,
+    open: Option<&Value>,
+) -> Result<Value, String> {
+    let owned = if doc.story_id == "world-entry" {
+        workspace
+            .world_entries
+            .iter()
+            .any(|e| e.id == doc.document_id && e.project_id == workspace.project_id)
+    } else {
+        workspace
+            .stories
+            .iter()
+            .any(|s| s.id == doc.story_id && s.project_id == workspace.project_id)
+    };
+    if !owned {
+        return Err("invalid_source_owner".into());
+    }
+    if let Some(draft) = open {
+        return Ok(draft.clone());
+    }
+    let (path, word_count, scene_count) = if doc.story_id == "world-entry" {
+        let entry = workspace
+            .world_entries
+            .iter()
+            .find(|e| e.id == doc.document_id)
+            .ok_or("missing_source")?;
+        (entry.notes_path.as_str(), 0, 0)
+    } else {
+        let d = workspace
+            .documents
+            .iter()
+            .find(|d| d.story_id == doc.story_id && d.id == doc.document_id)
+            .ok_or("missing_source")?;
+        (d.content_path.as_str(), d.word_count, d.scene_count)
+    };
+    let content = read_owned_text(root, path, &doc.story_id, &doc.document_id)?;
+    Ok(json!(AssistantLoadedDocument {
+        story_id: doc.story_id.clone(),
+        document_id: doc.document_id.clone(),
+        title: doc.title.clone(),
+        word_count,
+        scene_count,
+        content
+    }))
+}
+
+/// Preserve every selected character while limiting only optional surrounding prose.
+/// Work in UTF-16 for the editor range and UTF-8 bytes for the provider allowance.
+fn selection_context(text: &str, range: &Value, window: usize) -> Result<(usize, String), String> {
+    let selection: crate::models::ai_harness_selection_edit::SelectionTextRange =
+        serde_json::from_value(range.clone()).map_err(|_| "invalid_selection")?;
+    let selected = super::text_edit::slice_by_utf16_range(text, selection.start, selection.end)
+        .filter(|slice| !slice.trim().is_empty() && *slice == selection.text)
+        .ok_or("stale_source")?;
+    let start = selected.as_ptr() as usize - text.as_ptr() as usize;
+    let end = start + selected.len();
+    let radius = (window / 16).min(2048);
+    let mut left = start.saturating_sub(radius);
+    let mut right = end.saturating_add(radius).min(text.len());
+    while !text.is_char_boundary(left) {
+        left += 1;
+    }
+    while !text.is_char_boundary(right) {
+        right -= 1;
+    }
+    let excerpt = format!(
+        "{}{}[selected text]{}{}",
+        if left > 0 { "…" } else { "" },
+        &text[left..start],
+        &text[end..right],
+        if right < text.len() { "…" } else { "" }
+    );
+    Ok((selected.len().saturating_add(excerpt.len()), excerpt))
+}
+
+/// Filter and freeze before retrieving any body or counting a match. Repeating this step at
+/// dispatch rejects changed documents without reopening files in follow-up model phases.
+pub(super) fn freeze(
+    root: &Path,
+    workspace: &ProjectWorkspace,
+    scope: &Scope,
+    input: &mut Value,
+    story: &str,
+    target: &str,
+    window: usize,
+) -> Result<Snapshot, String> {
+    let mut result = Snapshot::default();
+    let project = workspace.project_id.as_str();
+    let catalog = super::assistant_chat::build_document_catalog(workspace);
+    let selected = selected_keys(scope, project, &catalog, workspace)?;
+    let scene = scope.temporal.as_ref().is_some_and(|t| t.mode == "scene");
+    if scene && scope.temporal.as_ref().and_then(|t| t.cutoff).is_none() {
+        result.blockers.push("Set a scene cutoff year before sending.".into());
+    }
+    let mut pins: HashSet<_> = scope.pinned_sources.iter().cloned().collect();
+    for doc in input["context_documents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["source"] == "pinned")
+    {
+        pins.insert(owner(
+            project,
+            doc["story_id"].as_str().unwrap_or_default(),
+            doc["document_id"].as_str().unwrap_or_default(),
+        ));
+    }
+    let mut active = None;
+    let mut snapshots = Vec::new();
+    let mut ranked = Vec::new();
+    let mut classifications = BTreeMap::new();
+
+    let mut required_pin_bytes = 0usize;
+    for mut doc in catalog {
+        let key = owner(project, &doc.story_id, &doc.document_id);
+        let is_target = doc.story_id == story && doc.document_id == target;
+        let explicit_pin = pins.remove(&key);
+        doc.pinned |= explicit_pin;
+        let excluded = scope.excluded_sources.contains(&key);
+        let permitted = is_target
+            || scope.mode == "project"
+            || selected.contains(&key)
+            || (scope.mode == "story" && story != "world-entry" && doc.story_id == story);
+        if excluded || !permitted {
+            if doc.pinned {
+                result
+                    .blockers
+                    .push("A required pin is excluded or outside the approved scope.".into());
+            }
+            if is_target {
+                return Err("invalid_scope".into());
+            }
+            // This row only populates the author's local scope selector. It is never
+            // copied to the approved catalog, rendered prompt or retrieval corpus.
+            result.omitted.push(json!({"source":key,"story_id":doc.story_id,"document_id":doc.document_id,
+                "story_name":workspace.stories.iter().find(|s|s.id==doc.story_id).map(|s|&s.name),"title":doc.title,
+                "pinned":doc.pinned,"status":"omitted","reason":if doc.pinned{"excluded pin"}else if excluded{"excluded"}else{"outside scope"}}));
+            continue;
+        }
+        let story_name =
+            workspace.stories.iter().find(|s| s.id == doc.story_id).map(|s| s.name.clone());
+        let mut overlays = std::iter::once(&input["loaded_document"])
+            .chain(input["loaded_context_documents"].as_array().into_iter().flatten())
+            .filter(|v| v["story_id"] == doc.story_id && v["document_id"] == doc.document_id);
+        let open = overlays.next();
+        if let Some(first) = open {
+            if overlays.any(|other| {
+                other["content"] != first["content"] || other["title"] != first["title"]
+            }) {
+                return Err("ambiguous_open_buffer".into());
+            }
+        }
+        let snapshot = match load_body(root, workspace, &doc, open) {
+            Ok(snapshot) => snapshot,
+            Err(_) if is_target => return Err("stale_source".into()),
+            Err(_) => {
+                if doc.pinned {
+                    result.blockers.push(format!("Required pin unavailable: {}", doc.title));
+                }
+                result.omitted.push(json!({"source":key,"story_id":doc.story_id,"document_id":doc.document_id,
+                    "story_name":story_name,"title":doc.title,"pinned":doc.pinned,"status":"unresolved","reason":"source unavailable"}));
+                continue;
+            }
+        };
+        let text = snapshot["content"].as_str().ok_or("invalid_ai_request")?;
+        doc.title = snapshot["title"].as_str().unwrap_or_default().to_owned();
+        let reason = if text.is_empty() && open.is_some() {
+            "open blank draft"
+        } else if is_target {
+            "active target"
+        } else if doc.pinned {
+            "required pin"
+        } else {
+            "available for retrieval"
+        };
+        result.included.push(json!({"source":key,"story_id":doc.story_id,"document_id":doc.document_id,"story_name":story_name,"title":doc.title,
+           "pinned":doc.pinned,"reason":reason,"status":if doc.pinned||is_target{"selected"}else{"available"}}));
+        let pair = (doc.story_id.clone(), doc.document_id.clone());
+        result.allowed.insert(pair.clone());
+        result.evidence.body_sizes.insert(pair, text.len());
+        let aliases = if let Some(entry) = workspace
+            .world_entries
+            .iter()
+            .find(|e| doc.story_id == "world-entry" && e.id == doc.document_id)
+        {
+            // Freeze aliases and authority even when the note is first used on a
+            // follow-up. A later workspace read cannot vouch for an earlier prompt.
+            result.evidence.depend(
+                &key,
+                "metadata",
+                &serde_json::to_string(entry).map_err(|_| "invalid_metadata")?,
+            );
+            let mut item = entry.clone();
+            item.pinned = doc.pinned;
+            item.name = doc.title.clone();
+            if open.is_some() {
+                item.summary = text.chars().take(320).collect();
+            }
+
+            result.world.push(item);
+            entry.aliases.clone()
+        } else {
+            let record = workspace
+                .documents
+                .iter()
+                .find(|d| d.story_id == doc.story_id && d.id == doc.document_id)
+                .ok_or("invalid_metadata")?;
+            result.evidence.depend(
+                &key,
+                "metadata",
+                &serde_json::to_string(record).map_err(|_| "invalid_metadata")?,
+            );
+            Vec::new()
+        };
+        if is_target {
+            if input["selection"].is_object() {
+                let selection = selection_context(text, &input["selection"], window)?;
+                result.required_bytes = result.required_bytes.saturating_add(selection.0);
+                result.evidence.selection = Some(selection);
+            } else {
+                result.required_bytes = result.required_bytes.saturating_add(text.len());
+            }
+            active = Some(snapshot);
+        } else {
+            if text.len() < window {
+                let id = if doc.story_id == "world-entry" {
+                    ("world_entry".to_string(), doc.document_id.clone())
+                } else {
+                    ("document".to_string(), format!("{}:{}", doc.story_id, doc.document_id))
+                };
+                result.evidence.full_sources.insert(
+                    id,
+                    (key.clone(), story_name.clone(), doc.title.clone(), source_version(text)),
+                );
+            }
+            if doc.pinned {
+                required_pin_bytes = required_pin_bytes.saturating_add(text.len());
+                result.required_bytes = result.required_bytes.saturating_add(text.len());
+                if text.trim().is_empty() {
+                    result.blockers.push(format!("Required pin is blank: {}", doc.title));
+                } else if text.len() <= window {
+                    let anchor = make_anchor(
+                        key.clone(),
+                        "body",
+                        &doc.title,
+                        story_name,
+                        text,
+                        0,
+                        text.encode_utf16().count(),
+                    )
+                    .ok_or("invalid_anchor")?;
+                    result.evidence.include(anchor, "Required pin".into(), true);
+                }
+            } else if !text.is_empty() {
+                ranked.push(RankedSource {
+                    source: key,
+                    field: "body".into(),
+                    title: doc.title.clone(),
+                    story_name,
+                    text: text.into(),
+                    aliases,
+                });
+            }
+            snapshots.push(snapshot);
+        }
+        result.catalog.push(doc);
+    }
+    let active = active.ok_or("stale_source")?;
+    if !input["loaded_document"].is_null() && input["loaded_document"] != active {
+        return Err("stale_source".into());
+    }
+    // Unattributed prior messages cannot be filtered by source or scene.
+    project_input(
+        input,
+        &result.allowed,
+        scope.mode == "project" && scope.excluded_sources.is_empty() && !scene,
+    )?;
+    input["loaded_document"] = active;
+    input["loaded_context_documents"] = Value::Array(snapshots);
+    collect_records(
+        root,
+        workspace,
+        scope,
+        &selected,
+        &mut ranked,
+        &mut classifications,
+        &mut result,
+    )?;
+    // An explicit record pin includes each complete eligible field. For a scene this
+    // cannot restore future facts, or turn an inaccessible set into a successful pin.
+    let mut covered = HashSet::new();
+    for record in ranked.iter().filter(|record| pins.contains(&record.source)) {
+        if record.text.trim().is_empty() {
+            continue;
+        }
+        covered.insert(record.source.clone());
+        required_pin_bytes = required_pin_bytes.saturating_add(record.text.len());
+        result.required_bytes = result.required_bytes.saturating_add(record.text.len());
+        if required_pin_bytes < window {
+            let anchor = make_anchor(
+                record.source.clone(),
+                &record.field,
+                &record.title,
+                None,
+                &record.text,
+                0,
+                record.text.encode_utf16().count(),
+            )
+            .ok_or("invalid_anchor")?;
+            let reason = classifications
+                .get(&(record.source.clone(), record.field.clone()))
+                .ok_or("invalid_scope")?;
+            result.evidence.include(anchor, format!("Required pin • {reason}"), true);
+        }
+    }
+    ranked.retain(|r| !covered.contains(&r.source));
+    pins.retain(|key| !covered.contains(key));
+    if !pins.is_empty() {
+        result.blockers.push("A required pin is missing or unavailable.".into());
+    }
+    if required_pin_bytes >= window {
+        result.blockers.push("Required pins exceed the context window. Remove a pin or choose a larger model window.".into());
+    }
+    let active_text = input["loaded_document"]["content"].as_str().unwrap_or_default();
+    let question = input["question"].as_str().or(input["instruction"].as_str()).unwrap_or_default();
+    let selection = input["selection"]["text"].as_str().unwrap_or_default();
+    let query = if !selection.is_empty() {
+        format!("{selection} {question}")
+    } else if !question.trim().is_empty() {
+        question.to_string()
+    } else {
+        active_text.chars().take(3000).collect()
+    };
+    let allowance = window.saturating_sub(required_pin_bytes).saturating_sub(question.len()) / 4;
+    // Leave space for the task, response and catalog. The fully rendered request is
+    // independently checked after any section routing, follow-up or repair.
+    let max_bytes = allowance.min(8192);
+    let passages = rank_passages(&ranked, &query, Some(story), 12, max_bytes);
+    let mut remaining = max_bytes;
+    for passage in passages {
+        let anchor = passage.anchor;
+        let mut reason = passage.reason;
+        if let Some(interpretation) =
+            classifications.get(&(anchor.source.clone(), anchor.field.clone()))
+        {
+            reason = format!("{reason} • {interpretation}");
+        } else if scene {
+            reason.push_str(" • Unverified scene evidence. Viewpoint knowledge is unknown.");
+        }
+        remaining = remaining.saturating_sub(anchor.quote.len());
+        result.evidence.include(anchor, reason, false);
+    }
+    // A saved link can resolve a shared alias that plain lexical ranking must leave
+    // ambiguous. Use only permitted entries and do not read note bodies again.
+    if remaining > 0 && !result.world.is_empty() {
+        let links = if story != "world-entry"
+            && workspace.documents.iter().any(|doc| {
+                doc.story_id == story && doc.id == target && !doc.entity_links.is_empty()
+            }) {
+            crate::services::context::inline_entity_links::links_for_draft(
+                root,
+                story,
+                target,
+                active_text,
+                &result.world,
+            )?
+        } else {
+            Vec::new()
+        };
+        let pinned = result.world.iter().filter(|w| w.pinned).map(|w| w.id.clone()).collect();
+        let suggestions=crate::services::context::automatic_suggestions_projection::project_linked_context_entries(
+            &result.world,active_text,selection,question,&pinned,&HashSet::new(),&links);
+        for suggestion in suggestions.into_iter().take(8) {
+            if remaining == 0 {
+                break;
+            }
+            let candidate = suggestion.candidate;
+            let Some(source) = ranked
+                .iter()
+                .find(|s| s.source.kind == "world_entry" && s.source.document_id == candidate.id)
+            else {
+                continue;
+            };
+            if result.evidence.anchors.iter().any(|a| a.source == source.source) {
+                continue;
+            }
+            if let Some(passage) =
+                rank_passages(std::slice::from_ref(source), &source.title, None, 1, remaining).pop()
+            {
+                remaining = remaining.saturating_sub(passage.anchor.quote.len());
+                result.evidence.include(passage.anchor, candidate.reason, false);
+            }
+        }
+    }
+    // Preview badges follow the selected excerpt, while rows that were merely
+    // authorized remain available for a later, bounded context request.
+    for (index, anchor) in result.evidence.anchors.iter().enumerate() {
+        if let Some(row) = result.included.iter_mut().find(|v| v["source"] == json!(anchor.source))
+        {
+            row["pinned"] = json!(super::budget::required(&result.evidence.candidates[index]));
+            row["status"] = json!("selected");
+            row["reason"] = json!(result.evidence.candidates[index].reason);
+            row["anchor"] = json!(anchor);
+        }
+    }
+    Ok(result)
+}
+
+/// Apply field-level authority and chronology before any name lookup or lexical ranking.
+fn collect_records(
+    root: &Path,
+    workspace: &ProjectWorkspace,
+    scope: &Scope,
+    selected: &HashSet<SourceKey>,
+    ranked: &mut Vec<RankedSource>,
+    classifications: &mut BTreeMap<(SourceKey, String), String>,
+    result: &mut Snapshot,
+) -> Result<(), String> {
+    let project = workspace.project_id.as_str();
+    // A note and its facts are independent choices. Excluding the owner closes both.
+    for entry in &workspace.world_entries {
+        let note = owner(project, "world-entry", &entry.id);
+        let key = SourceKey { kind: "world_fact".into(), ..note.clone() };
+        let mut row = json!({"source":key,"story_id":"world-fact","document_id":entry.id,"title":format!("{} — facts",entry.name),
+            "reason":"outside scope","status":"omitted","pinned":false});
+        if scope.excluded_sources.contains(&note) || scope.excluded_sources.contains(&key) {
+            row["reason"] = json!("excluded");
+        }
+        if scope.excluded_sources.contains(&note)
+            || scope.excluded_sources.contains(&key)
+            || (scope.mode != "project" && !selected.contains(&key))
+        {
+            result.omitted.push(row);
+            continue;
+        }
+        if entry.project_id != project {
+            row["status"] = json!("unresolved");
+            row["reason"] = json!("source owner changed");
+            result.omitted.push(row);
+            continue;
+        }
+        let Ok(facts) = read_world_facts(root, &entry.id) else {
+            row["status"] = json!("unresolved");
+            row["reason"] = json!("facts unavailable");
+            result.omitted.push(row);
+            continue;
+        };
+        let mut eligible = false;
+        for (fact, assessment) in facts.iter().zip(classify_facts(&facts, scope.temporal.as_ref()))
+        {
+            if !assessment.eligible || fact.entry_id != entry.id {
+                continue;
+            }
+            eligible = true;
+            let text = fact_text(fact);
+            let meta = serde_json::to_string(fact).map_err(|_| "invalid_fact")?;
+            result.evidence.depend(&key, &format!("metadata:{}", fact.id), &meta);
+            classifications.insert(
+                (key.clone(), fact.id.clone()),
+                format!("{} • {}", assessment.classification, assessment.reason),
+            );
+            ranked.push(RankedSource {
+                source: key.clone(),
+                field: fact.id.clone(),
+                title: entry.name.clone(),
+                story_name: None,
+                text,
+                // A record can be independently approved. Only the note's scope
+                // grants permission to use its private aliases as retrieval clues.
+                aliases: if result.allowed.contains(&("world-entry".to_owned(), entry.id.clone())) {
+                    entry.aliases.clone()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        if eligible {
+            row["status"] = json!("available");
+            row["reason"] = json!("eligible facts only");
+            result.included.push(row);
+        } else {
+            row["reason"] = json!("no eligible facts");
+            result.omitted.push(row);
+        }
+    }
+    // An excluded parent cannot supply even the existence of a timeline dependency.
+    let chronology: Vec<_> = workspace
+        .timeline_events
+        .iter()
+        .filter(|event| {
+            let key = SourceKey {
+                project_id: project.into(),
+                kind: "timeline_event".into(),
+                story_id: None,
+                document_id: event.id.clone(),
+            };
+            event.project_id == project
+                && !scope.excluded_sources.contains(&key)
+                && (scope.mode == "project" || selected.contains(&key))
+        })
+        .cloned()
+        .collect();
+    for event in &workspace.timeline_events {
+        let key = SourceKey {
+            kind: "timeline_event".into(),
+            project_id: project.into(),
+            story_id: None,
+            document_id: event.id.clone(),
+        };
+        let mut row = json!({"source":key,"story_id":"timeline-event","document_id":event.id,"title":event.title,
+            "reason":"outside scope","status":"omitted","pinned":false});
+        if scope.excluded_sources.contains(&key) {
+            row["reason"] = json!("excluded");
+        }
+        if scope.excluded_sources.contains(&key)
+            || (scope.mode != "project" && !selected.contains(&key))
+        {
+            result.omitted.push(row);
+            continue;
+        }
+        if event.project_id != project {
+            row["status"] = json!("unresolved");
+            row["reason"] = json!("source owner changed");
+            result.omitted.push(row);
+            continue;
+        }
+        let status = classify_chronology_event(event, &chronology, scope.temporal.as_ref());
+        row["reason"] = json!(status.reason);
+        if !status.eligible {
+            result.omitted.push(row);
+            continue;
+        }
+        row["status"] = json!("available");
+        result.included.push(row);
+        result.evidence.depend(
+            &key,
+            "metadata",
+            &serde_json::to_string(event).map_err(|_| "invalid_event")?,
+        );
+        for (field, text) in [("title", &event.title), ("description", &event.description)] {
+            classifications.insert(
+                (key.clone(), field.into()),
+                format!("{} • {}", status.classification, status.reason),
+            );
+            ranked.push(RankedSource {
+                source: key.clone(),
+                field: field.into(),
+                title: event.title.clone(),
+                story_name: None,
+                text: text.clone(),
+                aliases: vec![],
+            });
+        }
+    }
+
+    Ok(())
+}

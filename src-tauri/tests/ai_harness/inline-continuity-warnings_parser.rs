@@ -27,6 +27,7 @@ fn recovered_continuity_issue_can_be_projected_to_inline_warning() {
             suggested_action: action["suggested_action"].as_str().map(str::to_string),
             suggested_edit: None,
             status: "open".to_string(),
+            ..Default::default()
         }],
     });
 

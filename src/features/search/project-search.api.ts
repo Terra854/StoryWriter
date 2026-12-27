@@ -4,6 +4,7 @@
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
 
+import type { EvidenceAnchor, EvidenceValidation, SourceDependency } from './story-memory.types';
 import type {
   ProjectSearchFilters,
   ProjectSearchRequest,
@@ -31,13 +32,87 @@ export function searchProject(
   projectPath: string,
   input: ProjectSearchRequest,
 ): Promise<ProjectSearchResponse> {
-  return invokeCommand<ProjectSearchResponse>('search_project', {
+  const pageSize = input.limit ?? 20;
+  const overlays = input.loadedDocuments ?? [];
+  return invokeCommand<StorySearchPage>('search_story_memory', {
     request: {
       project_path: projectPath,
       query: input.query,
-      limit: input.limit ?? 50,
+      page: input.page ?? 1,
+      page_size: pageSize,
+      current_story_id: input.currentStoryId ?? null,
+      temporal: input.temporal ?? { mode: 'research' },
       filters: filtersToBackend(input.filters),
-      loaded_documents: (input.loadedDocuments ?? []).map(loadedDocumentToBackend),
+      loaded_documents: overlays.map(loadedDocumentToBackend),
+    },
+  }).then(({ results, total, page, coverage }) => ({
+    query: input.query,
+    resultCount: results.length,
+    total,
+    page,
+    coverage,
+    filters: input.filters,
+    results: results.map(({ anchor, reason, snippet, score }) => {
+      const { source, title, story_name, field, start, end } = anchor;
+      const { document_id, story_id, kind } = source;
+      const tabId =
+        kind === 'manuscript'
+          ? story_id + ':' + document_id
+          : (kind === 'timeline_event' ? 'timeline-event:' : 'world-entry:') + document_id;
+      return {
+        anchor,
+        reason,
+        title,
+        snippet,
+        score,
+        id: JSON.stringify([source, field, start, end]),
+        targetType: kind,
+        targetId: document_id,
+        storyId: story_id,
+        documentId: kind === 'manuscript' ? document_id : null,
+        entryId: kind === 'world_entry' || kind === 'world_fact' ? document_id : null,
+        categoryId: null,
+        status: null,
+        sourceLabel: story_name || kind.replace(/_/g, ' '),
+        line: null,
+        matchStart: start,
+        matchEnd: end,
+        openTargetId: tabId,
+        isOpenEditorVersion:
+          (field === 'body' || field === 'title') &&
+          overlays.some(
+            (d) =>
+              d.documentId === document_id &&
+              (kind === 'manuscript'
+                ? d.storyId === story_id
+                : kind === 'world_entry' && d.targetType === 'world_entry'),
+          ),
+      };
+    }),
+  }));
+}
+
+/** The native page uses anchors as the sole authority for identity and location. */
+interface StorySearchPage {
+  results: Array<{ anchor: EvidenceAnchor; reason: string; snippet: string; score: number }>;
+  total: number;
+  page: number;
+  coverage: { searched: number; failed: string[] };
+}
+
+/** Check the latest open edits, including deliberately blank buffers, before a jump or action. */
+export function validateStoryEvidence(
+  projectPath: string,
+  anchors: EvidenceAnchor[],
+  dependencies: SourceDependency[] = [],
+  loadedDocuments: SearchLoadedDocument[] = [],
+): Promise<EvidenceValidation> {
+  return invokeCommand<EvidenceValidation>('validate_story_evidence', {
+    request: {
+      project_path: projectPath,
+      anchors,
+      dependencies,
+      loaded_documents: loadedDocuments.map(loadedDocumentToBackend),
     },
   });
 }
@@ -66,7 +141,7 @@ function filtersToBackend(filters: ProjectSearchFilters) {
 /**
  * Performs the loaded Document To Backend operation used by the Project search workflow.
  */
-function loadedDocumentToBackend(document: SearchLoadedDocument) {
+export function loadedDocumentToBackend(document: SearchLoadedDocument) {
   return {
     story_id: document.storyId,
     document_id: document.documentId,

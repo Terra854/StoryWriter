@@ -84,6 +84,12 @@ pub struct AuditCitation {
 pub struct AuditCoverage {
     pub completed: Vec<String>,
     pub missing: Vec<String>,
+    /// Local, non-disclosing explanations for incomplete targets.
+    #[serde(default)]
+    pub gaps: std::collections::BTreeMap<String, String>,
+    /// Old decisions with ambiguous ownership are inspectable, never silently applied.
+    #[serde(default)]
+    pub unresolved_decisions: Vec<super::continuity_issue_state::ContinuityIssueState>,
     pub evidence: std::collections::BTreeMap<String, Vec<AuditCitation>>,
 }
 

@@ -4,12 +4,12 @@ use super::{
     request_identity::fingerprint,
 };
 use crate::models::{
-    ai_harness_assistant_chat::{
-        AssistantAvailableDocument, AssistantChatRequest, AssistantLoadedDocument,
-    },
+    ai_harness_assistant_chat::{AssistantAvailableDocument, AssistantChatRequest},
     ai_harness_selection_edit::SelectionEditRequest,
+    context_pin_context_entries::ContextEntryCandidate,
     continuity_audit::ContinuityAuditRequest,
     model_profile::ModelProfile,
+    story_memory::{source_version, EvidenceAnchor, ScenePolicy, SourceDependency, SourceKey},
     world_entry::WorldEntry,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,15 @@ pub struct Scope {
     pub mode: String,
     #[serde(default)]
     pub document_ids: Vec<String>,
+    /// Full owners replace ambiguous chapter slugs. Legacy IDs need a unique catalog match.
+    #[serde(default)]
+    pub source_keys: Vec<SourceKey>,
+    #[serde(default)]
+    pub excluded_sources: Vec<SourceKey>,
+    #[serde(default)]
+    pub pinned_sources: Vec<SourceKey>,
+    #[serde(default)]
+    pub temporal: Option<ScenePolicy>,
     #[serde(default)]
     pub revision: u64,
 }
@@ -198,8 +207,14 @@ pub struct Approved {
     pub route: String,
     pub expires_ms: u64,
     pub section_targets: usize,
+    scene: ScenePolicy,
+    project_id: String,
+    evidence: super::memory_scope::Evidence,
 }
 tokio::task_local! {static CURRENT: Approved;}
+// Audit section planning precedes the operation's task-local scope. Render its time
+// policy identically during that synchronous cost check without exposing any sources.
+tokio::task_local! {static PLANNING_SCENE: ScenePolicy;}
 /// Pending submissions are isolated from the context of already-running operations.
 pub static PREVIEWS: LazyLock<PreviewBook<MonotonicClock>> =
     LazyLock::new(|| PreviewBook::new(MonotonicClock::default()));
@@ -214,6 +229,147 @@ pub fn permits(story: &str, document: &str) -> bool {
     CURRENT
         .try_with(|a| a.allowed.contains(&(story.to_owned(), document.to_owned())))
         .unwrap_or(true)
+}
+
+/// Qualified follow-up references may only address this exact project and source kind.
+/// Legacy provider paths are resolved separately against the filtered catalog.
+pub(super) fn qualified_reference(key: &SourceKey) -> Option<(String, String)> {
+    let story = match (key.kind.as_str(), key.story_id.as_deref()) {
+        ("manuscript", Some(story)) if story != "world-entry" => story,
+        ("world_entry", None) => "world-entry",
+        _ => return None,
+    };
+    let pair = (story.to_string(), key.document_id.clone());
+    CURRENT
+        .try_with(|a| (a.project_id == key.project_id && a.allowed.contains(&pair)).then_some(pair))
+        .ok()
+        .flatten()
+}
+
+/// A present, empty snapshot means there are no eligible excerpts. Never fall back
+/// to a broader local search merely because scoped retrieval found no match.
+pub fn approved_candidates() -> Option<Vec<ContextEntryCandidate>> {
+    CURRENT.try_with(|a| a.evidence.candidates.clone()).ok()
+}
+
+/// Persisted reviews include the approved time interpretation. Independent
+/// diagnostic requests do not claim any character's knowledge.
+pub fn approved_scene() -> ScenePolicy {
+    CURRENT
+        .try_with(|a| a.scene.clone())
+        .or_else(|_| PLANNING_SCENE.try_with(Clone::clone))
+        .unwrap_or_default()
+}
+
+/// While a selection is open, budget and render precisely the excerpt that was approved.
+pub(super) fn selection_context() -> Option<(usize, String)> {
+    CURRENT.try_with(|a| a.evidence.selection.clone()).ok().flatten()
+}
+
+/// Recover an exact source only for an unchanged, locally resolved candidate.
+pub fn candidate_anchor(candidate: &ContextEntryCandidate) -> Option<EvidenceAnchor> {
+    CURRENT.try_with(|a| a.evidence.anchor(candidate)).ok().flatten()
+}
+
+/// Return metadata dependencies that can affect the interpretation of quoted text.
+pub fn approved_dependencies() -> Vec<SourceDependency> {
+    CURRENT.try_with(|a| a.evidence.dependencies.clone()).unwrap_or_default()
+}
+
+/// Publish provenance for evidence remaining after the final rendered budget check.
+/// Discard any provider-authored links before a UI can present them as verified.
+pub(super) fn attach_evidence(metadata: &mut Value, candidates: &[ContextEntryCandidate]) {
+    if CURRENT.try_with(|_| ()).is_err() {
+        return;
+    }
+    if !metadata.is_object() {
+        *metadata = json!({});
+    }
+    let mut dependencies = std::collections::BTreeSet::new();
+    let approved = approved_dependencies();
+    let mut excerpts = Vec::new();
+    for candidate in candidates {
+        let Some(anchor) = candidate_anchor(candidate) else { continue };
+        dependencies.insert(SourceDependency {
+            source: anchor.source.clone(),
+            field: anchor.field.clone(),
+            version: anchor.version.clone(),
+        });
+        // Include an authority's date and status even when the quote itself has not
+        // changed. Other approved fields were not used and must not affect this edit.
+        let field = format!("metadata:{}", anchor.field);
+        for dependency in &approved {
+            let same = dependency.source == anchor.source;
+            let parent = anchor.source.kind == "world_fact"
+                && dependency.source.kind == "world_entry"
+                && anchor.source.document_id == dependency.source.document_id
+                && anchor.source.project_id == dependency.source.project_id;
+            if (same && (dependency.field == "metadata" || dependency.field == field))
+                || (parent && dependency.field == "metadata")
+            {
+                dependencies.insert(dependency.clone());
+            }
+        }
+        excerpts.push(json!({"anchor":anchor,"reason":candidate.reason}));
+    }
+    metadata["evidence"] = Value::Array(excerpts);
+    metadata["evidence_dependencies"] = json!(dependencies);
+}
+
+/// Follow-ups may only continue when the rendered messages include every newly
+/// requested body. A full source that lost its budget race cannot justify another call.
+pub(super) fn verify_followups(
+    requests: &[crate::models::ai_harness_assistant_chat::AssistantContextDocumentRequest],
+    sent: &[ContextEntryCandidate],
+) -> Result<(), String> {
+    if CURRENT.try_with(|_| ()).is_err() {
+        return Ok(());
+    }
+    for doc in requests.iter().filter(|d| d.source.as_deref() == Some("requested")) {
+        let found = sent.iter().filter_map(candidate_anchor).any(|a| {
+            a.source.story_id.as_deref().unwrap_or("world-entry") == doc.story_id
+                && a.source.document_id == doc.document_id
+                && a.field == "body"
+                && source_version(&a.quote) == a.version
+        });
+        if !found {
+            return Err("context_unavailable: requested evidence is missing or exceeds the available window".into());
+        }
+    }
+    Ok(())
+}
+
+/// An already supplied full pin or a larger-than-window source cannot generate
+/// a useful follow-up. Unknown paths are denied even if a caller forged its catalog.
+pub(super) fn followup_blocker(story: &str, document: &str) -> Option<&'static str> {
+    CURRENT
+        .try_with(|a| {
+            let key = (story.to_owned(), document.to_owned());
+            let Some(size) = a.evidence.body_sizes.get(&key) else { return Some("not_found") };
+            if *size == 0 {
+                return Some("empty_source");
+            }
+            if a.catalog
+                .iter()
+                .any(|d| d.pinned && d.story_id == story && d.document_id == document)
+            {
+                return Some("already_in_context");
+            }
+            if a.evidence.anchors.iter().any(|anchor| {
+                anchor.field == "body"
+                    && anchor.source.story_id.as_deref().unwrap_or("world-entry") == story
+                    && anchor.source.document_id == document
+                    && anchor.quote.len() == *size
+            }) {
+                return Some("already_in_context");
+            }
+            if *size >= a.profile.context_limit {
+                return Some("over_budget");
+            }
+            None
+        })
+        .ok()
+        .flatten()
 }
 
 /// Do not let later title changes enter an approved operation's catalog.
@@ -260,12 +416,14 @@ fn normalize(workflow: &str, input: Value) -> Result<Value, String> {
 /// Only permitted, frozen document snapshots are used for follow-up retrieval.
 struct Projection {
     digest: String,
+    project_id: String,
     profile: ModelProfile,
     input: Value,
     allowed: Sources,
     target: String,
     summary: Value,
     route: String,
+    evidence: super::memory_scope::Evidence,
     catalog: Vec<AssistantAvailableDocument>,
     world: Vec<WorldEntry>,
 }
@@ -304,132 +462,32 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         .as_str()
         .or(original["loaded_document"]["story_id"].as_str())
         .ok_or("target_required")?;
-    let project = request.scope.mode == "project";
-    if !matches!(request.scope.mode.as_str(), "" | "active" | "selected" | "project") {
-        return Err("invalid_scope".into());
-    }
-    let catalog = super::assistant_chat::build_document_catalog(&workspace);
-    let mut included = vec![];
-    let mut omitted = vec![];
-    let mut blockers = vec![];
-    let mut allowed = Sources::new();
-    let mut snapshots = vec![];
-    let mut active = None;
-    let mut total = 0usize;
-    if request.scope.mode == "selected" {
-        let mut selected = HashSet::new();
-        for id in &request.scope.document_ids {
-            if !selected.insert(id) || catalog.iter().filter(|d| &d.document_id == id).count() != 1
-            {
-                return Err("invalid_scope".into());
-            }
-        }
-    }
-    for doc in &catalog {
-        let is_target = doc.story_id == story && doc.document_id == target;
-        let selected = request.scope.mode == "selected"
-            && request.scope.document_ids.contains(&doc.document_id);
-        if !is_target && !project && !selected {
-            if doc.pinned {
-                blockers.push(format!("Pinned source outside scope: {}", doc.title));
-            }
-            omitted.push(json!({"story_id":doc.story_id,"document_id":doc.document_id,"title":doc.title,"reason":if doc.pinned{"excluded pin"}else{"outside scope"}}));
-            continue;
-        }
-        allowed.insert((doc.story_id.clone(), doc.document_id.clone()));
-        let existing = std::iter::once(&original["loaded_document"])
-            .chain(original["loaded_context_documents"].as_array().into_iter().flatten())
-            .find(|v| v["story_id"] == doc.story_id && v["document_id"] == doc.document_id);
-        let snapshot = if let Some(open) = existing {
-            open.clone()
-        } else {
-            let saved = if doc.story_id == "world-entry" {
-                super::context_assembly::read_target_world_entry(root, &doc.document_id)?
-            } else {
-                crate::services::project_store::project_lifecycle::read_document(
-                    root,
-                    &doc.story_id,
-                    &doc.document_id,
-                )?
-            };
-            json!(AssistantLoadedDocument {
-                story_id: saved.story_id,
-                document_id: saved.document_id,
-                title: saved.title,
-                content: saved.content,
-                word_count: saved.word_count,
-                scene_count: saved.scene_count
-            })
-        };
-        let blank = snapshot["content"].as_str().is_some_and(str::is_empty);
-        let reason = if blank && existing.is_some() {
-            "open blank draft"
-        } else if is_target {
-            "active target"
-        } else if doc.pinned {
-            "required pin"
-        } else {
-            "available for retrieval"
-        };
-        included.push(json!({"story_id":doc.story_id,"document_id":doc.document_id,"title":snapshot["title"],"reason":reason}));
-        if is_target && original["selection"]["text"].is_string() {
-            // The surrounding excerpt is optional. The selected range itself must always fit.
-            total =
-                total.saturating_add(original["selection"]["text"].as_str().map_or(0, str::len));
-        } else if is_target || doc.pinned {
-            total = total.saturating_add(snapshot["content"].as_str().map_or(0, str::len));
-        }
-        if is_target {
-            active = Some(snapshot)
-        } else {
-            snapshots.push(snapshot)
-        }
-    }
-    let active = active.ok_or("stale_source")?;
-    if !original["loaded_document"].is_null() && original["loaded_document"] != active {
-        return Err("stale_source".into());
-    }
-    project_input(&mut input, &allowed, project)?;
-    input["loaded_document"] = active;
-    input["loaded_context_documents"] = Value::Array(snapshots);
+    let super::memory_scope::Snapshot {
+        allowed,
+        catalog,
+        world,
+        included,
+        omitted,
+        mut blockers,
+        evidence,
+        required_bytes: mut total,
+    } = super::memory_scope::freeze(
+        root,
+        &workspace,
+        &request.scope,
+        &mut input,
+        story,
+        &target,
+        profile.context_limit,
+    )?;
     if request.workflow == "chat" {
         input["model_profile_id"] = json!(profile.id);
-    }
-    let mut catalog: Vec<_> = catalog
-        .into_iter()
-        .filter(|item| allowed.contains(&(item.story_id.clone(), item.document_id.clone())))
-        .collect();
-    // Use the visible title of an open draft instead of the last saved title.
-    for item in &mut catalog {
-        if let Some(snapshot) = std::iter::once(&input["loaded_document"])
-            .chain(input["loaded_context_documents"].as_array().into_iter().flatten())
-            .find(|v| v["story_id"] == item.story_id && v["document_id"] == item.document_id)
-        {
-            item.title = snapshot["title"].as_str().unwrap_or_default().to_owned();
-        }
-    }
-    let mut world: Vec<_> = workspace
-        .world_entries
-        .into_iter()
-        .filter(|item| allowed.contains(&("world-entry".into(), item.id.clone())))
-        .collect();
-    for item in &mut world {
-        if let Some(open) = original["loaded_context_documents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(std::iter::once(&original["loaded_document"]))
-            .find(|v| v["story_id"] == "world-entry" && v["document_id"] == item.id)
-        {
-            // Never resurrect a saved summary when the open note is deliberately blank.
-            item.summary = open["content"].as_str().unwrap_or_default().chars().take(320).collect();
-            item.name = open["title"].as_str().unwrap_or_default().to_owned();
-        }
     }
     let digest = fingerprint(&(
         &request.workflow,
         &request.session_id,
-        &original,
+        // Only the filtered request is actionable. Hidden drafts and restricted
+        // history may change independently without disclosing their existence.
         &request.scope,
         &profile,
         &input,
@@ -437,6 +495,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         &blockers,
         &catalog,
         &world,
+        &evidence,
     ))?;
     total = total
         .saturating_add(input["question"].as_str().map_or(0, str::len))
@@ -455,6 +514,26 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         _ => OutputClass::Selection,
     };
     let required = super::budget::plan_budget(profile.context_limit, total, class, None);
+    // Partitioning can shrink the active target, never a required document. Check
+    // pins on their own before offering an automatic route for an oversized target.
+    let pins = evidence
+        .candidates
+        .iter()
+        .filter(|c| super::budget::required(c))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !pins.is_empty()
+        && super::budget::plan_budget(
+            profile.context_limit,
+            super::budget::evidence_block(&pins).len(),
+            class,
+            None,
+        )
+        .shortfall
+            > 0
+    {
+        blockers.push("Required pins leave no room for a response. Remove a pin or choose a larger context window.".into());
+    }
     // This is an offline projection. Each rendered prompt is independently checked at admission.
     for turn in input["conversation_turns"].as_array().into_iter().flatten() {
         total = total
@@ -462,6 +541,14 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             .saturating_add(turn["role"].as_str().map_or(0, str::len))
             .saturating_add(turn["text"].as_str().map_or(0, str::len));
     }
+    total = total.saturating_add(
+        evidence
+            .candidates
+            .iter()
+            .filter(|c| !super::budget::required(c))
+            .map(|c| c.content.len() + c.title.len() + c.reason.len())
+            .sum::<usize>(),
+    );
     let plan = super::budget::plan_budget(profile.context_limit, total, class, None);
     let split = (broad || request.workflow == "continuity")
         && super::large_task_routing::profile_uses_large_task_decomposition(&profile);
@@ -481,11 +568,25 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             "drafting":profile.temperature_defaults.drafting,"structured":profile.supports_json_response_format,
             "decomposition":profile.decomposition_enabled},
         "included":included,"omitted":omitted,"blockers":blockers,"routes":routes,
+        "evidence":evidence.anchors.iter().zip(&evidence.candidates).map(|(anchor,c)|json!({"anchor":anchor,"reason":c.reason})).collect::<Vec<_>>(),
+        "temporal":request.scope.temporal,"viewpoint_known":false,
         "budget":{"estimated":true,"input_tokens":total,"output_tokens":plan.minimum,
             "margin":plan.margin,"shortfall":plan.shortfall},
         "expires_in_ms":PREVIEW_MS
     });
-    Ok(Projection { digest, profile, input, allowed, target, summary, route, catalog, world })
+    Ok(Projection {
+        digest,
+        project_id: workspace.project_id,
+        profile,
+        input,
+        allowed,
+        target,
+        summary,
+        route,
+        catalog,
+        world,
+        evidence,
+    })
 }
 
 /// Prepare locally. Store only the fingerprint and opaque approval binding.
@@ -521,6 +622,7 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
 ) -> Result<(Approved, T), String> {
     let token = execution.ok_or("preview_required")?;
     let ticket = PREVIEWS.consume(owner, workflow, &token)?;
+    let scene = ticket.scope.temporal.clone().unwrap_or_default();
     let mut view = project(PrepareRequest {
         operation_id: token.operation_id.clone(),
         session_id: ticket.session_id.clone(),
@@ -550,23 +652,22 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
         0
     } else if workflow == "continuity" {
         let audit = serde_json::from_value(view.input.clone()).map_err(|_| "invalid_ai_request")?;
-        crate::services::continuity::continuity_audit::planned_audit_targets(
-            &audit,
-            &view.profile,
-            &view.world,
-        )?
+        PLANNING_SCENE.sync_scope(scene.clone(), || {
+            crate::services::continuity::continuity_audit::planned_audit_targets_with_candidates(
+                &audit,
+                &view.profile,
+                &view.world,
+                &view.evidence.candidates,
+            )
+        })?
     } else {
         let body = view.input["loaded_document"]["content"].as_str().unwrap_or_default();
-        let pins = view.input["loaded_context_documents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|doc| {
-                view.catalog.iter().any(|d| {
-                    d.pinned && d.story_id == doc["story_id"] && d.document_id == doc["document_id"]
-                })
-            })
-            .fold(0usize, |n, doc| n.saturating_add(doc["content"].as_str().map_or(0, str::len)));
+        let pins = view
+            .evidence
+            .candidates
+            .iter()
+            .filter(|c| super::budget::required(c))
+            .fold(0usize, |total, c| total.saturating_add(c.content.len()));
         let allowance = super::assistant_rewrite_decomposition::rewrite_section_allowance(
             view.profile.context_limit,
             view.input["question"].as_str().map_or(0, str::len),
@@ -576,11 +677,14 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
     };
     let approved = Approved {
         section_targets,
+        scene,
+        project_id: view.project_id,
         operation_id: token.operation_id,
         session_id: ticket.session_id,
         profile: view.profile,
         catalog: view.catalog,
         world: view.world,
+        evidence: view.evidence,
         allowed: view.allowed,
         target_id: view.target,
         route: token.route,

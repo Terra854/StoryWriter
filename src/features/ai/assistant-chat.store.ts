@@ -2,7 +2,8 @@
  * Owns client-side state transitions for Assistant chat. Views use this store so loading,
  * selection, and dirty-state decisions remain centralized.
  */
-import type { WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
+import { responseEvidence } from '../search/story-memory.types';
+import type { WorkspaceEntityLink, WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
 import {
   buildPinnedContextCandidates,
   mergePinnedAndAutomaticContextCandidates,
@@ -70,6 +71,8 @@ export function buildAssistantAutomaticContextCandidates(
   question: string,
   entries: WorkspaceWorldEntry[],
   ignoredEntryIds: string[] = [],
+  links: WorkspaceEntityLink[] = [],
+  selectionText = '',
 ): PinContextCandidate[] {
   return automaticSuggestionCandidates(
     buildAutomaticContextSuggestions({
@@ -77,6 +80,8 @@ export function buildAssistantAutomaticContextCandidates(
       activeText: manuscript,
       question,
       ignoredEntryIds,
+      links,
+      selectionText,
     }),
   );
 }
@@ -101,10 +106,19 @@ export function buildAssistantContextCandidates(
   question: string,
   entries: WorkspaceWorldEntry[],
   ignoredEntryIds: string[] = [],
+  links: WorkspaceEntityLink[] = [],
+  selectionText = '',
 ): PinContextCandidate[] {
   return mergeAssistantContextCandidates(
     entries,
-    buildAssistantAutomaticContextCandidates(manuscript, question, entries, ignoredEntryIds),
+    buildAssistantAutomaticContextCandidates(
+      manuscript,
+      question,
+      entries,
+      ignoredEntryIds,
+      links,
+      selectionText,
+    ),
   );
 }
 
@@ -155,7 +169,15 @@ export function assistantMessagesWithAssistant(
     ? concerns.filter((item): item is string => typeof item === 'string' && !!item.trim())
     : [];
   const message = response.assistant_message;
-  return [...currentMessages, reviewAdvice.length ? { ...message, reviewAdvice } : message];
+  const evidence = responseEvidence(response.parsed_response?.metadata?.evidence);
+  return [
+    ...currentMessages,
+    {
+      ...message,
+      ...(reviewAdvice.length ? { reviewAdvice } : {}),
+      ...(evidence.length ? { evidence } : {}),
+    },
+  ];
 }
 
 /**

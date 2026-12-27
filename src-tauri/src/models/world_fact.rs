@@ -14,4 +14,10 @@ pub struct WorldFact {
     pub valid_from: Option<i32>,
     pub valid_to: Option<i32>,
     pub confidence: f32,
+    /// A named source can optionally point to exact author-selected words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<super::story_memory::EvidenceAnchor>,
+    /// Preserve future or legacy record properties on ordinary prose saves.
+    #[serde(default, flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }

@@ -2,7 +2,10 @@
  * Defines TypeScript contracts for Project search. These shapes mirror backend responses,
  * project files, or shared UI state used by the search code.
  */
-export type SearchContentType = 'manuscript' | 'world_entry';
+import type { EvidenceAnchor, ScenePolicy, SourceKey } from './story-memory.types';
+
+/** Search can target structured fields as well as editor documents. */
+export type SearchContentType = SourceKey['kind'];
 
 /**
  * Describes the Project Search Filters shape used by the Project search workflow.
@@ -32,6 +35,9 @@ export interface ProjectSearchRequest {
   query: string;
   filters: ProjectSearchFilters;
   limit?: number;
+  page?: number;
+  currentStoryId?: string | null;
+  temporal?: ScenePolicy;
   loadedDocuments?: SearchLoadedDocument[];
 }
 
@@ -56,6 +62,8 @@ export interface ProjectSearchResult {
   openTargetId: string;
   isOpenEditorVersion: boolean;
   score: number;
+  anchor?: EvidenceAnchor;
+  reason?: string;
 }
 
 /**
@@ -64,6 +72,9 @@ export interface ProjectSearchResult {
 export interface ProjectSearchResponse {
   query: string;
   resultCount: number;
+  total?: number;
+  page?: number;
+  coverage?: { searched: number; failed: string[] };
   results: ProjectSearchResult[];
   filters: ProjectSearchFilters;
 }

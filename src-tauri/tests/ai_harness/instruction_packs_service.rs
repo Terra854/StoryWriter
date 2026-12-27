@@ -36,3 +36,35 @@ fn instruction_pack_list_covers_core_ai_workflows() {
         assert!(workflows.contains(&workflow.to_string()), "{workflow} missing");
     }
 }
+
+/// Model replies tend to follow the concrete JSON example even when surrounding
+/// prose asks for more. The example must show a source label and a second quote.
+#[test]
+fn audit_example_demonstrates_separate_manuscript_and_record_citations() {
+    let pack = instruction_pack_for_workflow("continuity_audit").unwrap();
+    let start = pack
+        .system_prompt
+        .find("{\n  \"workflow\"")
+        .or_else(|| pack.system_prompt.find("{\r\n  \"workflow\""))
+        .expect("audit example");
+    let example = serde_json::Deserializer::from_str(&pack.system_prompt[start..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    let evidence = &example["proposed_actions"][0]["evidence"];
+    assert!(evidence[0]["source_id"].is_null() && evidence[0]["quote"].is_string());
+    assert!(evidence[1]["source_id"].is_string() && evidence[1]["quote"].is_string());
+}
+
+/// Both kinds of supplied context can answer a lookup. Keep the evidence step
+/// before the missing-information fallback so a short answer may still use them.
+#[test]
+fn assistant_checks_supplied_evidence_before_abstaining() {
+    let pack = instruction_pack_for_workflow("assistant_chat").unwrap();
+    let prompt = pack.system_prompt.to_lowercase();
+    assert!(prompt.contains("automatic and pinned excerpts"));
+    let quote = prompt.find("quote that sentence").unwrap();
+    let missing = prompt.find("answer is unknown").unwrap();
+    assert!(quote < missing);
+}

@@ -100,10 +100,11 @@ export function PinContextEntriesView({
                   <button
                     type="button"
                     className="pin-context-action muted"
-                    aria-label={`Ignore ${candidate.title}`}
+                    aria-label={`Hide suggestion for ${candidate.title}`}
+                    title="To prevent sending, exclude the source in the request preview."
                     onClick={() => onIgnoreAutomaticEntry(candidate.id)}
                   >
-                    Ignore
+                    Hide suggestion
                   </button>
                 )}
               </div>

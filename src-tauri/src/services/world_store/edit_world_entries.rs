@@ -4,22 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::fact_policy::{classify_facts, validate_fact};
+use crate::models::revision::{Revision, WorldRevisionSnapshot};
 use crate::models::world_entry::WorldEntry;
 use crate::models::world_fact::WorldFact;
 use crate::models::world_store_edit_world_entries::{
     ApplyWorldEntryEditProposalRequest, ExtractedWorldFactInput, ReadWorldEntryRequest,
-    RejectWorldEntryEditProposalRequest, UpdateWorldEntryRequest, WorldEntryDetailsResponse,
-    WorldEntryEditProposal, WorldEntryEditProposalRequest, WorldEntryEditProposalResponse,
-    WorldFactInput,
+    RejectWorldEntryEditProposalRequest, ReviewWorldFactRequest, UpdateWorldEntryRequest,
+    WorldEntryDetailsResponse, WorldEntryEditProposal, WorldEntryEditProposalRequest,
+    WorldEntryEditProposalResponse, WorldFactInput,
 };
-use crate::services::project_store::atomic_write::{
-    check_version, disk_version, read_optional, SaveTransaction,
-};
+use crate::services::project_store::atomic_write::{check_version, disk_version, SaveTransaction};
 use crate::services::project_store::manifest_repository::read_manifest;
 use crate::services::project_store::markdown_store::read_markdown;
 use crate::services::project_store::path_safety::join_project_path;
 use crate::services::project_store::project_lifecycle;
-use crate::services::revisions::revision_history::{stage_revision, world_entry_target};
+use crate::services::revisions::revision_history::{stage_world_revision, world_entry_target};
 
 use super::create_world_categories::read_world_categories;
 
@@ -46,8 +46,8 @@ fn snapshot(root: &Path, id: &str) -> Result<EntrySnapshot, String> {
         return Err("World entry identity mismatch.".into());
     }
     let notes = read_entry_notes(root, &entry)?;
-    let raw_facts = read_optional(&facts_path(root, id))?;
-    let facts = parse_world_facts(raw_facts.as_deref().unwrap_or(""))?;
+    let raw_facts = read_fact_file(root, id)?;
+    let facts = parse_world_facts(raw_facts.as_deref().unwrap_or(""), id)?;
     let version = disk_version(&[Some(&metadata), Some(&notes), raw_facts.as_deref()]);
     Ok(EntrySnapshot { entry, metadata, notes, raw_facts, facts, version })
 }
@@ -60,6 +60,7 @@ pub fn read_world_entry(
     let current = snapshot(root, &request.entry_id)?;
 
     Ok(WorldEntryDetailsResponse {
+        assessments: classify_facts(&current.facts, None),
         entry: current.entry,
         notes: current.notes,
         facts: current.facts,
@@ -89,10 +90,10 @@ pub fn update_world_entry_with_revision(
         return Err("Choose an existing world category before saving the entry.".to_string());
     }
 
-    let mut tx = SaveTransaction::begin(root)?;
+    let tx = SaveTransaction::begin(root)?;
     let current = snapshot(root, &request.entry_id)?;
     check_version(expected, &current.version)?;
-    let existing = current.entry;
+    let existing = current.entry.clone();
     let name = required_text(&request.name, "World entry name is required.")?;
     let status = fallback_text(&request.status, "draft").to_lowercase();
     let summary = request.summary.trim().to_string();
@@ -110,40 +111,210 @@ pub fn update_world_entry_with_revision(
         notes_path: existing.notes_path,
         pinned: existing.pinned,
     };
-    let facts = normalize_fact_inputs(&updated.id, request.facts)?;
+    // A prose save must not normalize away fields or reject a pre-existing irregular record.
+    let unchanged = current.facts.len() == request.facts.len()
+        && current.facts.iter().zip(&request.facts).all(|(a, b)| {
+            b.id.as_deref() == Some(&a.id)
+                && a.predicate == b.predicate
+                && a.value == b.value
+                && b.source.as_deref() == Some(&a.source)
+                && b.status.as_deref() == Some(&a.status)
+                && a.valid_from == b.valid_from
+                && a.valid_to == b.valid_to
+                && b.confidence == Some(a.confidence)
+        });
+    let raw_facts = if unchanged {
+        current.raw_facts.clone().unwrap_or_default()
+    } else {
+        let mut facts = normalize_fact_inputs(&updated.id, request.facts)?;
+        for fact in &mut facts {
+            if let Some(old) = current.facts.iter().find(|old| old.id == fact.id) {
+                fact.extra = old.extra.clone();
+                if old.predicate == fact.predicate
+                    && old.value == fact.value
+                    && old.source == fact.source
+                {
+                    fact.provenance = old.provenance.clone();
+                }
+                if old.status == "proposed" && fact.status != "proposed" {
+                    return Err("Review this proposal before changing its authority.".into());
+                }
+            }
+        }
+        serialize_facts(&facts)?
+    };
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&current.metadata).map_err(|e| e.to_string())?;
+    let values = serde_json::to_value(&updated).map_err(|e| e.to_string())?;
+    metadata
+        .as_object_mut()
+        .ok_or("Invalid world entry.")?
+        .extend(values.as_object().ok_or("Invalid world entry.")?.clone());
+    let metadata = serde_json::to_string_pretty(&metadata).map_err(|e| e.to_string())?;
+    publish_entry(tx, root, current, metadata, notes, raw_facts, revision_source, revision_summary)
+        .map(|(saved, _)| saved)
+}
 
-    let metadata = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
-    let raw_facts = serialize_facts(&facts)?;
-    let version = disk_version(&[Some(&metadata), Some(&notes), Some(&raw_facts)]);
-    tx.stage(
-        &join_project_path(root, &updated.notes_path)?,
-        Some(current.notes.clone()),
-        notes.clone(),
-    )?;
-    tx.stage(&entry_path(root, &updated.id), Some(current.metadata), metadata)?;
-    tx.stage(&facts_path(root, &updated.id), current.raw_facts, raw_facts)?;
-    if current.notes != notes
-        || existing.name != updated.name
-        || current.facts != facts
-        || current.version != version
+/// Reuse one publication path for prose saves, single-fact decisions and restoration.
+fn publish_entry(
+    mut tx: SaveTransaction<'_>,
+    root: &Path,
+    current: EntrySnapshot,
+    metadata: String,
+    notes: String,
+    raw_facts: String,
+    source: &str,
+    summary: &str,
+) -> Result<(WorldEntryDetailsResponse, Option<Revision>), String> {
+    let entry: WorldEntry = serde_json::from_str(&metadata).map_err(|e| e.to_string())?;
+    if entry.id != current.entry.id
+        || entry.project_id != current.entry.project_id
+        || entry.notes_path != current.entry.notes_path
     {
-        stage_revision(
+        return Err("World revision belongs to a different entry.".into());
+    }
+    let facts = parse_world_facts(&raw_facts, &entry.id)?;
+    let version = disk_version(&[Some(&metadata), Some(&notes), Some(&raw_facts)]);
+    let revision = if version != current.version {
+        tx.stage(
+            &join_project_path(root, &entry.notes_path)?,
+            Some(current.notes.clone()),
+            notes.clone(),
+        )?;
+        tx.stage(&entry_path(root, &entry.id), Some(current.metadata.clone()), metadata)?;
+        tx.stage(&facts_path(root, &entry.id), current.raw_facts.clone(), raw_facts)?;
+        let revision = stage_world_revision(
             &mut tx,
             root,
-            world_entry_target(&updated.id, &existing.name),
-            revision_source,
-            revision_summary,
+            world_entry_target(&entry.id, &current.entry.name),
+            source,
+            summary,
             &current.notes,
+            WorldRevisionSnapshot { metadata: current.metadata, raw_facts: current.raw_facts },
         )?;
+        tx.commit()?;
+        Some(revision)
+    } else {
+        None
+    };
+    Ok((
+        WorldEntryDetailsResponse {
+            disk_version: version,
+            entry,
+            notes,
+            assessments: classify_facts(&facts, None),
+            facts,
+            workspace: project_lifecycle::read_workspace(root)?,
+        },
+        revision,
+    ))
+}
+
+/// Verify the author's selected source on disk before creating or approving a durable assertion.
+fn verify_provenance(
+    project_path: &str,
+    provenance: Option<&crate::models::story_memory::EvidenceAnchor>,
+    drafts: &[crate::models::search_result::SearchLoadedDocument],
+) -> Result<(), String> {
+    let Some(anchor) = provenance else { return Ok(()) };
+    // A durable citation needs the saved bytes and any open draft to agree, including blank drafts.
+    let mut versions = vec![vec![]];
+    if !drafts.is_empty() {
+        versions.push(drafts.to_vec())
     }
-    tx.commit()?;
-    Ok(WorldEntryDetailsResponse {
-        disk_version: version,
-        entry: updated,
-        notes,
-        facts,
-        workspace: project_lifecycle::read_workspace(root)?,
-    })
+    for loaded_documents in versions {
+        let checked = crate::services::search::memory::validate_story_evidence(
+            crate::models::search_result::ValidateStoryEvidenceRequest {
+                project_path: project_path.into(),
+                anchors: vec![anchor.clone()],
+                dependencies: vec![],
+                loaded_documents,
+                allowed_sources: Some(vec![anchor.source.clone()]),
+            },
+        )?;
+        if checked.results.first().is_none_or(|r| r.status != "current") {
+            return Err("Source changed or is not saved. Verify the quotation before proposing or accepting this fact.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Persist a provisional claim or one decision. Decisions never trust a replacement supplied by the UI.
+pub fn review_world_fact(
+    request: ReviewWorldFactRequest,
+) -> Result<WorldEntryDetailsResponse, String> {
+    review_world_fact_with_drafts(request, &[])
+}
+
+/// The desktop also submits open overlays so a changed source cannot authorize an earlier claim.
+pub fn review_world_fact_with_drafts(
+    request: ReviewWorldFactRequest,
+    drafts: &[crate::models::search_result::SearchLoadedDocument],
+) -> Result<WorldEntryDetailsResponse, String> {
+    let root = Path::new(&request.project_path);
+    let tx = SaveTransaction::begin(root)?;
+    let current = snapshot(root, &request.entry_id)?;
+    check_version(Some(&request.expected_disk_version), &current.version)?;
+    if current.entry.project_id != read_manifest(root)?.id {
+        return Err("World entry belongs to a different project.".into());
+    }
+    let mut facts = current.facts.clone();
+    let summary = match request.action.as_str() {
+        "propose" => {
+            verify_provenance(&request.project_path, request.provenance.as_ref(), drafts)?;
+            let proposal = WorldFact {
+                id: format!("fact_{}", uuid::Uuid::new_v4().simple()),
+                entry_id: request.entry_id,
+                predicate: required_text(
+                    request.predicate.as_deref().unwrap_or(""),
+                    "A fact predicate is required.",
+                )?,
+                value: required_text(
+                    request.value.as_deref().unwrap_or(""),
+                    "A fact value is required.",
+                )?,
+                source: required_text(
+                    request.source.as_deref().unwrap_or(""),
+                    "Name the source of this claim.",
+                )?,
+                provenance: request.provenance,
+                status: "proposed".into(),
+                valid_from: request.valid_from,
+                valid_to: request.valid_to,
+                confidence: 1.0,
+                extra: Default::default(),
+            };
+            validate_fact(&proposal)?;
+            facts.push(proposal);
+            "Proposed world fact"
+        }
+        "accept" | "reject" => {
+            let id = request.fact_id.as_deref().ok_or("Select a proposal to review.")?;
+            let mut matches = facts.iter_mut().filter(|f| f.id == id);
+            let fact = matches.next().ok_or("Fact no longer exists.")?;
+            if matches.next().is_some()
+                || fact.status != "proposed"
+                || fact.entry_id != request.entry_id
+            {
+                return Err("A unique, current proposal is required.".into());
+            }
+            validate_fact(fact)?;
+            if request.action == "accept" {
+                required_text(&fact.source, "Name the source of this claim before accepting it.")?;
+                verify_provenance(&request.project_path, fact.provenance.as_ref(), drafts)?;
+                fact.status = "accepted".into();
+                "Accepted world fact"
+            } else {
+                fact.status = "rejected".into();
+                "Rejected world fact"
+            }
+        }
+        _ => return Err("Unknown fact review action.".into()),
+    };
+    let metadata = current.metadata.clone();
+    let notes = current.notes.clone();
+    publish_entry(tx, root, current, metadata, notes, serialize_facts(&facts)?, "manual", summary)
+        .map(|(saved, _)| saved)
 }
 
 /// Implements the propose world entry edit operation for Edit world entries.
@@ -242,10 +413,11 @@ pub fn restore_world_entry_notes(
     entry_id: &str,
     notes: &str,
 ) -> Result<WorldEntryDetailsResponse, String> {
-    restore_world_entry_notes_checked(
+    restore_world_entry_checked(
         root.as_ref(),
         entry_id,
         notes,
+        None,
         None,
         "Restored world entry notes",
     )
@@ -253,40 +425,32 @@ pub fn restore_world_entry_notes(
 }
 
 /// Preserve the exact historical Markdown and publish its undo snapshot in the same journal.
-pub(crate) fn restore_world_entry_notes_checked(
+pub(crate) fn restore_world_entry_checked(
     root: &Path,
     entry_id: &str,
     notes: &str,
+    companion: Option<WorldRevisionSnapshot>,
     expected: Option<&str>,
     summary: &str,
-) -> Result<(WorldEntryDetailsResponse, Option<crate::models::revision::Revision>), String> {
-    let mut tx = SaveTransaction::begin(root)?;
+) -> Result<(WorldEntryDetailsResponse, Option<Revision>), String> {
+    let tx = SaveTransaction::begin(root)?;
     let current = snapshot(root, entry_id)?;
     check_version(expected, &current.version)?;
-    let revision = if current.notes != notes {
-        tx.stage(
-            &join_project_path(root, &current.entry.notes_path)?,
-            Some(current.notes.clone()),
-            notes.to_owned(),
-        )?;
-        let revision = stage_revision(
-            &mut tx,
-            root,
-            world_entry_target(entry_id, &current.entry.name),
-            "restored",
-            summary,
-            &current.notes,
-        )?;
-        tx.commit()?;
-        Some(revision)
-    } else {
-        None
-    };
-    let result = read_world_entry(ReadWorldEntryRequest {
-        project_path: root.to_string_lossy().to_string(),
-        entry_id: entry_id.to_owned(),
-    })?;
-    Ok((result, revision))
+    // Only historical notes-only revisions inherit today's metadata and facts.
+    let data = companion.unwrap_or_else(|| WorldRevisionSnapshot {
+        metadata: current.metadata.clone(),
+        raw_facts: current.raw_facts.clone(),
+    });
+    publish_entry(
+        tx,
+        root,
+        current,
+        data.metadata,
+        notes.to_owned(),
+        data.raw_facts.unwrap_or_default(),
+        "restored",
+        summary,
+    )
 }
 
 /// Implements the reject world entry edit proposal operation for Edit world entries.
@@ -300,20 +464,42 @@ pub fn reject_world_entry_edit_proposal(
 
 /// Implements the read world facts operation for Edit world entries.
 pub fn read_world_facts(root: impl AsRef<Path>, entry_id: &str) -> Result<Vec<WorldFact>, String> {
-    let contents = read_optional(&facts_path(root.as_ref(), entry_id))?;
-    parse_world_facts(contents.as_deref().unwrap_or(""))
+    if entry_id.trim().is_empty() || entry_id.contains(['/', '\\', ':']) {
+        return Err("Invalid world entry id.".into());
+    }
+    let contents = read_fact_file(root.as_ref(), entry_id)?;
+    parse_world_facts(contents.as_deref().unwrap_or(""), entry_id)
+}
+
+/// A missing optional file is allowed. Existing facts must stay at their canonical project location.
+fn read_fact_file(root: &Path, id: &str) -> Result<Option<String>, String> {
+    let path = facts_path(root, id);
+    if path.is_symlink() {
+        return Err("Invalid linked facts file.".into());
+    }
+    if !path.try_exists().map_err(|_| "Cannot read facts file.")? {
+        return Ok(None);
+    }
+    crate::services::search::retrieval::read_source_text(
+        root,
+        &format!("world/entries/{id}.facts.jsonl"),
+    )
+    .map(Some)
 }
 
 /// Parse the already fingerprinted JSONL without opening a second version of the file.
-fn parse_world_facts(content: &str) -> Result<Vec<WorldFact>, String> {
+fn parse_world_facts(content: &str, owner: &str) -> Result<Vec<WorldFact>, String> {
     let mut facts = Vec::new();
     for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let fact: WorldFact = serde_json::from_str(trimmed)
+        let mut fact: WorldFact = serde_json::from_str(trimmed)
             .map_err(|error| format!("Invalid world fact at line {}: {error}", index + 1))?;
+        if fact.entry_id != owner {
+            fact.status = "invalid".into()
+        }
         facts.push(fact);
     }
     Ok(facts)
@@ -333,9 +519,9 @@ pub fn append_extracted_world_facts(
 
     let mut applied = Vec::new();
     for (entry_id, entry_inputs) in inputs_by_entry {
-        let mut tx = SaveTransaction::begin(root)?;
+        let tx = SaveTransaction::begin(root)?;
         let current = snapshot(root, &entry_id)?;
-        let mut facts = current.facts;
+        let mut facts = current.facts.clone();
         let mut next_index = facts.len() + 1;
         for input in entry_inputs {
             let id = unique_fact_id(&entry_id, &facts, next_index);
@@ -346,7 +532,9 @@ pub fn append_extracted_world_facts(
                 predicate: required_text(&input.predicate, "Fact predicate is required.")?,
                 value: required_text(&input.value, "Fact value is required.")?,
                 source: fallback_text(&input.source, "AI worldbuilding inference"),
-                status: "accepted".to_string(),
+                provenance: None,
+                extra: Default::default(),
+                status: "proposed".to_string(),
                 valid_from: None,
                 valid_to: None,
                 confidence: input.confidence.clamp(0.0, 1.0),
@@ -354,16 +542,18 @@ pub fn append_extracted_world_facts(
             facts.push(fact.clone());
             applied.push((input.proposal_id.clone(), fact));
         }
-        tx.stage(&facts_path(root, &entry_id), current.raw_facts, serialize_facts(&facts)?)?;
-        stage_revision(
-            &mut tx,
+        let metadata = current.metadata.clone();
+        let notes = current.notes.clone();
+        publish_entry(
+            tx,
             root,
-            world_entry_target(&entry_id, &current.entry.name),
+            current,
+            metadata,
+            notes,
+            serialize_facts(&facts)?,
             "ai_assisted",
-            "Accepted AI extracted facts",
-            &current.notes,
+            "Proposed extracted facts",
         )?;
-        tx.commit()?;
     }
 
     Ok(applied)
@@ -423,6 +613,8 @@ fn normalize_fact_inputs(
             }
         }
         normalized.push(WorldFact {
+            provenance: None,
+            extra: Default::default(),
             id: fact
                 .id
                 .filter(|id| !id.trim().is_empty())
@@ -436,6 +628,13 @@ fn normalize_fact_inputs(
             valid_to: fact.valid_to,
             confidence: fact.confidence.unwrap_or(1.0).clamp(0.0, 1.0),
         });
+    }
+    let mut identities = HashSet::new();
+    for fact in &normalized {
+        validate_fact(fact)?;
+        if !identities.insert(&fact.id) {
+            return Err("Duplicate fact identity.".into());
+        }
     }
     Ok(normalized)
 }

@@ -1,5 +1,6 @@
 // Implements continuity-review behavior for Continuity audit. Findings and suggested edits
 // stay reviewable instead of mutating manuscript files directly.
+use super::finding_evidence;
 use super::record_disputes::review_record_disputes;
 use super::section_evidence::{direct_comparisons, Ledger, SceneMemory};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::models::ai_harness_assistant_chat::{
     AssistantActiveDocument, AssistantContextDocumentRequest, AssistantLoadedDocument,
-    AssistantModelMessage,
+    AssistantModelMessage, AssistantRetrievalStep,
 };
 use crate::models::ai_harness_structured_responses::{
     StructuredResponseInterpretRequest, StructuredResponseInterpretResult,
@@ -32,7 +33,7 @@ use crate::models::world_category::WorldCategory;
 use crate::models::world_entry::WorldEntry;
 use crate::models::world_store_edit_world_entries::ReadWorldEntryRequest;
 use crate::services::ai_harness::assistant_chat::{
-    apply_requested_context_documents, build_document_catalog, context_documents_requested_by_model,
+    apply_requested_context_documents, build_document_catalog, checked_context_requests,
 };
 use crate::services::ai_harness::budget::{estimate_messages, plan_budget};
 use crate::services::ai_harness::budget::{fit_rendered, pack_candidates, rendered_budget};
@@ -53,9 +54,11 @@ use crate::services::ai_harness::text_edit::{
     text_edit_ranges_overlap,
 };
 use crate::services::ai_harness::trace_writer::write_trace;
-use crate::services::ai_harness::{model_client, operations};
+use crate::services::ai_harness::{disclosure, model_client, operations};
 use crate::services::context::pin_context_entries_projection::project_pinned_context_entries;
-use crate::services::continuity::continuity_issue_state::apply_persisted_issue_states;
+use crate::services::continuity::continuity_issue_state::{
+    apply_persisted_issue_states, decision_key,
+};
 use crate::services::project_store::project_lifecycle;
 use crate::services::world_store::create_world_categories::read_world_categories;
 use crate::services::world_store::create_world_entries::read_world_entries;
@@ -81,9 +84,25 @@ pub fn planned_audit_targets(
     if document.content.trim().is_empty() {
         return Ok(0);
     }
-    let catalog = build_worldbuilding_catalog(entries, &read_world_categories(root)?);
+    let catalog = build_worldbuilding_catalog(entries, &read_world_categories(root)?, true);
     let candidates = build_context_candidates(root, request, entries, &request.context_documents)?;
-    Ok(audit_targets(&document, profile, &catalog, &candidates)?.len())
+    Ok(audit_targets(&document, profile, &chapter_catalog(request), &catalog, &candidates)?.len())
+}
+
+/// Preview authorization must budget the same ranked excerpts used at dispatch.
+pub fn planned_audit_targets_with_candidates(
+    request: &ContinuityAuditRequest,
+    profile: &ModelProfile,
+    entries: &[WorldEntry],
+    candidates: &[ContextEntryCandidate],
+) -> Result<usize, String> {
+    let root = Path::new(&request.project_path);
+    let document = read_active_manuscript_document(root, request)?;
+    if document.content.trim().is_empty() {
+        return Ok(0);
+    }
+    let catalog = build_worldbuilding_catalog(entries, &[], false);
+    Ok(audit_targets(&document, profile, &chapter_catalog(request), &catalog, candidates)?.len())
 }
 
 /// Leave enough space for a bounded evidence ledger, neighbors, target labels and output.
@@ -96,11 +115,33 @@ pub fn audit_section_allowance(window: usize, fixed_bytes: usize) -> usize {
     window.saturating_sub(base.margin + base.minimum).saturating_sub(fixed)
 }
 
+/// Only the approved projected request can contribute additional chapter names.
+/// Bound the optional title list separately from required evidence and target prose.
+fn chapter_catalog(request: &ContinuityAuditRequest) -> String {
+    let mut list = String::new();
+    for doc in &request.loaded_context_documents {
+        if doc.story_id == "world-entry"
+            || !disclosure::permits(&doc.story_id, &doc.document_id)
+            || (Some(&doc.story_id) == request.story_id.as_ref()
+                && Some(&doc.document_id) == request.document_id.as_ref())
+        {
+            continue;
+        }
+        let line = format!("\n- manuscript/{}/{} | {}", doc.story_id, doc.document_id, doc.title);
+        if list.len() + line.len() > 2048 {
+            break;
+        }
+        list.push_str(&line);
+    }
+    list
+}
+
 /// Empty targets mean the direct path fits. When splitting is authorized, measure the
 /// same section wrapper and required pins used by actual dispatch before setting limits.
 fn audit_targets(
     document: &ProjectDocumentContent,
     profile: &ModelProfile,
+    chapters: &str,
     catalog: &[ContinuityWorldbuildingCatalogItem],
     candidates: &[ContextEntryCandidate],
 ) -> Result<Vec<DocumentSection>, String> {
@@ -112,7 +153,7 @@ fn audit_targets(
         catalog.to_vec(),
         plan,
         selected,
-        window,
+        chapters,
         Some(profile),
         None,
     )?;
@@ -136,7 +177,7 @@ fn audit_targets(
         catalog.to_vec(),
         plan,
         selected,
-        window,
+        chapters,
         Some(profile),
         Some(SECTION_INSTRUCTION),
     )?;
@@ -161,6 +202,126 @@ const SECTION_INSTRUCTION: &str = "For each issue, copy the disputed value from 
 
 /// Reserve this bounded correction in section planning, including the smallest windows.
 const SECTION_REPAIR: &str = "Recheck this same target. Return the complete JSON review. Use success for a completed review even when sources conflict. Cite the exact current wording with section_id CURRENT in every issue. Omit earlier-only findings. Never invent evidence.";
+
+/// A missing body is an incomplete audit, never a reason to resend the same prompt.
+enum FollowUp {
+    Finished,
+    Continue,
+    Missing(&'static str),
+}
+
+/// Resolve only catalog IDs from the original disclosure. Fit the complete next
+/// prompt before recording a successful retrieval or disclosing any further text.
+#[allow(clippy::too_many_arguments)]
+fn resolve_follow_up(
+    request: &ContinuityAuditRequest,
+    workspace: &ProjectWorkspace,
+    active: &ProjectDocumentContent,
+    response: &StructuredResponse,
+    pass: usize,
+    can_continue: bool,
+    working: &mut Vec<AssistantContextDocumentRequest>,
+    candidates: &mut Vec<ContextEntryCandidate>,
+    steps: &mut Vec<AssistantRetrievalStep>,
+    prepare: impl FnOnce(&[ContextEntryCandidate]) -> Result<ContinuityPreparedRequest, String>,
+) -> Result<FollowUp, String> {
+    operations::checkpoint()?;
+    // A malformed or denied member must block the whole batch. Sending only its
+    // valid siblings would let the model report success without essential evidence.
+    let Ok(requests) = checked_context_requests(&response.proposed_actions) else {
+        return Ok(FollowUp::Missing(
+            "A requested source is invalid or outside the approved scope.",
+        ));
+    };
+    if requests.is_empty() {
+        return Ok(FollowUp::Finished);
+    }
+    let mut proposed = working.clone();
+    let (step, count) = apply_requested_context_documents(
+        pass,
+        requests,
+        &build_document_catalog(workspace),
+        &mut proposed,
+        &active.story_id,
+        &active.document_id,
+    );
+    let Some(mut step) = step else { return Ok(FollowUp::Missing("No eligible request.")) };
+    // Do not echo an out-of-scope identifier or model-supplied rationale back to the review.
+    for document in &mut step.requested_documents {
+        if document.resolution == "not_found" {
+            document.document_id.clear();
+            document.story_id.clear();
+            document.title.clear();
+            document.reason = None;
+        }
+    }
+    steps.push(step);
+    let step = steps.last_mut().expect("step was just recorded");
+    let blocked = step.requested_documents.iter().find(|d| d.resolution != "added");
+    if let Some(blocked) = blocked {
+        return Ok(FollowUp::Missing(match blocked.resolution.as_str() {
+            "active_document" | "already_in_context" => {
+                "The same evidence was requested more than once."
+            }
+            "over_budget" => "The requested source exceeds the available context.",
+            "empty_source" => "The requested source is blank.",
+            _ => "The requested source is unavailable in the approved scope.",
+        }));
+    }
+    if !can_continue || count == 0 {
+        return Ok(FollowUp::Missing("The audit reached its evidence request limit."));
+    }
+    let mut next = candidates.clone();
+    let mut required = Vec::new();
+    for document in &proposed[working.len()..] {
+        operations::checkpoint()?;
+        if !disclosure::permits(&document.story_id, &document.document_id)
+            || (disclosure::pinned_catalog().is_some()
+                && loaded_document_for_reference(
+                    request,
+                    &document.story_id,
+                    &document.document_id,
+                )
+                .is_none())
+        {
+            return Ok(FollowUp::Missing(
+                "The requested source is unavailable in the approved scope.",
+            ));
+        }
+        let Ok(candidate) =
+            read_context_document_candidate(Path::new(&request.project_path), request, document)
+        else {
+            return Ok(FollowUp::Missing("The requested source could not be read."));
+        };
+        if matches!(candidate.content.as_str(), OPEN_EDITOR_BLANK_CONTEXT | DOCUMENT_BLANK_CONTEXT)
+        {
+            return Ok(FollowUp::Missing("The requested source is blank."));
+        }
+        if next.iter().any(|c| {
+            c.id == candidate.id
+                && c.item_type == candidate.item_type
+                && c.content == candidate.content
+        }) {
+            return Ok(FollowUp::Missing("The same evidence was requested more than once."));
+        }
+        required.push((candidate.item_type.clone(), candidate.id.clone()));
+        upsert_context_candidate(&mut next, candidate);
+    }
+    let prepared = prepare(&next)?;
+    if required.iter().any(|(kind, id)| {
+        !prepared.context_candidates.iter().any(|c| c.item_type == *kind && c.id == *id)
+    }) || prepared.context_plan.budget.as_ref().is_none_or(|b| b.shortfall > 0)
+    {
+        for doc in &mut step.requested_documents {
+            doc.resolution = "over_budget".into();
+        }
+        return Ok(FollowUp::Missing("The requested source exceeds the available context."));
+    }
+    step.continued = true;
+    *working = proposed;
+    *candidates = next;
+    Ok(FollowUp::Continue)
+}
 
 /// Runs the continuity audit workflow against manuscript and world context.
 pub async fn run_continuity_audit(
@@ -203,31 +364,40 @@ pub async fn run_continuity_audit(
     let mut repair_instruction: Option<String> = None;
     let mut repair_attempted_warning: Option<String> = None;
 
+    operations::checkpoint()?;
+    let workspace = project_lifecycle::read_workspace(root)?;
+    // Only the frozen category ID belongs to the approved source. A directory
+    // read after authorization could introduce renamed labels into a later pass.
+    let (mut entries, categories) = match disclosure::pinned_world() {
+        Some(entries) => (entries, None),
+        None => (read_world_entries(root)?, Some(read_world_categories(root)?)),
+    };
+    entries.retain(|entry| disclosure::permits("world-entry", &entry.id));
+    let worldbuilding_catalog = build_worldbuilding_catalog(
+        &entries,
+        categories.as_deref().unwrap_or_default(),
+        categories.is_some(),
+    );
+    let chapters = chapter_catalog(&request);
+    let mut context_candidates = match disclosure::approved_candidates() {
+        Some(approved) => approved,
+        None => build_context_candidates(root, &request, &entries, &working_context_documents)?,
+    };
     for pass_index in 0..max_passes {
         operations::checkpoint()?;
-        let workspace = project_lifecycle::read_workspace(root)?;
-        let mut entries = match crate::services::ai_harness::disclosure::pinned_world() {
-            Some(entries) => entries,
-            None => read_world_entries(root)?,
-        };
-        // A summary and its aliases are subject to the same permission as the full entry.
-        entries.retain(|entry| {
-            crate::services::ai_harness::disclosure::permits("world-entry", &entry.id)
-        });
-        let categories = read_world_categories(root)?;
-        let worldbuilding_catalog = build_worldbuilding_catalog(&entries, &categories);
-        let context_candidates =
-            build_context_candidates(root, &request, &entries, &working_context_documents)?;
         if pass_index == 0 && !active_document.content.trim().is_empty() {
             if let Some(profile) = model_profile.as_ref() {
                 let targets = audit_targets(
                     &active_document,
                     profile,
+                    &chapters,
                     &worldbuilding_catalog,
                     &context_candidates,
                 )?;
                 if !targets.is_empty() {
                     return audit_sections(
+                        &request,
+                        max_passes,
                         root,
                         &active_document,
                         workspace,
@@ -245,14 +415,14 @@ pub async fn run_continuity_audit(
                 }
             }
         }
-        let (context_plan, context_candidates) =
+        let (context_plan, selected) =
             build_context_plan(&active_document, &context_candidates, context_limit);
         let prepared_request = build_prepared_request(
             &active_document,
-            worldbuilding_catalog,
+            worldbuilding_catalog.clone(),
             context_plan,
-            context_candidates,
-            context_limit,
+            selected,
+            &chapters,
             model_profile.as_ref(),
             repair_instruction.as_deref(),
         )?;
@@ -292,38 +462,57 @@ pub async fn run_continuity_audit(
             interpretation.response.warnings.push(reason);
         }
         let mut parsed_response = interpretation.response;
-        let requested_documents =
-            context_documents_requested_by_model(&parsed_response.proposed_actions);
-        let document_catalog = build_document_catalog(&workspace);
-        let (retrieval_step, added_count) = apply_requested_context_documents(
+        let follow_up = resolve_follow_up(
+            &request,
+            &workspace,
+            &active_document,
+            &parsed_response,
             pass_index + 1,
-            requested_documents,
-            &document_catalog,
+            pass_index + 1 < max_passes,
             &mut working_context_documents,
-            &active_document.story_id,
-            &active_document.document_id,
-        );
-        let should_continue = added_count > 0 && pass_index + 1 < max_passes;
-        if let Some(mut retrieval_step) = retrieval_step {
-            retrieval_step.continued = should_continue;
-            retrieval_steps.push(retrieval_step);
-        }
-
-        if should_continue {
-            continue;
-        }
-
-        if added_count > 0 {
-            parsed_response.warnings.push(format!(
-                "Continuity audit requested more context after {max_passes} model passes."
-            ));
+            &mut context_candidates,
+            &mut retrieval_steps,
+            |next| {
+                let (plan, selected) = build_context_plan(&active_document, next, context_limit);
+                build_prepared_request(
+                    &active_document,
+                    worldbuilding_catalog.clone(),
+                    plan,
+                    selected,
+                    &chapters,
+                    model_profile.as_ref(),
+                    repair_instruction.as_deref(),
+                )
+            },
+        )?;
+        let gap = match follow_up {
+            FollowUp::Continue => continue,
+            FollowUp::Missing(reason) => Some(reason),
+            FollowUp::Finished if parsed_response.status == "needs_context" => {
+                Some("The model requested evidence without a valid source.")
+            }
+            FollowUp::Finished => None,
+        };
+        if let Some(reason) = gap {
+            parsed_response.status = "partial".into();
+            parsed_response.user_visible_text = format!("Incomplete manuscript review. {reason}");
+            parsed_response.warnings.push(reason.into());
+            parsed_response
+                .proposed_actions
+                .retain(|a| action_type(a) == "create_continuity_issue");
         }
 
         review_record_disputes(&prepared_request, &mut parsed_response);
-        let build_result = continuity_issues_from_response(&active_document, &mut parsed_response);
+        let mut build_result = continuity_issues_from_response(
+            &active_document,
+            &mut parsed_response,
+            &workspace,
+            &prepared_request,
+        );
         let mut issues = build_result.issues;
 
-        if !build_result.edit_problems.is_empty()
+        if gap.is_none()
+            && !build_result.edit_problems.is_empty()
             && can_request_model_repair(
                 pass_index,
                 max_passes,
@@ -357,7 +546,26 @@ pub async fn run_continuity_audit(
                     .to_string(),
             );
         }
-        apply_persisted_issue_states(root, &mut issues)?;
+        let unresolved = apply_persisted_issue_states(
+            root,
+            &workspace,
+            &active_document.story_id,
+            &active_document.document_id,
+            &mut issues,
+        )?;
+        if let Some(coverage) = build_result.coverage.as_mut() {
+            qualify_findings(&mut issues, coverage, &mut parsed_response.warnings);
+            parsed_response.proposed_actions =
+                sanitized_actions_for_current_issues(&parsed_response.proposed_actions, &issues);
+        }
+        if !unresolved.is_empty() || gap.is_some() {
+            let coverage = build_result.coverage.get_or_insert_with(Default::default);
+            coverage.unresolved_decisions = unresolved;
+            if let Some(reason) = gap {
+                coverage.missing.push("manuscript".into());
+                coverage.gaps.insert("manuscript".into(), reason.into());
+            }
+        }
         operations::checkpoint()?;
         return Ok(ContinuityAuditResponse {
             parsed_response,
@@ -404,6 +612,9 @@ fn linked_sources(
 ) -> Vec<AuditCitation> {
     let mut citations = Vec::new();
     for item in action["evidence"].as_array().into_iter().flatten() {
+        if finding_evidence::external(item) {
+            continue;
+        }
         let Some(quote) = item["quote"].as_str().or_else(|| item.as_str()) else { continue };
         let id = item["section_id"].as_str().or_else(|| item["sectionId"].as_str());
         let section = match id {
@@ -467,7 +678,11 @@ fn citation_contains(section: &DocumentSection, citation: &AuditCitation, fact: 
 
 /// Build a tentative batch. A correction replaces this batch, so stale findings
 /// from an incomplete pass never leak into the assembled review.
+#[allow(clippy::too_many_arguments)]
 fn section_findings(
+    document: &ProjectDocumentContent,
+    workspace: &ProjectWorkspace,
+    prepared: &ContinuityPreparedRequest,
     doc: &ProjectDocumentContent,
     target: &DocumentSection,
     earlier: &[DocumentSection],
@@ -548,7 +763,17 @@ fn section_findings(
         } else {
             issue.message.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
         };
-        let identity = format!("{}|{claim}|{:?}", doc.document_id, citations);
+        finding_evidence::bind(&mut issue, action, &citations, document, workspace, prepared);
+        // Keep the old temporary key until legacy state lookup. Only the final
+        // projection exposes source-qualified IDs to the renderer.
+        let mut identity = format!("{}|{claim}|{:?}", doc.document_id, citations);
+        if issue.evidence.iter().any(|a| {
+            a.source.kind != "manuscript"
+                || a.source.document_id != doc.document_id
+                || a.source.story_id.as_deref() != Some(&doc.story_id)
+        }) {
+            identity.push_str(&format!("|{:?}", issue.evidence));
+        }
         issue.id = format!("finding_{}", stable_fnv1a64(&identity));
         found.push((issue, citations));
     }
@@ -559,6 +784,8 @@ fn section_findings(
 /// the response and coverage describe the union of all successfully validated targets.
 #[allow(clippy::too_many_arguments)]
 async fn audit_sections(
+    request: &ContinuityAuditRequest,
+    max_passes: usize,
     root: &Path,
     doc: &ProjectDocumentContent,
     workspace: ProjectWorkspace,
@@ -577,7 +804,9 @@ async fn audit_sections(
     let overlap = (window / 128).min(96);
     let mut coverage = AuditCoverage::default();
     let mut issues = Vec::new();
+    let chapters = chapter_catalog(request);
     let mut memory = SceneMemory::default();
+    let mut retrieval_steps = Vec::new();
     let mut pass = 0;
     let mut warnings = Vec::new();
     let mut last = None;
@@ -603,20 +832,25 @@ async fn audit_sections(
         let ledger = memory.relevant(target, ledger_bytes);
         let local = ProjectDocumentContent { content: target.text.clone(), ..doc.clone() };
         let mut accepted = None;
-        for attempt in 0..=1 {
+        let mut working = request.context_documents.clone();
+        let mut selected_candidates = candidates.clone();
+        let mut attempt = 0;
+        let mut target_pass = 0;
+        loop {
+            target_pass += 1;
             operations::checkpoint()?;
             let repair = if attempt == 0 { "" } else { SECTION_REPAIR };
             let instruction = format!(
                 "{SECTION_INSTRUCTION}\nCurrent target id: {}. Read-only overlap before: {prior}\nRead-only overlap after: {next}\nEarlier manuscript evidence, read only:\n{}\n{repair}",
                 target.id, ledger.render()
             );
-            let (plan, selected) = build_context_plan(&local, &candidates, window);
+            let (plan, selected) = build_context_plan(&local, &selected_candidates, window);
             let prepared = build_prepared_request(
                 &local,
                 catalog.clone(),
                 plan,
                 selected,
-                window,
+                &chapters,
                 profile,
                 Some(&instruction),
             )?;
@@ -644,14 +878,56 @@ async fn audit_sections(
                 }
                 Err(_) => {
                     // An uncertain transport is never a license to resend the draft.
-                    coverage.missing.extend(sections[index..].iter().map(|s| s.id.clone()));
+                    for missing in &sections[index..] {
+                        coverage.missing.push(missing.id.clone());
+                        coverage
+                            .gaps
+                            .insert(missing.id.clone(), "The review was interrupted.".into());
+                    }
                     warnings.push(format!("No complete reply for {}.", target.id));
                     break 'targets;
                 }
             };
+            if let Ok(parsed) = interpret_continuity_audit_response(&raw) {
+                match resolve_follow_up(
+                    request,
+                    &workspace,
+                    &local,
+                    &parsed.response,
+                    pass,
+                    target_pass < max_passes,
+                    &mut working,
+                    &mut selected_candidates,
+                    &mut retrieval_steps,
+                    |next| {
+                        let (plan, selected) = build_context_plan(&local, next, window);
+                        build_prepared_request(
+                            &local,
+                            catalog.clone(),
+                            plan,
+                            selected,
+                            &chapters,
+                            profile,
+                            Some(&instruction),
+                        )
+                    },
+                )? {
+                    FollowUp::Continue => continue,
+                    FollowUp::Missing(reason) => {
+                        coverage.missing.push(target.id.clone());
+                        coverage.gaps.insert(target.id.clone(), reason.into());
+                        warnings.push(format!("{}: {reason}", target.id));
+                        break;
+                    }
+                    FollowUp::Finished => {}
+                }
+            }
             let review = section_response(root, &raw).and_then(|mut response| {
                 review_record_disputes(prepared, &mut response);
                 let found = section_findings(
+                    doc,
+                    &workspace,
+                    prepared,
                     &local,
                     target,
                     &sections[..index],
@@ -682,7 +958,8 @@ async fn audit_sections(
                     );
                     break;
                 }
-                Err(reason) if attempt == 0 => {
+                Err(reason) if attempt == 0 && target_pass < max_passes => {
+                    attempt += 1;
                     push_audit_phase(
                         &mut phase_trace,
                         "repair_section",
@@ -699,6 +976,8 @@ async fn audit_sections(
                         "{} remained incomplete after recheck: {reason}.",
                         target.id
                     ));
+                    coverage.gaps.insert(target.id.clone(), reason.into());
+                    break;
                 }
             }
         }
@@ -720,7 +999,14 @@ async fn audit_sections(
     let overlaps = overlapping_suggested_edit_problems(&issues);
     hide_overlapping_suggested_edits(&mut issues, &overlaps, &mut warnings);
     operations::checkpoint()?;
-    apply_persisted_issue_states(root, &mut issues)?;
+    coverage.unresolved_decisions = apply_persisted_issue_states(
+        root,
+        &workspace,
+        &doc.story_id,
+        &doc.document_id,
+        &mut issues,
+    )?;
+    qualify_findings(&mut issues, &mut coverage, &mut warnings);
     push_audit_phase(
         &mut phase_trace,
         "assemble",
@@ -742,7 +1028,7 @@ async fn audit_sections(
     Ok(ContinuityAuditResponse {
         parsed_response,
         prepared_request: last.ok_or("not_run")?,
-        retrieval_steps: vec![],
+        retrieval_steps,
         issues,
         route_mode: "decomposed".into(),
         route_reason,
@@ -911,6 +1197,7 @@ fn project_document_content_from_loaded(
 fn build_worldbuilding_catalog(
     entries: &[WorldEntry],
     categories: &[WorldCategory],
+    legacy_summary: bool,
 ) -> Vec<ContinuityWorldbuildingCatalogItem> {
     let category_names = categories
         .iter()
@@ -928,7 +1215,9 @@ fn build_worldbuilding_catalog(
                 .map(|name| (*name).to_string()),
             status: entry.status.clone(),
             aliases: entry.aliases.clone(),
-            summary: entry.summary.clone(),
+            // An approved open-note summary may contain the first lines of unsent prose.
+            // Standalone local diagnostics preserve their existing saved summaries.
+            summary: if legacy_summary { entry.summary.clone() } else { String::new() },
             pinned: entry.pinned,
             timeline_hints: Vec::new(),
         })
@@ -1146,11 +1435,15 @@ fn build_prepared_request(
     worldbuilding_catalog: Vec<ContinuityWorldbuildingCatalogItem>,
     mut context_plan: ContextAssemblyPlan,
     mut context_candidates: Vec<ContextEntryCandidate>,
-    _context_limit: usize,
+    chapters: &str,
     model_profile: Option<&ModelProfile>,
     repair_instruction: Option<&str>,
 ) -> Result<ContinuityPreparedRequest, String> {
     let instruction_pack = instruction_pack_for_workflow(WORKFLOW)?;
+    for candidate in &mut context_candidates {
+        candidate.reason =
+            format!("{}; source_id {}", candidate.reason, finding_evidence::label(candidate));
+    }
     let active_document = AssistantActiveDocument {
         story_id: document.story_id.clone(),
         document_id: document.document_id.clone(),
@@ -1159,7 +1452,7 @@ fn build_prepared_request(
         word_count: document.word_count,
         scene_count: document.scene_count,
     };
-    let catalog_block = worldbuilding_catalog
+    let mut catalog_block = worldbuilding_catalog
         .iter()
         .map(|entry| {
             let category = entry.category_name.as_deref().unwrap_or(&entry.category_id);
@@ -1175,6 +1468,10 @@ fn build_prepared_request(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    if !chapters.is_empty() {
+        catalog_block.push_str("\nAdditional chapters available by qualified ID:");
+        catalog_block.push_str(chapters);
+    }
     let mut messages = vec![AssistantModelMessage {
         role: "system".into(),
         content: if repair_instruction.is_some_and(|s| s.starts_with(SECTION_INSTRUCTION)) {
@@ -1200,7 +1497,7 @@ fn build_prepared_request(
                 );
             }
             let mut user_content=format!(
-            "Active manuscript title:\n{}\n\nActive manuscript text (complete document; audit all of it, including the end):\n{}\n\nWorldbuilding catalog (request full entries/facts before auditing against them):\n{}\n\nLoaded worldbuilding context:\n{}\n\nReturn request_context_documents first if the catalog suggests relevant worldbuilding entries are needed. After checking loaded facts, return one create_continuity_issue action for every distinct continuity issue across the complete active manuscript. Keep user_visible_text to a one-sentence summary; do not put issue details only in the summary.",
+            "Active manuscript title:\n{}\n\nActive manuscript text (complete document; audit all of it, including the end):\n{}\n\nApproved catalog (request missing source text before citing it):\n{}\n\nLoaded worldbuilding context and chapter evidence:\n{}\n\nRequest missing evidence using request_context_documents and a listed document ID. After checking loaded facts, return one create_continuity_issue action for every distinct continuity issue across the complete active manuscript. Keep user_visible_text to a one-sentence summary; do not put issue details only in the summary.",
             active_document.title,active_document.excerpt,
             if catalog_block.is_empty(){"None"}else{catalog_block.as_str()},context_block);
             user_content.push_str("\n\nCheck internal contradictions first. Then check each worldbuilding fact. Distinguish a clear contradiction against one entry from a Warning about two conflicting worldbuilding entries. For the latter include both titles and verbatim values in conflicting_records.");
@@ -1338,6 +1635,8 @@ fn default_local_response(request: &ContinuityPreparedRequest) -> String {
 fn continuity_issues_from_response(
     active_document: &ProjectDocumentContent,
     response: &mut StructuredResponse,
+    workspace: &ProjectWorkspace,
+    prepared: &ContinuityPreparedRequest,
 ) -> ContinuityIssuesBuildResult {
     let mut issues = Vec::new();
     let mut coverage = AuditCoverage::default();
@@ -1365,6 +1664,14 @@ fn continuity_issues_from_response(
                     &issue.message,
                 );
             }
+            finding_evidence::bind(
+                &mut issue,
+                action,
+                &citations,
+                active_document,
+                workspace,
+                prepared,
+            );
             coverage.evidence.entry(issue.id.clone()).or_insert(citations);
             issues.push(issue);
         }
@@ -1394,10 +1701,19 @@ fn direct_citations(text: &str, action: &Value, issue: &ContinuityIssue) -> Vec<
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|item| {
+            !finding_evidence::external(item)
+                && item["section_id"]
+                    .as_str()
+                    .is_none_or(|s| matches!(s, "manuscript" | "CURRENT" | "current"))
+        })
         .filter_map(|item| item["quote"].as_str().or_else(|| item.as_str()))
         .filter_map(|quote| verified_quote(text, quote, "manuscript", 0))
         .collect::<Vec<_>>();
-    if citations.is_empty() {
+    if citations.is_empty() && action["evidence"].as_array().is_none_or(Vec::is_empty) {
+        if let Some(original) = action["original_text"].as_str() {
+            citations.extend(verified_quote(text, original, "manuscript", 0));
+        }
         if let Some(edit) = &issue.suggested_edit {
             citations.extend(verified_quote(text, &edit.original_text, "manuscript", 0));
         }
@@ -1405,6 +1721,39 @@ fn direct_citations(text: &str, action: &Value, issue: &ContinuityIssue) -> Vec<
     citations.sort_by_key(|c| (c.start, c.end));
     citations.dedup();
     citations
+}
+
+/// Replace temporary provider and legacy keys only after old decisions have been
+/// resolved. Two claims with indistinguishable evidence must never inherit one another.
+fn qualify_findings(
+    issues: &mut [ContinuityIssue],
+    coverage: &mut AuditCoverage,
+    warnings: &mut Vec<String>,
+) {
+    let keys = issues.iter().map(decision_key).collect::<Vec<_>>();
+    let mut counts = HashMap::new();
+    for key in keys.iter().flatten() {
+        *counts.entry(key).or_insert(0usize) += 1;
+    }
+    let mut ranges = std::mem::take(&mut coverage.evidence);
+    for (issue, key) in issues.iter_mut().zip(&keys) {
+        let citations = ranges.remove(&issue.id).unwrap_or_default();
+        if let Some(key) = key {
+            if counts[key] == 1 {
+                issue.id = format!("finding_{key}");
+            } else {
+                issue.verification = "unverified".into();
+                issue.suggested_edit = None;
+                issue.status = "open".into();
+                let reason =
+                    "Several claims share the same evidence. Review each claim separately.";
+                if !warnings.iter().any(|w| w == reason) {
+                    warnings.push(reason.into());
+                }
+            }
+        }
+        coverage.evidence.insert(issue.id.clone(), citations);
+    }
 }
 
 /// Implements the deduplicate continuity issues operation for Continuity audit.
@@ -1430,6 +1779,11 @@ fn deduplicate_continuity_issues(issues: &mut Vec<ContinuityIssue>, warnings: &m
 
 /// Implements the continuity issue dedupe key operation for Continuity audit.
 fn continuity_issue_dedupe_key(issue: &ContinuityIssue) -> String {
+    if issue.current_fact.is_some() {
+        if let Some(key) = decision_key(issue) {
+            return key;
+        }
+    }
     let range = issue
         .range
         .as_ref()
@@ -1594,60 +1948,62 @@ fn canonical_continuity_actions(actions: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Implements the canonical context request action operation for Continuity audit.
+/// Preserve qualified objects until the shared resolver can check their project and scope.
+/// In particular, never reduce a rejected source key to a local document slug.
 fn canonical_context_request_action(action: &Value) -> Option<Value> {
-    let action_kind = action_type(action);
-    if action_kind != "request_context_documents"
-        && !action.get("request_context_documents").is_some()
-        && !action.get("requestContextDocuments").is_some()
+    if !matches!(
+        action_type(action).as_str(),
+        "request_context_documents" | "request_context_document" | "request_context"
+    ) && action.get("request_context_documents").is_none()
+        && action.get("requestContextDocuments").is_none()
     {
         return None;
     }
-
-    let document_ids = context_document_ids_from_action(action);
-    if document_ids.is_empty() {
-        return None;
-    }
-
-    let mut canonical = serde_json::Map::new();
-    canonical
-        .insert("action_type".to_string(), Value::String("request_context_documents".to_string()));
-    canonical.insert("document_ids".to_string(), json!(document_ids));
-    if let Some(reason) = string_field(action, &["reason", "rationale", "why"]) {
-        canonical.insert("reason".to_string(), Value::String(reason));
-    }
-    Some(Value::Object(canonical))
-}
-
-/// Implements the context document ids from action operation for Continuity audit.
-fn context_document_ids_from_action(action: &Value) -> Vec<String> {
-    let mut ids = string_array_field(
-        action,
-        &["document_ids", "documentIds", "request_context_documents", "requestContextDocuments"],
-    )
-    .unwrap_or_default();
-
-    if let Some(documents) = action.get("documents").and_then(Value::as_array) {
-        for document in documents {
-            if let Some(id) = document.as_str() {
-                ids.push(id.to_string());
-                continue;
-            }
-            if let Some(path) = string_field(document, &["document_path", "documentPath", "path"]) {
-                ids.push(path);
-                continue;
-            }
-            if let Some(story_id) = string_field(document, &["story_id", "storyId"]) {
-                if let Some(document_id) =
-                    string_field(document, &["document_id", "documentId", "entry_id", "entryId"])
-                {
-                    ids.push(format!("{story_id}:{document_id}"));
-                }
+    let mut items = Vec::new();
+    if action.get("source_key").is_some()
+        || action["source"].is_object()
+        || action.get("project_id").is_some()
+    {
+        items.push(action.clone());
+    } else {
+        for name in [
+            "document_ids",
+            "documentIds",
+            "document_paths",
+            "documents",
+            "document",
+            "request_context_documents",
+            "requestContextDocuments",
+        ] {
+            match action.get(name) {
+                Some(Value::Array(values)) => items.extend(values.iter().cloned()),
+                Some(value) => items.push(value.clone()),
+                None => {}
             }
         }
+        if items.is_empty()
+            && ["document_id", "documentId", "story_id", "document_path", "path"]
+                .iter()
+                .any(|k| action.get(*k).is_some())
+        {
+            items.push(action.clone());
+        }
     }
-
-    dedupe_document_ids(ids)
+    let mut canonical = json!({"action_type":"request_context_documents"});
+    if items.iter().all(Value::is_string) {
+        canonical["document_ids"] = Value::Array(items);
+    } else {
+        canonical["documents"] = Value::Array(
+            items
+                .into_iter()
+                .map(|value| if value.is_string() { json!({"document_path":value}) } else { value })
+                .collect(),
+        );
+    }
+    if let Some(reason) = string_field(action, &["reason", "rationale", "why"]) {
+        canonical["reason"] = json!(reason);
+    }
+    Some(canonical)
 }
 
 /// Implements the canonical continuity issue action operation for Continuity audit.
@@ -1667,6 +2023,11 @@ fn canonical_continuity_issue_action(action: &Value) -> Option<Value> {
         &mut canonical,
         "document_id",
         string_field(&action, &["document_id", "documentId", "target_document_id"]),
+    );
+    insert_string_field(
+        &mut canonical,
+        "story_id",
+        string_field(&action, &["story_id", "storyId"]),
     );
     if let Some(range) = issue_range(&action) {
         canonical.insert("range".to_string(), json!(range));
@@ -1805,9 +2166,37 @@ fn suggested_action_from_action(action: &Value) -> Option<String> {
     )
 }
 
-/// Implements the summary claims continuity issues operation for Continuity audit.
+/// A clean clause must not hide a separate problem in a mixed summary.
 fn summary_claims_continuity_issues(text: &str) -> bool {
-    let summary = text.to_lowercase();
+    text.to_lowercase()
+        .replace(" but ", ".")
+        .replace(" however ", ".")
+        .replace(" yet ", ".")
+        .split(['.', '!', '?', ';', ',', '\n'])
+        .any(clause_claims_issues)
+}
+
+/// Ignore common qualifiers between a negation and the issue it negates.
+fn clause_claims_issues(clause: &str) -> bool {
+    let summary = clause
+        .split_whitespace()
+        .filter(|word| {
+            !matches!(
+                *word,
+                "internal"
+                    | "external"
+                    | "obvious"
+                    | "clear"
+                    | "apparent"
+                    | "direct"
+                    | "major"
+                    | "minor"
+                    | "significant"
+                    | "new"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     if summary.trim().is_empty() {
         return false;
     }
@@ -1883,6 +2272,12 @@ fn continuity_issue_from_action(
             "text",
         ],
     )?;
+    if string_field(&action, &["story_id", "storyId"])
+        .is_some_and(|story| story != active_document.story_id)
+    {
+        warnings.push("Ignored finding for another story.".into());
+        return None;
+    }
     let document_id = string_field(&action, &["document_id", "documentId", "target_document_id"])
         .unwrap_or_else(|| active_document.document_id.clone());
     let range = issue_range(&action);
@@ -1919,6 +2314,14 @@ fn continuity_issue_from_action(
     );
 
     Some(ContinuityIssue {
+        story_id: Some(active_document.story_id.clone()),
+        interpretation: serde_json::to_string(&disclosure::approved_scene())
+            .ok()
+            .map(|policy| crate::models::story_memory::source_version(&policy)),
+        current_fact: action["current_fact"].as_str().map(|s| s.trim().to_string()),
+        evidence: Vec::new(),
+        dependencies: Vec::new(),
+        verification: "unverified".into(),
         id,
         document_id,
         range,

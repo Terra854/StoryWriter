@@ -56,6 +56,86 @@ fn parallel_records(action: &Value, candidates: &[ContextEntryCandidate]) -> Opt
     })
 }
 
+/// A model can cite only the dissenting account. Check the exact sentence it
+/// quoted against other records actually supplied to this pass. Never search
+/// the catalog or turn a shared name alone into a dispute.
+fn competing_account(action: &Value, request: &ContinuityPreparedRequest) -> Option<Value> {
+    let items = action["evidence"].as_array()?;
+    let mut local = items
+        .iter()
+        .filter(|i| !super::finding_evidence::external(i))
+        .filter_map(|i| i["quote"].as_str().or_else(|| i.as_str()))
+        .filter(|q| verified_quote(&request.active_document.excerpt, q, "current", 0).is_some());
+    let draft = local.next()?;
+    if local.next().is_some() {
+        return None;
+    }
+    let entries = || request.context_candidates.iter().filter(|c| c.item_type == "world_entry");
+    let mut records = Vec::new();
+    for item in items {
+        let (Some(id), Some(quote)) = (item["source_id"].as_str(), item["quote"].as_str()) else {
+            continue;
+        };
+        let mut named = entries().filter(|c| id == c.id || id == super::finding_evidence::label(c));
+        let Some(cited) = named.next() else { continue };
+        if named.next().is_some()
+            || quote.trim().is_empty()
+            || cited.content.matches(quote).count() != 1
+        {
+            continue;
+        }
+        let breaks = ['.', '!', '?', '\n'];
+        for line in quote.split(breaks).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 512) {
+            let words: Vec<_> = line.split_whitespace().collect();
+            if words.len() < 5 {
+                continue;
+            }
+            for other in entries().filter(|e| e.id != cited.id) {
+                for sentence in
+                    other.content.split(breaks).map(str::trim).filter(|s| s.len() <= 512)
+                {
+                    let alternative: Vec<_> = sentence.split_whitespace().collect();
+                    if alternative.len() != words.len() {
+                        continue;
+                    }
+                    let mut changes =
+                        words.iter().zip(&alternative).enumerate().filter(|(_, (a, b))| a != b);
+                    let Some((index, _)) = changes.next() else { continue };
+                    // Require a shared subject and an exact phrase around the changed
+                    // word. The draft can use a different tense from a reference book.
+                    if index < 2
+                        || changes.next().is_some()
+                        || !contains_record_value(draft, &words[..2].join(" "))
+                    {
+                        continue;
+                    }
+                    let span = index - 1..(index + 2).min(words.len());
+                    let a = words[span.clone()].join(" ");
+                    let b = alternative[span].join(" ");
+                    if !contains_record_value(draft, &b)
+                        || contains_record_value(draft, &a)
+                        || !contains_record_value(line, &a)
+                        || !contains_record_value(sentence, &b)
+                        || other.content.matches(&b).count() != 1
+                        || cited.content.matches(&a).count() != 1
+                    {
+                        continue;
+                    }
+                    for (entry, value) in [(other, b), (cited, a)] {
+                        let record = json!({"title":entry.id, "value":value});
+                        if !records.contains(&record) {
+                            records.push(record);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // With three or more supplied accounts keep every citation for review.
+    // Only a unique pair may produce a statement of agreement.
+    (records.len() >= 2).then_some(Value::Array(records))
+}
+
 /// Compare whole words so a value like "ten" cannot match "often" or "10" match "100".
 fn contains_record_value(text: &str, value: &str) -> bool {
     text.match_indices(value).any(|(start, _)| {
@@ -95,12 +175,16 @@ pub(super) fn review_record_disputes(
     for action in &mut response.proposed_actions {
         let records = action
             .get("conflicting_records")
+            .filter(|r| r.as_array().is_some_and(|records| records.len() >= 2))
             .cloned()
-            .or_else(|| parallel_records(action, &request.context_candidates));
+            .or_else(|| parallel_records(action, &request.context_candidates))
+            .or_else(|| competing_account(action, request));
         let Some(records) = records.as_ref().and_then(Value::as_array).filter(|r| r.len() >= 2)
         else {
             continue;
         };
+        // Preserve the independently detected dispute through later issue validation.
+        action["conflicting_records"] = json!(records);
         let pair = match records.as_slice() {
             [first, second] => disputed_record(first, &request.context_candidates)
                 .zip(disputed_record(second, &request.context_candidates)),

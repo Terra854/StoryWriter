@@ -75,6 +75,7 @@ export interface RevisionAttributionResult {
  * Describes the Preview Revision Result shape used by the Revision history workflow.
  */
 export interface PreviewRevisionResult {
+  world_snapshot?: { metadata: string; raw_facts: string | null } | null;
   revision: RevisionRecord;
   content: string;
 }
@@ -85,6 +86,7 @@ export interface PreviewRevisionResult {
 export interface RestoreRevisionInput {
   revisionId: string;
   expectedCurrentContent?: string | null;
+  expectedDiskVersion?: string | null;
 }
 
 /**

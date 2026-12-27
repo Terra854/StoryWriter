@@ -17,6 +17,10 @@ pub mod delete_world_entries;
 pub mod edit_world_entries;
 /// Groups edit world entries projection backend code under the Mod module.
 pub mod edit_world_entries_projection;
+/// Shared authority and scene-time filters for all evidence consumers.
+pub mod fact_policy;
+#[cfg(test)]
+mod memory_tests;
 /// Groups time aware world state backend code under the Mod module.
 pub mod time_aware_world_state;
 /// Groups time aware world state projection backend code under the Mod module.

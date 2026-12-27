@@ -15,11 +15,55 @@ import type {
 /**
  * Performs the read World Entry operation used by the Edit world entries workflow.
  */
-export function readWorldEntry(projectPath: string, entryId: string): Promise<WorldEntryDetails> {
+export function readWorldEntry(
+  projectPath: string,
+  entryId: string,
+  temporal?: { mode: 'research' | 'scene'; cutoff?: number | null; viewpoint_id?: string | null },
+): Promise<WorldEntryDetails> {
   return invokeCommand<WorldEntryDetails>('read_world_entry', {
+    ...(temporal ? { temporal } : {}),
     request: {
       project_path: projectPath,
       entry_id: entryId,
+    },
+  });
+}
+
+/** Every decision identifies the proposal and the file version the author actually reviewed. */
+export function reviewWorldFact(
+  projectPath: string,
+  entryId: string,
+  version: string,
+  decision:
+    | { action: 'accept' | 'reject'; fact_id: string }
+    | {
+        action: 'propose';
+        predicate: string;
+        value: string;
+        source: string;
+        valid_from: number | null;
+        valid_to: number | null;
+        provenance?: import('../search/story-memory.types').EvidenceAnchor | null;
+      },
+  loadedDocuments?: import('../search/project-search.types').SearchLoadedDocument[],
+): Promise<WorldEntryDetails> {
+  return invokeCommand<WorldEntryDetails>('review_world_fact', {
+    ...(loadedDocuments?.length
+      ? {
+          loadedDocuments: loadedDocuments.map((d) => ({
+            story_id: d.storyId,
+            document_id: d.documentId,
+            title: d.title,
+            content: d.content,
+            target_type: d.targetType,
+          })),
+        }
+      : {}),
+    request: {
+      project_path: projectPath,
+      entry_id: entryId,
+      expected_disk_version: version,
+      ...decision,
     },
   });
 }

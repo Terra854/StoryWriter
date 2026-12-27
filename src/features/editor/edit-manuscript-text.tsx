@@ -8,6 +8,7 @@ import { useMemo, useState } from 'react';
 import {
   ManuscriptEditor,
   type ManuscriptCursorPosition,
+  type ManuscriptScrollTarget,
   type ManuscriptHistoryDepth,
 } from '../../shared/components/ManuscriptEditor';
 import { formattedMarkdownExtension } from './formatted-markdown-editing.extension';
@@ -22,7 +23,7 @@ interface EditManuscriptTextViewProps {
   value: string;
   onChange: (value: string) => void;
   onCursorPositionChange?: (position: ManuscriptCursorPosition) => void;
-  scrollTarget?: { position: number; revision: number } | null;
+  scrollTarget?: ManuscriptScrollTarget | null;
   externalValueRevision?: number;
   externalValueAddsToHistory?: boolean;
   historyScopeKey?: string | null;

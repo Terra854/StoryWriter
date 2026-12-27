@@ -37,5 +37,7 @@ pub mod settings;
 pub mod stress_runner;
 /// Groups summarization backend code under the Mod module.
 pub mod summarization;
+/// Validates the event dependency graph before applying timeline changes.
+pub mod timeline;
 /// Groups world store backend code under the Mod module.
 pub mod world_store;

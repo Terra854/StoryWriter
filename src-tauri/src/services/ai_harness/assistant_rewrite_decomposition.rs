@@ -21,10 +21,9 @@ use crate::models::project_workspace::ProjectDocumentContent;
 use crate::models::structured_response::StructuredResponse;
 
 use super::assistant_chat::{
-    apply_requested_context_documents, build_document_catalog,
-    context_documents_requested_by_model, semantic_contract_block, staged_edit_from_response,
-    AssistantProgressReporter, SEMANTIC_REWRITE_CONTRACT_PROMPT,
-    SEMANTIC_REWRITE_CONTRACT_WORKFLOW,
+    apply_requested_context_documents, build_document_catalog, checked_context_requests,
+    semantic_contract_block, staged_edit_from_response, AssistantProgressReporter,
+    SEMANTIC_REWRITE_CONTRACT_PROMPT, SEMANTIC_REWRITE_CONTRACT_WORKFLOW,
 };
 use super::context_assembly::{assemble_assistant_context, AssistantContextAssembly};
 use super::document_sections::{
@@ -313,11 +312,15 @@ async fn run_analysis_phase(
             state.model_profile,
             extra_blocks,
         );
+        super::disclosure::verify_followups(
+            &state.working_request.context_documents,
+            &prepared_request.context_candidates,
+        )?;
         let raw = state
             .next_model_response(prepared_request, ChatCompletionOptions::rewrite_planning())
             .await?;
         let response = parse_decomposed_response(&raw, "assistant_rewrite_analysis");
-        let requested_documents = context_documents_requested_by_model(&response.proposed_actions);
+        let requested_documents = checked_context_requests(&response.proposed_actions)?;
         let catalog = build_document_catalog(&assembly.workspace);
         let (step, added_count) = apply_requested_context_documents(
             pass_index + 1,
@@ -327,6 +330,15 @@ async fn run_analysis_phase(
             &assembly.active_document.story_id,
             &assembly.active_document.document_id,
         );
+        if step.is_some()
+            && (added_count == 0 || pass_index + 1 == ANALYSIS_CONTEXT_PASSES)
+            && super::disclosure::pinned_profile().is_some()
+        {
+            return Err(
+                "context_unavailable: repeated, excluded, oversized or exhausted source request"
+                    .into(),
+            );
+        }
         if let Some(mut step) = step {
             step.continued = added_count > 0 && pass_index + 1 < ANALYSIS_CONTEXT_PASSES;
             state.retrieval_steps.push(step);
@@ -1407,6 +1419,11 @@ fn build_decomposed_response(
     staged_edit: Option<InlineSelectionSuggestion>,
     decomposed_rewrite: Option<AssistantDecomposedRewriteTrace>,
 ) -> AssistantChatResponse {
+    let mut parsed_response = parsed_response;
+    super::disclosure::attach_evidence(
+        &mut parsed_response.metadata,
+        &prepared_request.context_candidates,
+    );
     let message_group_id = Uuid::new_v4();
     let created_at = now_rfc3339();
     let assistant_message = AiMessage {

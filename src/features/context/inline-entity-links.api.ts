@@ -4,7 +4,12 @@
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
 
-import type { EntityLinksResult, InlineEntityLinkDraft } from './inline-entity-links.types';
+import type {
+  BoundEntityLinks,
+  EntityLinkChoice,
+  EntityLinksResult,
+  InlineEntityLinkDraft,
+} from './inline-entity-links.types';
 
 /**
  * Performs the list Entity Links operation used by the Inline entity links workflow.
@@ -58,6 +63,26 @@ export function removeEntityLink(
       story_id: storyId,
       document_id: documentId,
       link_id: linkId,
+    },
+  });
+}
+
+/** Persist an explicit author choice against the exact version that supplied the selection. */
+export function bindEntityLink(
+  projectPath: string,
+  draft: EntityLinkChoice,
+): Promise<BoundEntityLinks> {
+  return invokeCommand<BoundEntityLinks>('bind_entity_link', {
+    request: {
+      project_path: projectPath,
+      story_id: draft.storyId,
+      document_id: draft.documentId,
+      entry_id: draft.entryId,
+      range_start: draft.rangeStart,
+      range_end: draft.rangeEnd,
+      text: draft.text,
+      expected_disk_version: draft.expectedDiskVersion,
+      replace_link_id: draft.replaceLinkId ?? null,
     },
   });
 }

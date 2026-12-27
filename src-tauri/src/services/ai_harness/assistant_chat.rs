@@ -337,6 +337,10 @@ pub async fn ask_assistant_chat_with_progress(
                 .await;
             }
         }
+        super::disclosure::verify_followups(
+            &working_request.context_documents,
+            &prepared_request.context_candidates,
+        )?;
         let pass_task = progress.start_task(
             WORKFLOW,
             "model_pass",
@@ -480,8 +484,7 @@ pub async fn ask_assistant_chat_with_progress(
                 parsed_response.errors.push(schema_error);
             }
         }
-        let requested_documents =
-            context_documents_requested_by_model(&parsed_response.proposed_actions);
+        let requested_documents = checked_context_requests(&parsed_response.proposed_actions)?;
         let (retrieval_step, added_count) = apply_requested_context_documents(
             pass_index + 1,
             requested_documents,
@@ -770,6 +773,10 @@ async fn run_semantic_broad_markdown_rewrite(
             edit_repair_instruction.as_deref(),
             sampling_mode,
         );
+        super::disclosure::verify_followups(
+            &working_request.context_documents,
+            &prepared_request.context_candidates,
+        )?;
         let raw_response = semantic_model_response_for_step(
             &mut model_pass_count,
             model_profile,
@@ -795,8 +802,7 @@ async fn run_semantic_broad_markdown_rewrite(
         if assistant_response_is_single_json_payload(&raw_response) {
             let interpretation = interpret_assistant_chat_response(&raw_response)?;
             let parsed_response = interpretation.response;
-            let requested_documents =
-                context_documents_requested_by_model(&parsed_response.proposed_actions);
+            let requested_documents = checked_context_requests(&parsed_response.proposed_actions)?;
             let (retrieval_step, added_count) = apply_requested_context_documents(
                 model_pass_count,
                 requested_documents,
@@ -805,6 +811,12 @@ async fn run_semantic_broad_markdown_rewrite(
                 &assembly.active_document.story_id,
                 &assembly.active_document.document_id,
             );
+            if retrieval_step.is_some()
+                && added_count == 0
+                && super::disclosure::pinned_profile().is_some()
+            {
+                return Err("context_unavailable: repeated, excluded or oversized source".into());
+            }
             let should_continue = added_count > 0 && model_profile.is_some();
             if let Some(mut retrieval_step) = retrieval_step {
                 retrieval_step.continued = should_continue;
@@ -2346,6 +2358,11 @@ fn build_chat_response(
     retrieval_steps: Vec<AssistantRetrievalStep>,
     staged_edit: Option<InlineSelectionSuggestion>,
 ) -> AssistantChatResponse {
+    let mut parsed_response = parsed_response;
+    super::disclosure::attach_evidence(
+        &mut parsed_response.metadata,
+        &prepared_request.context_candidates,
+    );
     let message_group_id = Uuid::new_v4();
     let created_at = now_rfc3339();
     let assistant_message = AiMessage {
@@ -2429,11 +2446,29 @@ pub(crate) fn build_document_catalog(
     documents
 }
 
-/// Extract requested source identifiers for later validation against the permitted catalog.
-pub(crate) fn context_documents_requested_by_model(
+/// Treat the request batch as indivisible. Skipping one malformed owner would allow
+/// a provider to declare success after receiving only a subset of the requested evidence.
+pub(crate) fn checked_context_requests(
     actions: &[Value],
-) -> Vec<AssistantContextDocumentRequest> {
-    actions.iter().flat_map(context_documents_from_action).collect()
+) -> Result<Vec<AssistantContextDocumentRequest>, String> {
+    let mut requests = Vec::new();
+    for action in actions.iter().filter(|action| action_is_context_request(action)) {
+        let mut expected = None;
+        for field in ["documents", "document_paths", "document_ids", "documentIds"] {
+            if let Some(value) = action.get(field) {
+                let count = value.as_array().ok_or("invalid_context_request")?.len();
+                if expected.replace(count).is_some() {
+                    return Err("ambiguous_context_request".into());
+                }
+            }
+        }
+        let parsed = context_documents_from_action(action);
+        if parsed.is_empty() || parsed.len() != expected.unwrap_or(1) {
+            return Err("invalid_context_request".into());
+        }
+        requests.extend(parsed);
+    }
+    Ok(requests)
 }
 
 /// Implements the context documents from action operation for Assistant chat.
@@ -2486,6 +2521,22 @@ fn context_documents_from_action(action: &Value) -> Vec<AssistantContextDocument
 
 /// Implements the context document from value operation for Assistant chat.
 fn context_document_from_value(value: &Value) -> Option<AssistantContextDocumentRequest> {
+    // An explicit project identity must never fall through to a less specific slug.
+    if let Some(raw) = value
+        .get("source_key")
+        .or_else(|| value.get("source").filter(|v| v.is_object()))
+        .or_else(|| value.get("project_id").map(|_| value))
+    {
+        let key = serde_json::from_value(raw.clone()).ok()?;
+        let (story_id, document_id) = super::disclosure::qualified_reference(&key)?;
+        return Some(AssistantContextDocumentRequest {
+            story_id,
+            document_id,
+            source: Some("requested".into()),
+            reason: string_field(value, &["reason"]),
+            priority: integer_field(value, &["priority"]),
+        });
+    }
     let Some(story_id) = string_field(value, &["story_id", "storyId"]) else {
         return string_field(
             value,
@@ -2612,6 +2663,7 @@ pub(crate) fn apply_requested_context_documents(
         return (None, 0);
     }
 
+    let initial_length = context_documents.len();
     let mut added_count = 0;
     let mut retrieval_documents = Vec::new();
 
@@ -2622,6 +2674,16 @@ pub(crate) fn apply_requested_context_documents(
         };
         document.story_id = catalog_document.story_id.clone();
         document.document_id = catalog_document.document_id.clone();
+        if let Some(reason) =
+            super::disclosure::followup_blocker(&document.story_id, &document.document_id)
+        {
+            retrieval_documents.push(retrieval_document_from_request(
+                &document,
+                Some(catalog_document),
+                reason,
+            ));
+            continue;
+        }
 
         if document.story_id == active_story_id && document.document_id == active_document_id {
             retrieval_documents.push(retrieval_document_from_request(
@@ -2651,6 +2713,14 @@ pub(crate) fn apply_requested_context_documents(
         added_count += 1;
     }
 
+    // Do not dispatch a smaller request when one member was unavailable or repeated.
+    if super::disclosure::pinned_profile().is_some() && added_count != retrieval_documents.len() {
+        context_documents.truncate(initial_length);
+        for item in retrieval_documents.iter_mut().filter(|d| d.resolution == "added") {
+            item.resolution = "not_sent".into();
+        }
+        added_count = 0;
+    }
     (
         Some(AssistantRetrievalStep {
             pass_number,
@@ -2769,7 +2839,6 @@ fn can_request_model_repair(
     }
     model_profile.is_some() || !mock_responses.is_empty()
 }
-
 
 /// Implements the assistant edit repair instruction operation for Assistant chat.
 fn assistant_edit_repair_instruction(
@@ -3077,8 +3146,16 @@ fn staged_edit_from_actions(
     if actions.is_empty() {
         return Err("Assistant edit did not include a staged text edit.".into());
     }
-    let mut resolved_edits = actions.iter().enumerate()
-        .map(|(index, action)| resolved_text_edit_from_action(document, action, &format!("Assistant edit {}",index+1)))
+    let mut resolved_edits = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| {
+            resolved_text_edit_from_action(
+                document,
+                action,
+                &format!("Assistant edit {}", index + 1),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     resolved_edits.sort_by_key(|edit| edit.range_start);

@@ -26,6 +26,8 @@ export interface InlineContinuityWarning {
   id: string;
   issueId: string;
   documentId: string;
+  /** Raw passage identity when the editor normalized the file's line endings. */
+  sourceStart?: number;
   range: ContinuityIssueRange;
   severity: 'High' | 'Warning' | 'Info';
   message: string;

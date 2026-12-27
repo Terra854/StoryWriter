@@ -11,4 +11,10 @@ pub struct EntityLink {
     pub range_start: usize,
     pub range_end: usize,
     pub text: String,
+    /// Legacy records used byte offsets. New ranges are always in original UTF-16 units.
+    #[serde(default)]
+    pub anchor: Option<super::story_memory::EvidenceAnchor>,
+    /// Only verified links can override a label. Preserve unresolved choices for review.
+    #[serde(default)]
+    pub status: String,
 }

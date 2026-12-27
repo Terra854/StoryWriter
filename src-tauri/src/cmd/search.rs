@@ -26,3 +26,31 @@ pub fn search_filters(
 pub fn semantic_search(request: SearchQueryRequest) -> Result<SearchResponse, String> {
     crate::services::search::index::search_project(request)
 }
+
+use crate::models::search_result::{
+    EvidenceValidation, StoryMemoryRequest, StoryMemoryResponse, ValidateStoryEvidenceRequest,
+};
+
+/// Keep disk reads and rebuildable SQLite work off the webview event loop.
+#[tauri::command]
+pub async fn search_story_memory(
+    request: StoryMemoryRequest,
+) -> Result<StoryMemoryResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::search::memory::search_story_memory(request)
+    })
+    .await
+    .map_err(|_| "search_unavailable".to_owned())?
+}
+
+/// Recheck current files and any open overlays immediately before navigating or applying evidence.
+#[tauri::command]
+pub async fn validate_story_evidence(
+    request: ValidateStoryEvidenceRequest,
+) -> Result<EvidenceValidation, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::search::memory::validate_story_evidence(request)
+    })
+    .await
+    .map_err(|_| "evidence_unavailable".to_owned())?
+}

@@ -198,6 +198,29 @@ it('standardizes continuity issue severity buckets', () => {
  * Covers the behavior where the app renders issues and model-requested source trace.
  */
 it('renders issues and model-requested source trace', () => {
+  const verified = {
+    ...auditResponse.issues[0],
+    verification: 'verified' as const,
+    evidence: [
+      {
+        source: {
+          project_id: 'project-1',
+          kind: 'manuscript' as const,
+          story_id: 'story-main',
+          document_id: 'chapter-1',
+        },
+        version: 'v',
+        field: 'body',
+        start: 0,
+        end: 24,
+        quote: activeDocument.content,
+        before: '',
+        after: '',
+        title: 'Chapter 1',
+        story_name: 'Story',
+      },
+    ],
+  };
   const onRun = vi.fn();
   const onStageIssueEdit = vi.fn();
   const onStageAllIssueEdits = vi.fn();
@@ -206,7 +229,7 @@ it('renders issues and model-requested source trace', () => {
   render(
     <ContinuityAuditView
       activeDocument={activeDocument}
-      result={auditResponse}
+      result={{ ...auditResponse, issues: [verified, auditResponse.issues[1]] }}
       onRun={onRun}
       onStageIssueEdit={onStageIssueEdit}
       onStageAllIssueEdits={onStageAllIssueEdits}
@@ -242,15 +265,15 @@ it('renders issues and model-requested source trace', () => {
   expect(screen.queryByText('Edit requests')).not.toBeInTheDocument();
   expect(screen.queryByText('Suggested edits')).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Preview all diffs' }));
-  expect(onStageAllIssueEdits).toHaveBeenCalledWith([auditResponse.issues[0]]);
+  expect(onStageAllIssueEdits).toHaveBeenCalledWith([verified]);
   fireEvent.click(screen.getByRole('button', { name: 'View diff in manuscript' }));
-  expect(onStageIssueEdit).toHaveBeenCalledWith(auditResponse.issues[0]);
+  expect(onStageIssueEdit).toHaveBeenCalledWith(verified);
   fireEvent.click(screen.getAllByRole('button', { name: 'Resolve' })[0]);
-  expect(onUpdateIssueState).toHaveBeenCalledWith(auditResponse.issues[0], 'resolved');
+  expect(onUpdateIssueState).toHaveBeenCalledWith(verified, 'resolved');
   fireEvent.click(screen.getAllByRole('button', { name: 'Ignore' })[0]);
-  expect(onUpdateIssueState).toHaveBeenCalledWith(auditResponse.issues[0], 'ignored');
+  expect(onUpdateIssueState).toHaveBeenCalledWith(verified, 'ignored');
   fireEvent.click(screen.getAllByRole('button', { name: 'Plan revision' })[0]);
-  expect(onUpdateIssueState).toHaveBeenCalledWith(auditResponse.issues[0], 'planned_revision');
+  expect(onUpdateIssueState).toHaveBeenCalledWith(verified, 'planned_revision');
   expect(screen.queryByText('Lyra stays within the Citadel.')).not.toBeInTheDocument();
   expect(requestedContinuityDocumentCount(auditResponse)).toBe(1);
 
@@ -387,3 +410,58 @@ it('announces an audit that could not start', () => {
   expect(screen.getByRole('status')).toHaveTextContent(/audit did not run/i);
   expect(screen.queryByText(/no (continuity )?issues found/i)).not.toBeInTheDocument();
 });
+
+/** A supporting source is navigable separately and can invalidate the entire proposed action. */
+it.each(['verified', 'disputed', 'unverified'] as const)(
+  'protects %s cross-source findings from unsafe action',
+  (verification) => {
+    const anchor = {
+      source: {
+        project_id: 'p',
+        kind: 'manuscript' as const,
+        story_id: 'b',
+        document_id: 'chapter-1',
+      },
+      field: 'body',
+      version: 'v',
+      start: 0,
+      end: 4,
+      quote: 'Lyra',
+      before: '',
+      after: ' leaves.',
+      title: 'Opening',
+      story_name: 'Second',
+    };
+    const issue = {
+      ...auditResponse.issues[0],
+      verification,
+      evidence: verification === 'unverified' ? [] : [anchor],
+    };
+    const onOpenCitation = vi.fn();
+    render(
+      <ContinuityAuditView
+        activeDocument={activeDocument}
+        result={{ ...auditResponse, issues: [issue] }}
+        onRun={vi.fn()}
+        onStageIssueEdit={vi.fn()}
+        onStageAllIssueEdits={vi.fn()}
+        onUpdateIssueState={vi.fn()}
+        onOpenCitation={onOpenCitation}
+        staleIssueIds={verification === 'verified' ? [issue.id] : []}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Preview all diffs' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'View diff in manuscript' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Ignore' })).toBeDisabled();
+    if (verification === 'unverified')
+      expect(
+        screen.queryByRole('button', { name: /Show.*passage|Show in manuscript/ }),
+      ).not.toBeInTheDocument();
+    else if (verification === 'verified')
+      expect(screen.getByText(/evidence changed/i)).toBeInTheDocument();
+    else {
+      fireEvent.click(screen.getByRole('button', { name: /Second.*Opening/ }));
+      expect(onOpenCitation).toHaveBeenCalledWith(anchor);
+    }
+  },
+);

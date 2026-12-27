@@ -1,0 +1,47 @@
+/* Compact, keyboard-accessible disambiguation in the existing context sidebar. */
+.entity-mention-choices {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  border-left: 2px solid var(--warn);
+}
+
+.entity-mention-choices strong {
+  color: var(--text-hi);
+}
+
+.entity-mention-choices p {
+  margin: 0 0 4px;
+}
+
+.entity-mention-choices [role='group'] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.entity-mention-choices button {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text-hi);
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.entity-mention-choices button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.entity-mention-choices [role='alert'] {
+  color: var(--bad);
+}

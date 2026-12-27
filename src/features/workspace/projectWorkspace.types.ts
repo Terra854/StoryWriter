@@ -2,6 +2,8 @@
  * Defines TypeScript contracts for Project Workspace. These shapes mirror backend responses,
  * project files, or shared UI state used by the workspace code.
  */
+import type { EvidenceAnchor } from '../search/story-memory.types';
+
 export interface WorkspaceStory {
   id: string;
   project_id: string;
@@ -38,6 +40,9 @@ export interface WorkspaceDocument {
  * Describes the Workspace Entity Link shape used by the Project Workspace workflow.
  */
 export interface WorkspaceEntityLink {
+  /** Absent on byte-based legacy metadata until revalidated by the desktop. */
+  anchor?: EvidenceAnchor | null;
+  status?: string;
   id: string;
   document_id: string;
   entry_id: string;

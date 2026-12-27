@@ -28,9 +28,23 @@ pub fn preview_revision(
     crate::services::revisions::revision_history::preview_revision(request)
 }
 
+/// Require the aggregate version of the entry that was visibly reviewed before restoring.
+#[tauri::command(rename = "restore_revision")]
+pub fn restore_revision_checked(
+    request: RestoreRevisionRequest,
+    expected_disk_version: Option<String>,
+) -> Result<RestoreRevisionResponse, String> {
+    if expected_disk_version.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        return Err("Refresh the current document before restoring a revision.".into());
+    }
+    crate::services::revisions::revision_history::restore_revision_checked(
+        request,
+        expected_disk_version.as_deref(),
+    )
+}
+
 /// Handles the restore revision Tauri command by validating inputs and delegating to backend
 /// services.
-#[tauri::command]
 pub fn restore_revision(
     request: RestoreRevisionRequest,
 ) -> Result<RestoreRevisionResponse, String> {

@@ -58,43 +58,38 @@ pub fn read_entity_peek_card(
 }
 
 /// Implements the peek facts operation for Entity peek cards.
-fn peek_facts(mut facts: Vec<WorldFact>, view_year: Option<i32>) -> Vec<EntityPeekFact> {
-    facts.retain(|fact| {
-        let status = fact.status.trim().to_lowercase();
-        status == "accepted" || status == "canon" || status == "proposed"
+fn peek_facts(facts: Vec<WorldFact>, view_year: Option<i32>) -> Vec<EntityPeekFact> {
+    let scene = view_year.map(|year| crate::models::story_memory::ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(year),
+        viewpoint_id: None,
     });
-    facts.sort_by(|left, right| {
-        let left_active = fact_active(left, view_year);
-        let right_active = fact_active(right, view_year);
-        right_active
-            .cmp(&left_active)
-            .then_with(|| left.predicate.cmp(&right.predicate))
-            .then_with(|| left.value.cmp(&right.value))
-    });
-    facts
+    let states = crate::services::world_store::fact_policy::classify_facts(&facts, scene.as_ref());
+    let mut shown: Vec<_> = facts
         .into_iter()
-        .take(6)
-        .map(|fact| EntityPeekFact {
-            active: fact_active(&fact, view_year),
+        .zip(states)
+        .filter(|(_, s)| {
+            !matches!(s.classification.as_str(), "invalid" | "deprecated" | "rejected")
+        })
+        .map(|(fact, s)| EntityPeekFact {
+            active: s.eligible,
             id: fact.id,
             predicate: fact.predicate,
             value: fact.value,
             source: fact.source,
-            status: fact.status,
+            status: s.classification,
             valid_from: fact.valid_from,
             valid_to: fact.valid_to,
         })
-        .collect()
-}
-
-/// Implements the fact active operation for Entity peek cards.
-fn fact_active(fact: &WorldFact, view_year: Option<i32>) -> bool {
-    let Some(year) = view_year else {
-        return true;
-    };
-    let starts_before = fact.valid_from.map(|from| year >= from).unwrap_or(true);
-    let ends_after = fact.valid_to.map(|to| year <= to).unwrap_or(true);
-    starts_before && ends_after
+        .collect();
+    shown.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| a.predicate.cmp(&b.predicate))
+            .then_with(|| a.value.cmp(&b.value))
+    });
+    shown.truncate(6);
+    shown
 }
 
 /// Implements the notes excerpt operation for Entity peek cards.

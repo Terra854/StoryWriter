@@ -113,6 +113,11 @@ fn collect(
                 add("story", name.clone(), 50);
             }
             if validation {
+                if let Ok(context) = crate::services::document_store::scenes::structure_context(
+                    root, doc, &workspace,
+                ) {
+                    add("scene_structure", context, 0);
+                }
                 add("metadata", serde_json::to_string(doc).map_err(|_| "invalid_metadata")?, 0);
             }
         }

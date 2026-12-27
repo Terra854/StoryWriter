@@ -67,8 +67,11 @@ export function resolveEntityMentions(
   entries: WorkspaceWorldEntry[],
   links: InlineEntityLink[] = [],
 ): EntityMention[] {
-  if (!text) return [];
-  const { folded, starts, ends } = foldOriginal(text);
+  if (!text || (!entries.length && !links.length)) return [];
+  // ASCII lowercasing preserves every UTF-16 position. Avoid two per-character
+  // offset arrays on the hot path while retaining scalar mapping for expansions.
+  const mapping = /[^\p{ASCII}]/u.test(text) ? foldOriginal(text) : null;
+  const folded = mapping?.folded ?? text.toLowerCase();
   const spans = new Map<string, { start: number; end: number; owners: Map<string, string> }>();
   const allowed = new Set(entries.map((entry) => entry.id));
   for (const entry of entries) {
@@ -78,8 +81,8 @@ export function resolveEntityMentions(
       const needle = Array.from(label, (scalar) => scalar.toLowerCase()).join('');
       let index = folded.indexOf(needle);
       while (index >= 0) {
-        const start = starts[index];
-        const end = ends[index + needle.length - 1];
+        const start = mapping ? mapping.starts[index] : index;
+        const end = mapping ? mapping.ends[index + needle.length - 1] : index + needle.length;
         if (!wordAt(text, start - 1) && !wordAt(text, end)) {
           const key = `${start}:${end}`;
           const span = spans.get(key) ?? { start, end, owners: new Map<string, string>() };

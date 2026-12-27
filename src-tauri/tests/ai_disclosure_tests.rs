@@ -459,7 +459,16 @@ async fn capture_scoped_send(
     assert!(!wire.contains("FORBIDDEN") && !wire.contains("Unrelated prose"));
     assert_eq!(&response.metadata["evidence"][0]["anchor"]["source"], expected_key);
     let dependencies = response.metadata["evidence_dependencies"].as_array().unwrap();
-    assert!(dependencies.iter().all(|d| &d["source"] == expected_key));
+    // Only the active chapter's structure fingerprint may accompany supporting evidence.
+    let active = json!({"project_id":expected_key["project_id"],"kind":"manuscript",
+        "story_id":"story-main","document_id":"chapter-1"});
+    let mut structure = dependencies.iter().filter(|d| d["field"] == "scene_structure");
+    assert_eq!(structure.next().unwrap()["source"], active);
+    assert!(structure.next().is_none());
+    assert!(dependencies
+        .iter()
+        .filter(|d| d["field"] != "scene_structure")
+        .all(|d| &d["source"] == expected_key));
     assert!(dependencies
         .iter()
         .any(|d| d["field"] == response.metadata["evidence"][0]["anchor"]["field"]));

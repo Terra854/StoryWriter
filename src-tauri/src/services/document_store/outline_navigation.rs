@@ -29,22 +29,11 @@ pub fn outline_navigation(
 /// Implements the parse outline items operation for Outline navigation.
 pub fn parse_outline_items(content: &str) -> Vec<OutlineNavigationItem> {
     let mut items = Vec::new();
-    let mut position = 0usize;
     let mut scene_number = 0usize;
-    let mut in_code_fence = false;
-
-    for (index, line) in content.split('\n').enumerate() {
-        let line_number = index + 1;
+    super::scene_boundaries::scan(content, |line, line_number, position, separator| {
         let trimmed = line.trim();
-        let leading = line.len() - line.trim_start().len();
-
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
-            position += line.len() + line_break_len(content, position, line.len());
-            continue;
-        }
-
-        if !in_code_fence && !trimmed.is_empty() {
+        let leading = line[..line.len() - line.trim_start().len()].encode_utf16().count();
+        {
             if let Some((level, title)) = parse_heading(line) {
                 let marker = format!("H{level}");
                 items.push(OutlineNavigationItem {
@@ -56,7 +45,7 @@ pub fn parse_outline_items(content: &str) -> Vec<OutlineNavigationItem> {
                     line: line_number,
                     position: position + leading,
                 });
-            } else if is_scene_break(trimmed) {
+            } else if separator {
                 scene_number += 1;
                 items.push(OutlineNavigationItem {
                     id: format!("scene-{line_number}-{}", items.len()),
@@ -79,10 +68,7 @@ pub fn parse_outline_items(content: &str) -> Vec<OutlineNavigationItem> {
                 });
             }
         }
-
-        position += line.len() + line_break_len(content, position, line.len());
-    }
-
+    });
     items
 }
 
@@ -123,7 +109,9 @@ fn parse_plain_scene_marker(line: &str) -> Option<String> {
     let mut split =
         rest.splitn(2, |character: char| character == ':' || character == '.' || character == '-');
     let number = split.next()?.trim();
-    if !number.chars().all(|character| character.is_ascii_alphanumeric()) {
+    if !number.chars().all(|character| {
+        character.is_ascii_digit() || "ivxlcdm".contains(character.to_ascii_lowercase())
+    }) {
         return None;
     }
     let suffix = split.next().map(str::trim).filter(|value| !value.is_empty());
@@ -131,25 +119,4 @@ fn parse_plain_scene_marker(line: &str) -> Option<String> {
         Some(suffix) => readable_markdown_text(&format!("{prefix} {number} {suffix}")),
         None => format!("{prefix} {number}"),
     })
-}
-
-/// Implements the is scene break operation for Outline navigation.
-fn is_scene_break(line: &str) -> bool {
-    if line.len() < 3 {
-        return false;
-    }
-    let mut chars = line.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    matches!(first, '-' | '*' | '#') && chars.all(|character| character == first)
-}
-
-/// Implements the line break len operation for Outline navigation.
-fn line_break_len(content: &str, position: usize, line_len: usize) -> usize {
-    if position + line_len < content.len() {
-        1
-    } else {
-        0
-    }
 }

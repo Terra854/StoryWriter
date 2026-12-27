@@ -21,23 +21,29 @@ pub fn word_and_scene_counts(
 
 /// Implements the word count operation for Word and scene counts.
 pub fn word_count(content: &str) -> usize {
-    content
-        .split(|character: char| {
-            !character.is_alphanumeric() && character != '\'' && character != '’'
-        })
-        .filter(|token| token.chars().any(char::is_alphanumeric))
-        .count()
+    let mut count = 0;
+    let mut in_word = false;
+    let mut apostrophe = false;
+    for ch in content.chars() {
+        if ch.is_alphanumeric() {
+            if !in_word {
+                count += 1;
+            }
+            in_word = true;
+            apostrophe = false;
+        } else if matches!(ch, '\'' | '’') && in_word && !apostrophe {
+            apostrophe = true;
+        } else {
+            in_word = false;
+            apostrophe = false;
+        }
+    }
+    count
 }
 
 /// Implements the scene count operation for Word and scene counts.
 pub fn scene_count(content: &str) -> usize {
-    content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("# ") || trimmed.starts_with("## ")
-        })
-        .count()
+    super::scene_boundaries::ranges(content).len()
 }
 
 /// Implements the line column at operation for Word and scene counts.

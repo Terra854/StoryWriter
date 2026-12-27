@@ -457,3 +457,42 @@ fn retain_the_assertion_for_a_dependent_world_note() {
         .iter()
         .all(|r| !r.anchor.quote.starts_with("This count")));
 }
+
+/// A preview without supporting quotes still depends on the active structure and its date.
+#[test]
+fn plan_changes_invalidate_identical_prose_without_indexing_private_notes() {
+    use crate::models::story_memory::source_version;
+    use crate::services::document_store::{
+        scene_history::review,
+        scenes::{structure_context, Chapter},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let p = create_project(tmp.path(), "Dated").unwrap().path;
+    let root = Path::new(&p);
+    save_document(root, "story-main", "chapter-1", "Passage").unwrap();
+    let ws = read_workspace(root).unwrap();
+    let doc = &ws.documents[0];
+    let context = structure_context(root, doc, &ws).unwrap();
+    let check = ValidateStoryEvidenceRequest {
+        project_path: p.clone(),
+        anchors: vec![],
+        loaded_documents: vec![],
+        allowed_sources: None,
+        dependencies: vec![SourceDependency {
+            source: SourceKey {
+                project_id: ws.project_id.clone(),
+                kind: "manuscript".into(),
+                story_id: Some(doc.story_id.clone()),
+                document_id: doc.id.clone(),
+            },
+            field: "scene_structure".into(),
+            version: source_version(&context),
+        }],
+    };
+    assert!(validate_story_evidence(check.clone()).unwrap().dependencies_current);
+    let req = serde_json::json!({"project":ws.project_id,"story":doc.story_id,"guards":[{"id":doc.id,"version":Chapter::load(root,&doc.story_id,&doc.id).unwrap().version()}],"action":{"kind":"plan","index":0,"plan":{"notes":"UnpublishedTwist","year":1234}}});
+    let preview = review(root, &req, None).unwrap();
+    review(root, &req, preview["token"].as_str()).unwrap();
+    assert!(!validate_story_evidence(check).unwrap().dependencies_current);
+    assert!(search_story_memory(query(&p, "UnpublishedTwist")).unwrap().results.is_empty());
+}

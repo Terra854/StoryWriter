@@ -2,6 +2,7 @@
  * Owns client-side state transitions for Outline navigation. Views use this store so loading,
  * selection, and dirty-state decisions remain centralized.
  */
+import { sceneRanges } from './scene-boundaries';
 import type {
   OutlineNavigationBuildInput,
   OutlineNavigationItem,
@@ -20,7 +21,7 @@ export function buildOutlineNavigationModel(
     documentKey: input.documentKey ?? null,
     documentTitle: input.documentTitle?.trim() || 'Untitled document',
     enabled,
-    items: enabled ? parseOutlineNavigationItems(input.content || '') : [],
+    ...(enabled ? parseOutline(input.content || '') : { items: [], scenes: [] }),
   };
 }
 
@@ -29,88 +30,57 @@ export function buildOutlineNavigationModel(
  * workflow.
  */
 export function parseOutlineNavigationItems(content: string): OutlineNavigationItem[] {
-  const items: OutlineNavigationItem[] = [];
-  let position = 0;
-  let sceneNumber = 0;
-  let inCodeFence = false;
+  return parseOutline(content).items;
+}
 
-  for (const rawLine of splitLinesPreservingOffsets(content)) {
-    const text = rawLine.text;
+/** Build landmarks and actual passage ranges together in a single pass. */
+function parseOutline(content: string) {
+  const items: OutlineNavigationItem[] = [];
+  let sceneNumber = 0;
+  const scenes = sceneRanges(content, (text, line, position, separator) => {
     const trimmed = text.trim();
     const leading = text.length - text.trimStart().length;
-
-    if (/^```/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
-      position += rawLine.lengthWithBreak;
-      continue;
-    }
-
-    if (!inCodeFence && trimmed) {
-      const heading = parseHeading(text);
-      if (heading) {
+    const heading = parseHeading(text);
+    if (heading) {
+      items.push({
+        id: `heading-${line}-${items.length}`,
+        kind: 'heading',
+        level: heading.level,
+        title: heading.title,
+        marker: `H${heading.level}`,
+        line: line,
+        position: position + leading,
+      });
+    } else if (separator) {
+      sceneNumber += 1;
+      items.push({
+        id: `scene-${line}-${items.length}`,
+        kind: 'scene',
+        level: 2,
+        title: `Scene break ${sceneNumber}`,
+        marker: 'SCN',
+        line: line,
+        position: position + leading,
+      });
+    } else {
+      const scene = parsePlainSceneMarker(trimmed);
+      if (scene) {
         items.push({
-          id: `heading-${rawLine.line}-${items.length}`,
-          kind: 'heading',
-          level: heading.level,
-          title: heading.title,
-          marker: `H${heading.level}`,
-          line: rawLine.line,
-          position: position + leading,
-        });
-      } else if (isSceneBreak(trimmed)) {
-        sceneNumber += 1;
-        items.push({
-          id: `scene-${rawLine.line}-${items.length}`,
+          id: `scene-marker-${line}-${items.length}`,
           kind: 'scene',
           level: 2,
-          title: `Scene break ${sceneNumber}`,
+          title: scene,
           marker: 'SCN',
-          line: rawLine.line,
+          line: line,
           position: position + leading,
         });
-      } else {
-        const scene = parsePlainSceneMarker(trimmed);
-        if (scene) {
-          items.push({
-            id: `scene-marker-${rawLine.line}-${items.length}`,
-            kind: 'scene',
-            level: 2,
-            title: scene,
-            marker: 'SCN',
-            line: rawLine.line,
-            position: position + leading,
-          });
-        }
       }
     }
-
-    position += rawLine.lengthWithBreak;
-  }
-
-  return items;
+  });
+  return { items, scenes };
 }
 
-/**
- * Performs the split Lines Preserving Offsets operation used by the Outline navigation
- * workflow.
- */
-function splitLinesPreservingOffsets(content: string) {
-  const lines: Array<{ text: string; line: number; lengthWithBreak: number }> = [];
-  const parts = content.split('\n');
-  for (let index = 0; index < parts.length; index += 1) {
-    const text = parts[index];
-    lines.push({
-      text,
-      line: index + 1,
-      lengthWithBreak: text.length + (index < parts.length - 1 ? 1 : 0),
-    });
-  }
-  return lines;
-}
-
-/**
- * Performs the parse Heading operation used by the Outline navigation workflow.
- */
+/** Parse a Markdown heading for the visible document outline. */
 function parseHeading(line: string): { level: number; title: string } | null {
   const match = line.trimStart().match(/^(#{1,6})\s+(.+?)\s*$/);
   if (!match) return null;
@@ -129,16 +99,7 @@ function parsePlainSceneMarker(line: string): string | null {
   return readableInlineMarkdown(label);
 }
 
-/**
- * Performs the is Scene Break operation used by the Outline navigation workflow.
- */
-function isSceneBreak(line: string): boolean {
-  return /^-{3,}$/.test(line) || /^\*{3,}$/.test(line) || /^#{3,}$/.test(line);
-}
-
-/**
- * Performs the readable Inline Markdown operation used by the Outline navigation workflow.
- */
+/** Remove display markup from a navigation label. */
 function readableInlineMarkdown(value: string): string {
   return value
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')

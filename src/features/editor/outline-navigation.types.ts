@@ -25,6 +25,8 @@ export interface OutlineNavigationModel {
   documentTitle: string;
   enabled: boolean;
   items: OutlineNavigationItem[];
+  /** Share raw passage ranges with cursor navigation without parsing a second time. */
+  scenes?: { start: number; end: number }[];
 }
 
 /**

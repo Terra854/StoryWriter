@@ -2861,13 +2861,7 @@ fn count_words(content: &str) -> usize {
 
 /// Implements the count scenes operation for Continuity audit.
 fn count_scenes(content: &str) -> usize {
-    content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("# ") || trimmed.starts_with("## ")
-        })
-        .count()
+    crate::services::document_store::word_and_scene_counts::scene_count(content)
 }
 
 /// Implements the write continuity recovery trace operation for Continuity audit.

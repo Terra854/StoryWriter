@@ -18,7 +18,7 @@ it('counts manuscript words, scenes, and cursor location', () => {
 
   expect(metrics).toEqual({
     wordCount: 8,
-    sceneCount: 2,
+    sceneCount: 1,
     line: 2,
     column: 4,
   });

@@ -119,7 +119,21 @@ pub fn read_workspace(root: impl AsRef<Path>) -> Result<ProjectWorkspace, String
     }
 
     stories.sort_by_key(|story| story.display_order);
-    documents.sort_by_key(|document| document.display_order);
+    // A restored file can reclaim an occupied order. Project stable, distinct positions
+    // without rewriting either chapter on open. Explicit reorder persists the chosen order.
+    documents.sort_by(|a, b| {
+        (a.display_order, &a.story_id, &a.id).cmp(&(b.display_order, &b.story_id, &b.id))
+    });
+    let mut previous = std::collections::HashMap::new();
+    for document in &mut documents {
+        if let Some(last) = previous.insert(document.story_id.clone(), document.display_order) {
+            if document.display_order <= last {
+                document.display_order =
+                    last.checked_add(1).ok_or("Chapter order exceeds its supported range.")?;
+                previous.insert(document.story_id.clone(), document.display_order);
+            }
+        }
+    }
     let world_categories = read_world_categories(root)?;
     let world_entries = read_world_entries(root)?;
     // Projecting links is read-only. Never rewrite author files during a refresh.
@@ -227,9 +241,9 @@ pub fn read_document(
         story_id: story_id.to_string(),
         document_id: document_id.to_string(),
         title: metadata.title,
+        word_count: word_count(&content),
+        scene_count: scene_count(&content),
         content,
-        word_count: metadata.word_count,
-        scene_count: metadata.scene_count,
         entity_links: metadata.entity_links,
         last_saved_at: metadata.last_saved_at,
     })
@@ -589,6 +603,11 @@ pub(crate) fn save_document_internal(
     metadata.last_saved_at = Some(now);
     // Preserve optional fields from compatible tools while replacing only owned metadata.
     let mut retained: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    crate::services::document_store::scene_records::reconcile(
+        &mut retained,
+        &previous_content,
+        content,
+    );
     let owned = serde_json::to_value(&metadata).map_err(|e| e.to_string())?;
     let fields = retained.as_object_mut().ok_or("Expected chapter metadata object.")?;
     fields.extend(owned.as_object().ok_or("Invalid chapter metadata.")?.clone());
@@ -856,26 +875,8 @@ pub fn now_rfc3339() -> String {
     )
 }
 
-/// Implements the word count operation for Project lifecycle.
-pub(crate) fn word_count(content: &str) -> usize {
-    content
-        .split(|character: char| {
-            !character.is_alphanumeric() && character != '\'' && character != '’'
-        })
-        .filter(|token| token.chars().any(char::is_alphanumeric))
-        .count()
-}
-
-/// Implements the scene count operation for Project lifecycle.
-pub(crate) fn scene_count(content: &str) -> usize {
-    content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("## ") || trimmed.starts_with("# ")
-        })
-        .count()
-}
+/// Saves and live metrics share the same author-facing definitions.
+pub(crate) use crate::services::document_store::word_and_scene_counts::{scene_count, word_count};
 
 #[cfg(test)]
 mod round_trip_tests {

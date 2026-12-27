@@ -127,7 +127,9 @@ fn allowed(path: &str, directory: bool) -> bool {
         ["world", "entries", file] => {
             file.ends_with(".md") || file.ends_with(".json") || file.ends_with(".facts.jsonl")
         }
-        ["revisions", "patches", file] => file.ends_with(".md") || file.ends_with(".world.json"),
+        ["revisions", "patches", file] => {
+            file.ends_with(".md") || file.ends_with(".world.json") || file.ends_with(".scene.json")
+        }
         ["revisions", "repair", file] => file.ends_with(".jsonl"),
         ["trash", id, file] => {
             Uuid::parse_str(id).is_ok()

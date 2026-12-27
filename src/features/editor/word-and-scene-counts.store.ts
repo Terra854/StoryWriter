@@ -2,13 +2,14 @@
  * Owns client-side state transitions for Word and scene counts. Views use this store so
  * loading, selection, and dirty-state decisions remain centralized.
  */
+import { sceneRanges } from './scene-boundaries';
 import type { ManuscriptMetrics } from './word-and-scene-counts.types';
 
 /**
  * Performs the count Manuscript Words operation used by the Word and scene counts workflow.
  */
 export function countManuscriptWords(content: string): number {
-  const matches = content.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu);
+  const matches = content.match(/[\p{Alphabetic}\p{N}]+(?:['’][\p{Alphabetic}\p{N}]+)*/gu);
   return matches?.length ?? 0;
 }
 
@@ -16,10 +17,7 @@ export function countManuscriptWords(content: string): number {
  * Performs the count Manuscript Scenes operation used by the Word and scene counts workflow.
  */
 export function countManuscriptScenes(content: string): number {
-  return content.split('\n').filter((line) => {
-    const trimmed = line.trimStart();
-    return trimmed.startsWith('# ') || trimmed.startsWith('## ');
-  }).length;
+  return sceneRanges(content).length;
 }
 
 /**

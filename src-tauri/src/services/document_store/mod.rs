@@ -23,6 +23,8 @@ pub mod focus_mode;
 pub mod multiple_document_tabs;
 /// Groups outline navigation backend code under the Mod module.
 pub mod outline_navigation;
+/// Shared author scene boundaries and landmark offsets.
+pub mod scene_boundaries;
 /// Groups project tree navigation backend code under the Mod module.
 pub mod project_tree_navigation;
 /// Groups responsive workspace panels backend code under the Mod module.
@@ -41,3 +43,12 @@ pub(crate) mod structural;
 pub mod unsaved_change_indicators;
 /// Groups word and scene counts backend code under the Mod module.
 pub mod word_and_scene_counts;
+
+/// Offline story outline and reviewed structural edits.
+pub mod scenes;
+/// Local planning records and their quotation evidence.
+pub(crate) mod scene_records;
+/// Checked groups for scene changes and their inverses.
+pub mod scene_history;
+/// Source-preserving scene transformations.
+pub(crate) mod scene_edits;

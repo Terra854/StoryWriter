@@ -40,7 +40,7 @@ const workspace = {
       metadata_path: '',
       display_order: 0,
       word_count: 8,
-      scene_count: 2,
+      scene_count: 1,
       created_at: '',
       updated_at: '',
       last_saved_at: null,
@@ -64,7 +64,7 @@ it('shows manuscript word and scene counts for the active document', () => {
         title: 'Metrics Chapter',
         content: '# Opening\nTwo words here.\n\n## Second scene\nLyra waits.',
         word_count: 8,
-        scene_count: 2,
+        scene_count: 1,
         last_saved_at: null,
       }}
       documentTitle="Metrics Chapter"
@@ -72,5 +72,5 @@ it('shows manuscript word and scene counts for the active document', () => {
     />,
   );
 
-  expect(screen.getByText('8 words · 2 scenes')).toBeInTheDocument();
+  expect(screen.getByText('8 words · 1 scene')).toBeInTheDocument();
 });

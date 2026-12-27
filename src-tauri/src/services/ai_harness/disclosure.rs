@@ -287,6 +287,8 @@ pub(super) fn attach_evidence(metadata: &mut Value, candidates: &[ContextEntryCa
     }
     let mut dependencies = std::collections::BTreeSet::new();
     let approved = approved_dependencies();
+    // The active structure matters even for edits that cite no secondary passage.
+    dependencies.extend(approved.iter().filter(|d| d.field == "scene_structure").cloned());
     let mut excerpts = Vec::new();
     for candidate in candidates {
         let Some(anchor) = candidate_anchor(candidate) else { continue };

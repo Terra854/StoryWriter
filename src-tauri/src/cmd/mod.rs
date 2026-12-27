@@ -155,3 +155,6 @@ pub mod world_store_edit_world_entries;
 pub mod world_store_time_aware_world_state;
 /// Groups world store timeline events backend code under the Mod module.
 pub mod world_store_timeline_events;
+
+/// Offline story outline and reviewed structural edits.
+pub mod scenes;

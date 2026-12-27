@@ -269,6 +269,31 @@ export function AiOperationReview({
                 <option value="project">Entire project</option>
               </select>
             </label>
+            {review.scene && (
+              <div className="scene-policy-notice">
+                <p>
+                  {review.scene.label}
+                  {review.scene.mixed
+                    ? ' · This chapter has different or unknown dates or viewpoints. One cutoff affects the whole request.'
+                    : ''}
+                  {!review.scene.policy
+                    ? ' No verified cutoff is available. Save and check the scene details.'
+                    : ' Check the year and viewpoint before sending.'}
+                </p>
+                {review.scene.policy && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={!!draft}
+                    onClick={() =>
+                      session.refresh(id, { ...scope, temporal: review.scene!.policy! })
+                    }
+                  >
+                    Use {review.scene.label} · {review.scene.policy.cutoff}
+                  </button>
+                )}
+              </div>
+            )}
             <ScenePolicyFields
               value={draft ?? scope.temporal}
               viewpoints={viewpoints}

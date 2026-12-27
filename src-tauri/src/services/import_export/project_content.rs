@@ -37,7 +37,6 @@ pub fn export_project_content(
     if !request.include_manuscripts && !request.include_world_entries {
         return Err("Choose manuscript or world content before exporting.".to_string());
     }
-    fs::create_dir_all(target).map_err(|error| error.to_string())?;
 
     let mut exported_files = Vec::new();
     let mut skipped = Vec::new();
@@ -46,6 +45,23 @@ pub fn export_project_content(
     let document_filter = non_empty_filter(&request.document_ids);
     let world_filter = non_empty_filter(&request.world_entry_ids);
 
+    // Bare IDs are only safe when they name one owner in the selected story set.
+    if request.include_manuscripts
+        && document_filter.iter().any(|id| {
+            workspace
+                .documents
+                .iter()
+                .filter(|d| {
+                    &d.id == id && (story_filter.is_empty() || story_filter.contains(&d.story_id))
+                })
+                .take(2)
+                .count()
+                > 1
+        })
+    {
+        return Err("Select a single story before exporting chapters with matching IDs.".into());
+    }
+    fs::create_dir_all(target).map_err(|error| error.to_string())?;
     if request.include_manuscripts {
         for document in &workspace.documents {
             if !story_filter.is_empty() && !story_filter.contains(&document.story_id) {
@@ -79,7 +95,10 @@ pub fn export_project_content(
     }
 
     for requested_id in document_filter {
-        if !workspace.documents.iter().any(|document| document.id == requested_id) {
+        if !workspace.documents.iter().any(|document| {
+            document.id == requested_id
+                && (story_filter.is_empty() || story_filter.contains(&document.story_id))
+        }) {
             skipped.push(ImportExportNotice {
                 path: None,
                 item_id: Some(requested_id),

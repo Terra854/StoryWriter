@@ -3,6 +3,10 @@
  * while the workspace implementation evolves underneath.
  */
 import {
+  countManuscriptWords as countWords,
+  countManuscriptScenes as countScenes,
+} from './features/editor/word-and-scene-counts.store';
+import {
   useCallback,
   useEffect,
   useEffectEvent,
@@ -13,6 +17,7 @@ import {
 } from 'react';
 import { useAcknowledgedAutosave } from './features/settings/settings-management.store';
 import { createAutosaveTimers } from './features/editor/autosave';
+import { applyScene, checkSceneTabs, type SceneRequest } from './features/editor/scene-change';
 import { useDraftProtection } from './features/editor/use-draft-protection';
 import type { EditorDraft } from './features/editor/edit-manuscript-text.api';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -274,23 +279,6 @@ function assistantDocumentKey(
  */
 function assistantLoadedDocumentKey(document: AssistantLoadedDocumentInput): string {
   return `${document.storyId}\u0000${document.documentId}`;
-}
-
-/**
- * Renders or coordinates count Words for the App UI flow.
- */
-function countWords(content: string): number {
-  return content.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)?.length ?? 0;
-}
-
-/**
- * Renders or coordinates count Scenes for the App UI flow.
- */
-function countScenes(content: string): number {
-  return content.split('\n').filter((line) => {
-    const trimmed = line.trimStart();
-    return trimmed.startsWith('# ') || trimmed.startsWith('## ');
-  }).length;
 }
 
 /** Read a qualified tab without touching workspace state until the entire replacement is ready. */
@@ -1302,6 +1290,59 @@ function App() {
     [loadRecentProjects, project, setOpenDocumentTabs, workspace],
   );
 
+  /** Acknowledge only the versions sent for review. Typing that races the native write
+   * keeps its old baseline, which forces conflict review on the next normal save. */
+  const publishSceneChange = useCallback(
+    async (request: SceneRequest, token: string) => {
+      if (
+        !project ||
+        !workspace ||
+        project !== useAppStore.getState().project ||
+        request.project !== workspace.project_id
+      )
+        throw Error('The active project has changed.');
+      const submitted = latestTabs.current;
+      checkSceneTabs(request, submitted);
+      const result = await applyScene(project.path, request, token);
+      if (
+        project !== useAppStore.getState().project ||
+        result.workspace.project_id !== request.project
+      )
+        return;
+      setOpenDocumentTabs((tabs) =>
+        tabs.map((tab) => {
+          const doc = result.documents.find(
+            (d) => d.story_id === tab.storyId && d.document_id === tab.documentId,
+          );
+          const prior = submitted.find((item) => item.id === tab.id);
+          if (
+            !doc ||
+            !prior ||
+            tab.dirty ||
+            tab.saving ||
+            tab.pendingClose ||
+            prior.generation !== tab.generation ||
+            prior.diskVersion !== tab.diskVersion
+          )
+            return tab;
+          const next = createOpenDocumentTab(documentInputFromContent(doc));
+          return {
+            ...next,
+            generation: tab.generation + 1,
+            revisionGeneration: tab.generation + 1,
+            reloadEpoch: (tab.reloadEpoch ?? 0) + 1,
+          };
+        }),
+      );
+      setWorkspace((current) =>
+        current && current.project_id === request.project
+          ? { ...current, documents: result.workspace.documents }
+          : current,
+      );
+    },
+    [project, workspace, setOpenDocumentTabs],
+  );
+
   const reorderProjectChapters = useCallback(
     async (input: ReorderChaptersInput) => {
       if (!project || !workspace) return;
@@ -2301,6 +2342,7 @@ function App() {
         onCreateChapter={createProjectChapter}
         onRenameChapter={renameProjectChapter}
         onReorderChapters={reorderProjectChapters}
+        onPublishSceneChange={publishSceneChange}
         onDeleteDocument={deleteProjectDocument}
         onSaveProjectCalendar={saveProjectCalendar}
         onCreateTimelineEvent={createProjectTimelineEvent}

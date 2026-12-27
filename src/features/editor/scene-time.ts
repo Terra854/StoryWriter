@@ -1,0 +1,46 @@
+/** Resolve authored dates independently of narrative order and the browsing year. */
+type EventDate = { id: string; title: string; year: number | null; date_mode: string };
+/** A relative reference uses a stable timeline ID. Unknown time stays unknown. */
+export interface SceneDate {
+  year?: number | null;
+  event?: string | null;
+  offset?: number;
+}
+
+/** Match Rust's complete signed-year range, rejecting overflow rather than rounding it. */
+function year(value?: number | null) {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= -2147483648 &&
+    value <= 2147483647
+    ? value
+    : null;
+}
+
+/** Only one exact event can supply an authoritative cutoff. */
+export function sceneYear(date: SceneDate, events: EventDate[] = []) {
+  if (!date.event) return year(date.year);
+  const matches = events.filter((e) => e.id === date.event);
+  const event = matches[0];
+  return matches.length === 1 && event.date_mode === 'exact' && year(event.year) !== null
+    ? year(event.year! + (date.offset ?? 0))
+    : null;
+}
+
+/** Read older label-based anchors without guessing when labels collide or an event disappears. */
+export function storyAnchorYear(
+  story: { timeline_anchor?: string | null } | null,
+  events: EventDate[] = [],
+) {
+  const value = story?.timeline_anchor ?? '';
+  const exact = /^exact:(-?\d+)$/.exec(value);
+  if (exact) return year(Number(exact[1]));
+  const relative = /^(event|relative):(.+):(-?\d+)$/.exec(value);
+  if (!relative) return null;
+  const candidates = events.filter(
+    (e) => (relative[1] === 'event' ? e.id : e.title) === relative[2],
+  );
+  return candidates.length === 1
+    ? sceneYear({ event: candidates[0].id, offset: Number(relative[3]) }, events)
+    : null;
+}

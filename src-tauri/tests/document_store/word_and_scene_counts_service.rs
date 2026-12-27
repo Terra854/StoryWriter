@@ -12,7 +12,7 @@ fn word_and_scene_counts_reports_content_and_cursor_position() {
     .expect("metrics");
 
     assert_eq!(response.word_count, 9);
-    assert_eq!(response.scene_count, 2);
+    assert_eq!(response.scene_count, 1);
     assert_eq!(response.line, 2);
     assert_eq!(response.column, 4);
 }

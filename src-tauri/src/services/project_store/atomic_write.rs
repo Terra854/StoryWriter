@@ -242,7 +242,9 @@ impl<'a> SaveTransaction<'a> {
             | ["world", "categories.json"] => true,
             ["revisions", "repair", name] => name.ends_with(".jsonl"),
             ["revisions", "patches", name] => {
-                name.ends_with(".md") || name.ends_with(".world.json")
+                name.ends_with(".md")
+                    || name.ends_with(".world.json")
+                    || name.ends_with(".scene.json")
             }
             ["revisions", "manifest.jsonl"] => true,
             _ => false,

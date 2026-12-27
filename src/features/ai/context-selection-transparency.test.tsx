@@ -689,3 +689,33 @@ it('projects only same-story buffers into a renewed story request', async () => 
   });
   expect(JSON.stringify(sent)).not.toMatch(/private before|Hidden note/);
 });
+
+/** Whole-chapter review must not silently apply a flashback cutoff to later scenes. */
+it('explains mixed dates in preview and allows an explicit scene choice without dispatch', async () => {
+  installBridge();
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  const binding = session.bind('tab-a', 'local', {
+    policy: { mode: 'scene', cutoff: 1205, viewpoint_id: null },
+    mixed: true,
+    label: 'Scene 2',
+  });
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Check',
+      aiOperation: binding,
+    }).catch((e) => e);
+  });
+  expect(session.snapshot()?.scope.temporal.mode).toBe('research');
+  expect(screen.getByText(/different or unknown dates/)).toBeVisible();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: /Use Scene 2/ }));
+  });
+  expect(session.snapshot()?.scope.temporal.cutoff).toBe(1205);
+  await act(async () => {
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await pending;
+  });
+});

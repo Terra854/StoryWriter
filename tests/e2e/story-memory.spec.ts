@@ -26,7 +26,9 @@ async function memoryWorkspace(page: Page) {
       story_id: story.id,
       title: 'Opening',
       content:
-        story.id === 'First' ? 'The winter ferry.' : '😀 İ e\u0301 The quartz compass was lost.',
+        story.id === 'First'
+          ? 'The winter ferry.\r\n\r\n---\r\n\r\nThe crossing.'
+          : '😀 İ e\u0301 The quartz compass was lost.',
       kind: 'chapter',
       status: 'draft',
       display_order: 0,
@@ -148,6 +150,75 @@ async function memoryWorkspace(page: Page) {
             case 'get_workspace_summary':
             case 'save_workspace_open_tabs':
               return workspace;
+            case 'review_scene_change': {
+              // Native transform/recovery is covered in Rust. Enforce the exact renderer
+              // handshake here and expose the acknowledged new body to a subsequent read.
+              const call = args as unknown as {
+                request: {
+                  action: {
+                    kind: string;
+                    index: number;
+                    to: number;
+                    plan?: { title: string; year: number };
+                  };
+                  guards: { version: string }[];
+                };
+                token: string | null;
+              };
+              const action = call.request.action;
+              if (action.kind === 'plan' && action.index === 1 && !call.token) {
+                return {
+                  token: 'preview-only',
+                  changes: [
+                    {
+                      id: 'opening',
+                      title: 'Opening',
+                      before: drafts[0].content,
+                      after: drafts[0].content,
+                      records: [{ id: 'planned', index: 1, plan: action.plan }],
+                    },
+                  ],
+                };
+              }
+              if (
+                action.kind !== 'move' ||
+                action.index !== 1 ||
+                action.to !== 0 ||
+                call.request.guards[0].version !== 'draft'
+              )
+                throw Error('Wrong reviewed move');
+              const after = 'The crossing.\r\n\r\n---\r\n\r\nThe winter ferry.';
+              if (!call.token)
+                return {
+                  token: 'checked',
+                  changes: [
+                    {
+                      id: 'opening',
+                      title: 'Opening',
+                      before: drafts[0].content,
+                      after,
+                      records: [],
+                    },
+                  ],
+                };
+              if (call.token !== 'checked') throw Error('Approval mismatch');
+              drafts[0].content = after;
+              drafts[0].disk_version = 'changed';
+              return { documents: [drafts[0]], workspace };
+            }
+            case 'read_story_scenes':
+              return {
+                chapters: [
+                  {
+                    id: 'opening',
+                    title: 'Opening',
+                    body: drafts[0].content,
+                    version: drafts[0].disk_version,
+                    records: [],
+                  },
+                ],
+                history: [],
+              };
             case 'read_active_document':
               return drafts[0];
             case 'read_project_document':
@@ -248,4 +319,55 @@ test('follow a passage across stories, inspect and accept its proposed fact with
     .poll(() => page.evaluate(() => window.getSelection()?.toString()))
     .toBe('quartz compass');
   await expect(editor).toContainText('The quartz compass was lost.');
+});
+
+/** A raw Windows newline consumes two source units but only one position in CodeMirror. */
+test('chapter and story outline controls reach a Windows passage by keyboard', async ({ page }) => {
+  await memoryWorkspace(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  const editor = page.locator('.cm-content').first();
+  await expect(editor).toContainText('winter ferry');
+  await tabTo(page, page.getByRole('button', { name: 'Open Opening', exact: true }).first());
+  await page.keyboard.press('Enter');
+  const outline = page.getByRole('button', { name: 'Story outline', exact: true });
+  await tabTo(page, outline);
+  await page.keyboard.press('Enter');
+  const target = page.getByRole('button', { name: /The crossing/ });
+  await tabTo(page, target);
+  await page.keyboard.press('Enter');
+  await expect(editor).toBeFocused();
+  await expect
+    .poll(() => page.evaluate(() => window.getSelection()?.toString()))
+    .toBe('The crossing.');
+  await expect(page.locator('.editor-toolbar .breadcrumb')).toContainText('Scene 2');
+});
+
+/** Verify the user-facing preview, cancellation, publication and refreshed active tab. */
+test('review a scene reorder and adopt only the confirmed result', async ({ page }) => {
+  await memoryWorkspace(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  const editor = page.locator('.cm-content').first();
+  await expect(editor).toContainText('winter ferry');
+  await page.getByRole('button', { name: 'Story outline', exact: true }).press('Enter');
+  // Keyboard review must preserve an unfinished plan without applying it.
+  await page.getByRole('button', { name: 'Details' }).nth(1).press('Enter');
+  await page.getByLabel('Scene title').fill('Before the storm');
+  await page.getByLabel('Scene year').fill('1205');
+  await page.getByRole('button', { name: 'Review details' }).press('Enter');
+  await expect(page.getByText(/Before the storm.*Year 1205/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByLabel('Scene title')).toHaveValue('Before the storm');
+  await page.getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Organize' }).nth(1).press('Enter');
+  await page.getByText('Review move', { exact: true }).press('Enter');
+  await expect(page.getByText('Review scene change')).toBeVisible();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).press('Enter');
+  await expect(editor.locator('.cm-line').first()).toHaveText('The winter ferry.');
+  await page.getByText('Review move', { exact: true }).press('Enter');
+  await page.getByRole('button', { name: 'Apply change' }).press('Enter');
+  await expect(page.getByText('Scene change saved.')).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).press('Enter');
+  await expect(editor.locator('.cm-line').first()).toHaveText('The crossing.');
 });

@@ -41,6 +41,30 @@ The editor defaults to formatted Markdown mode. Markdown syntax remains the stor
 
 Use the formatting toolbar for headings, emphasis, lists, links, code, quotes, scene breaks, and Markdown/source mode when needed.
 
+## Story outline and scenes
+
+Open a manuscript and choose **Story outline** in the files sidebar, beside the current chapter outline. Press Tab to reach a chapter or scene and Enter to open it. The totals include unsaved text in open tabs, including a cleared draft. An incomplete total means a chapter could not be read. Restore the file or fix its permissions, then refresh. Close the outline to return to the editor.
+
+Use the toolbar's **Scene break** between passages. A nonblank chapter with no breaks counts as one scene. Blank chapters have none. Standalone lines made of three or more matching hyphens, stars or hashes divide prose. Consecutive breaks add no empty scenes. Headings and numbered labels remain navigation landmarks. Fenced examples and a recognized leading metadata header do not create breaks. Word counts use the Markdown source and include heading words. A single apostrophe between letters or numbers stays inside a word.
+
+### Plan a scene
+
+To plan a scene before writing its first line, choose **Add scene**, enter a working title under **Or plan without prose**, then review and apply. Planned scenes do not count toward the manuscript total. After writing the passage and saving it, open its **Details** and reassign the plan.
+
+Save the chapter, choose **Details** beside a scene, and enter any title, status, viewpoint, location, participants or private synopsis you want to keep. Choose an exact year or an event and a signed offset in years. Use **Review details**, check the change, then **Apply change**. These fields are local and included in project backups. The synopsis is excluded from routine prose export and model input. Anyone who can read project files or backups can read it.
+
+After an external rewrite or repeated passage, a plan can appear as unresolved. Review the original and choose **Details** on an unplanned scene to reassign it deliberately. Check missing world references before relying on them. A mention in prose does not establish who was present.
+
+### Reorganize and reverse changes
+
+Save or resolve changes in both chapters first. **Add scene** appends new prose. Under **Organize**, choose a destination chapter within the same story and the exact placement. To split a passage, position the cursor in the read-only text. A split keeps the existing plan with the first passage. A merge retains the first plan and keeps the second in scene history. Review both sides and cancel or apply. Check facts quoting a transferred passage. Resolve any link spanning a proposed split before trying again.
+
+Use **Scene history** in the outline to review and reverse an entire operation, even after reopening. Reversal requires every affected chapter to match the recorded result. A later edit can make a group unavailable. Preserve separate copies before reconciling conflicting work. A reversal adds another history group. Ordinary chapter revision restore still restores a single body.
+
+### Review with a scene date
+
+With the cursor in a saved scene, open search to use its year, or inspect the evidence controls in the AI request preview. A mixed chapter may include unknown dates or viewpoints. Choose a cutoff deliberately when reviewing several scenes. A single cutoff affects the entire request. Author research keeps the broader scope available. A date can limit structured records but cannot establish character knowledge or remove spoilers from prose. Inspect all permitted sources before sending.
+
 ## Find evidence
 
 Press **Ctrl+Shift+F** on Windows or Linux, or **⌘⇧F** on macOS. Type a phrase to find every occurrence, including repeated matches within a chapter. Use the story, category, status and content filters to narrow results. The story name distinguishes identically titled chapters. **Next page** and **Previous page** move through matches. An incomplete search lists sources the app could not read.

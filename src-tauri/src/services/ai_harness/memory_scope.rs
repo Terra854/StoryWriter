@@ -404,6 +404,12 @@ pub(super) fn freeze(
                 .iter()
                 .find(|d| d.story_id == doc.story_id && d.id == doc.document_id)
                 .ok_or("invalid_metadata")?;
+            if is_target {
+                let binding = crate::services::document_store::scenes::structure_context(
+                    root, record, workspace,
+                )?;
+                result.evidence.depend(&key, "scene_structure", &binding);
+            }
             result.evidence.depend(
                 &key,
                 "metadata",

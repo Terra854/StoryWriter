@@ -24,6 +24,14 @@ Each manuscript document uses a Markdown/body file plus JSON metadata:
 
 The Markdown file is the author-facing prose. The JSON file stores title, kind, status, order, counts, links, and timestamps.
 
+## Scene plans and structural history
+
+Optional `scene_structure` data in the existing chapter JSON contains schema 1, a source digest and records. Records include an opaque ID, current zero-based scene index or null, a digest and short quotation anchors, and an author plan. The index is local to a particular text version. A moved scene keeps its ID. An unresolved record keeps its last evidence for review. No migration takes place on open. Older editors can leave stored counts or anchors stale, so check the outline on return. Keep separate JSON files out of manuscript directories.
+
+Narrative order follows the chapter order and raw prose. Ties in restored chapter ordering are resolved deterministically on read. Explicit reorder records the preferred sequence. Story dates can reference an event ID with a signed offset as `event:<id>:<years>`. Older `relative:<label>:<years>` values resolve only when a single exact event matches. Scene references use world and event IDs. No planning data depends on a SQLite cache.
+
+A reviewed change writes affected chapter pairs and a digest-verified `revisions/patches/<digest>.scene.json` group in one save journal. The group holds private before-images and expected resulting disk versions, including metadata. Reversal checks the whole group and records its inverse. Keep these files with project backups. Ordinary text revisions remain separate. The digest detects changed bytes and does not encrypt or authenticate author data. Deletion and merging can leave recoverable information in history. Local backup, recovery and history copies deserve the same care as the manuscript.
+
 ## World Entries
 
 World entries live under `world/entries/`.

@@ -6,6 +6,9 @@
 // @ts-nocheck
 import * as React from 'react';
 import './theme.css';
+import { storyAnchorYear } from '../features/editor/scene-time';
+import { useSceneDefaults } from '../features/editor/scene-defaults';
+import { StoryOutline } from '../features/editor/story-outline';
 import { EntityMentionChoices } from '../features/context/entity-mention-choices';
 import { WorldFactReview } from '../features/world/world-fact-review';
 import { TimelineDiagnostics } from '../features/world/timeline-events';
@@ -25,6 +28,7 @@ import { EditManuscriptTextView } from '../features/editor/edit-manuscript-text'
 import { FormattedMarkdownToolbar } from '../features/editor/formatted-markdown-toolbar';
 import { runMarkdownFormattingCommand } from '../features/editor/formatted-markdown-editing.commands';
 import { activeDocumentTabAttribute } from '../features/editor/editorExtensions/multiple-document-tabs';
+import { editorOffset, sourceOffset } from '../features/editor/scene-boundaries';
 import { jumpToOutlineNavigationItem } from '../features/editor/editorExtensions/outline-navigation';
 import { focusModeEditorAttribute } from '../features/editor/editorExtensions/focus-mode';
 import { responsiveWorkspacePanelsEditorAttribute } from '../features/editor/editorExtensions/responsive-workspace-panels';
@@ -584,7 +588,8 @@ function ChapterRow({
         <Icon name="grip" size={12} />
       </span>
       <Icon name="doc" size={13} />
-      <span className="filename">{row.name}</span>
+      <button type="button" className="filename chapter-open" aria-label={`Open ${row.name}`} aria-current={isActive ? 'page' : undefined}
+        onClick={(event) => {event.stopPropagation();onActivate(row.id);}}>{row.name}</button>
       {row.pinned && (
         <span className="pin-dot">
           <Icon name="pin" size={12} />
@@ -639,44 +644,6 @@ function anchorLabel(a, cal) {
     yr: fmtYear(a.year, cal),
     rel: a.relative,
   };
-}
-
-/**
- * Renders or coordinates parse Timeline Anchor for the Story Writer UI UI flow.
- */
-function parseTimelineAnchor(anchor) {
-  if (!anchor || typeof anchor !== 'string') return { mode: 'unknown', year: null, note: '' };
-  const [mode, ...rest] = anchor.split(':');
-  if (mode === 'exact') {
-    const year = Number.parseInt(rest[0], 10);
-    return {
-      mode: 'exact',
-      year: Number.isFinite(year) ? year : null,
-      relative: '',
-      note: '',
-    };
-  }
-  if (mode === 'relative') {
-    const offset = Number.parseInt(rest[rest.length - 1], 10);
-    return {
-      mode: 'relative',
-      year: Number.isFinite(offset) ? offset : null,
-      relative: rest.slice(0, -1).join(':') || 'relative event',
-      note: '',
-    };
-  }
-  if (mode === 'vague') {
-    return { mode: 'vague', year: null, era: rest.join(':') || 'vague era', note: '' };
-  }
-  return { mode: 'unknown', year: null, note: rest.join(':') || 'unknown era' };
-}
-
-/**
- * Renders or coordinates story Anchor Year for the Story Writer UI UI flow.
- */
-function storyAnchorYear(story) {
-  const parsed = parseTimelineAnchor(story?.timeline_anchor);
-  return Number.isFinite(parsed.year) ? parsed.year : null;
 }
 
 /**
@@ -966,7 +933,7 @@ function TimeScope({
 }) {
   const cal = calendar;
   const storyAnchors = (stories || [])
-    .map((story) => ({ ...story, anchorYear: storyAnchorYear(story) }))
+    .map((story) => ({ ...story, anchorYear: storyAnchorYear(story,events) }))
     .filter((story) => Number.isFinite(story.anchorYear))
     .sort((a, b) => a.anchorYear - b.anchorYear);
   const timelineEvents = uiTimelineEventsFromWorkspace(events);
@@ -1172,6 +1139,7 @@ function ProjectSidebar({
   calendar,
   timelineEvents,
   outlineModel,
+  onStoryOutline,
   onOutlineJump,
 }) {
   const stories = workspace?.stories || [];
@@ -1486,7 +1454,7 @@ function ProjectSidebar({
           </div>
         </TreeSection>
       </div>
-      <OutlineNavigationView model={outlineModel} onJump={(item) => onOutlineJump?.(item)} />
+      <OutlineNavigationView onStory={onStoryOutline} model={outlineModel} onJump={(item) => onOutlineJump?.(item)} />
     </aside>
   );
 }
@@ -1522,6 +1490,7 @@ function Sidebar({
   timelineEvents,
   workspace,
   outlineModel,
+  onStoryOutline,
   onOutlineJump,
 }) {
   const [expanded, setExpanded] = useState(() => {
@@ -1559,6 +1528,7 @@ function Sidebar({
         calendar={calendar}
         timelineEvents={timelineEvents}
         outlineModel={outlineModel}
+        onStoryOutline={onStoryOutline}
         onOutlineJump={onOutlineJump}
       />
     );
@@ -1662,7 +1632,8 @@ function Tabs({ tabs, activeId, onActivate, onClose }) {
  * Renders or coordinates Editor Toolbar for the Story Writer UI UI flow.
  */
 function EditorToolbar({
-  sceneNumber,
+  sceneLabel,
+  viewpoint,
   mode,
   projectName = PROJECT.name,
   storyName = 'Story',
@@ -1677,17 +1648,13 @@ function EditorToolbar({
         <span className="crumb-sep">/</span>
         <span className="seg last">{documentTitle}</span>
         <span className="crumb-sep">·</span>
-        <span className="seg">Scene {sceneNumber}</span>
+        <span className="seg">{sceneLabel}</span>
       </div>
       <div className="meta">
-        <div className="meta-chip">
+        {viewpoint && <div className="meta-chip">
           <span className="k">pov</span>
-          <span className="v">3rd · close</span>
-        </div>
-        <div className="meta-chip">
-          <span className="k">tense</span>
-          <span className="v">past</span>
-        </div>
+          <span className="v">{viewpoint}</span>
+        </div>}
         <div className="meta-chip">
           <span className="k">mode</span>
           <span className="v">{mode}</span>
@@ -1993,6 +1960,8 @@ function Paper({
  * Renders or coordinates Editor for the Story Writer UI UI flow.
  */
 function Editor({
+  sceneLabel,
+  viewpoint,
   tabs,
   activeId,
   onActivate,
@@ -2059,7 +2028,8 @@ function Editor({
       )}
       {showProjectEditorToolbar && (
         <EditorToolbar
-          sceneNumber={1}
+          sceneLabel={sceneLabel}
+          viewpoint={viewpoint}
           mode="manuscript"
           projectName={projectName}
           storyName={storyName}
@@ -2477,7 +2447,7 @@ function StatusBar({
       <div className="item">{activeFile || 'No document open'}</div>
       <div className="item">{projectOpen ? 'Project timeline' : 'No timeline'}</div>
       <div className="item">
-        {wordCount.toLocaleString()} words · {sceneCount} scenes
+        {wordCount.toLocaleString()} words · {sceneCount} {sceneCount === 1 ? 'scene' : 'scenes'}
       </div>
       <div className="item">
         Ln {line}, Col {col}
@@ -2820,7 +2790,7 @@ function NewStoryModal({
   const cal = calendar;
   const timelineOptions = useMemo(
     () =>
-      uiTimelineEventsFromWorkspace(timelineEvents).filter((event) => Number.isFinite(event.year)),
+      uiTimelineEventsFromWorkspace(timelineEvents).filter((event) => event.dateMode==='exact' && Number.isFinite(event.year)),
     [timelineEvents],
   );
   const [name, setName] = useState('');
@@ -2829,7 +2799,7 @@ function NewStoryModal({
   const [mode, setMode] = useState('exact');
   const [year, setYear] = useState(cal.presentYear);
   const [offset, setOffset] = useState(-3);
-  const [relTo, setRelTo] = useState(timelineOptions[0]?.label || '');
+  const [relTo, setRelTo] = useState(timelineOptions[0]?.id || '');
   const [era, setEra] = useState('');
   const [vagueNote, setVagueNote] = useState('');
   const [logline, setLogline] = useState('');
@@ -2846,13 +2816,13 @@ function NewStoryModal({
   useEffect(() => {
     if (!open) return;
     setYear(cal.presentYear);
-    if (!relTo && timelineOptions[0]) setRelTo(timelineOptions[0].label);
+    if (!relTo && timelineOptions[0]) setRelTo(timelineOptions[0].id);
   }, [cal.presentYear, open, relTo, timelineOptions]);
 
   if (!open) return null;
 
   const pct = (y) => ((y - yearMin) / (yearMax - yearMin)) * 100;
-  const refEvent = timelineOptions.find((e) => e.label === relTo);
+  const refEvent = timelineOptions.find((e) => e.id === relTo);
   const computedRelYear = refEvent ? refEvent.year + offset : null;
 
   return (
@@ -3004,7 +2974,7 @@ function NewStoryModal({
                     <label>Relative to</label>
                     <select value={relTo} onChange={(e) => setRelTo(e.target.value)}>
                       {timelineOptions.map((e) => (
-                        <option key={e.id || e.label} value={e.label}>
+                        <option key={e.id || e.label} value={e.id}>
                           {e.label} ({fmtYear(e.year, cal)})
                         </option>
                       ))}
@@ -3022,7 +2992,7 @@ function NewStoryModal({
                         fontFamily: 'var(--ui-font)',
                       }}
                     >
-                      {relTo}
+                      {refEvent?.label || 'Choose an event'}
                     </span>
                   </span>
                   <div className="rel-out">
@@ -3093,7 +3063,7 @@ function NewStoryModal({
           </button>
           <button
             className="btn-primary"
-            disabled={!name.trim()}
+            disabled={!name.trim() || (mode === 'relative' && !refEvent)}
             onClick={() =>
               onCreate({ name, kind, status, mode, year, offset, relTo, era, vagueNote, logline })
             }
@@ -4848,7 +4818,7 @@ function TimelineMode({
   const cal = calendar;
   const timelineEvents = uiTimelineEventsFromWorkspace(events);
   const storyAnchors = (stories || [])
-    .map((story) => ({ ...story, anchorYear: storyAnchorYear(story) }))
+    .map((story) => ({ ...story, anchorYear: storyAnchorYear(story,events) }))
     .filter((story) => Number.isFinite(story.anchorYear))
     .sort(
       (left, right) => left.anchorYear - right.anchorYear || left.name.localeCompare(right.name),
@@ -4892,7 +4862,7 @@ function TimelineMode({
       title: event.title,
       description: event.description || '',
       dateMode: event.dateMode || 'exact',
-      year: event.year ?? viewYear,
+      year: event.dateMode === 'relative' ? event.year : event.year ?? viewYear,
       tags: (event.tags || []).join(', '),
     });
     setError(null);
@@ -4921,6 +4891,7 @@ function TimelineMode({
           title: normalized.title,
           description: normalized.description,
           date_mode: normalized.date_mode,
+          relative_to_event_id: normalized.date_mode==='relative'?original.relative_to_event_id:null,
           year: normalized.year,
           tags: normalized.tags,
         });
@@ -4995,6 +4966,7 @@ function TimelineMode({
             >
               <option value="exact">Exact</option>
               <option value="approximate">Approximate</option>
+              {draft.dateMode==='relative' && <option value="relative">Relative to another event</option>}
               <option value="unknown">Unknown</option>
             </select>
           </div>
@@ -5575,6 +5547,7 @@ export function StoryWriterWorkspace({
   onCreateChapter = null,
   onRenameChapter = null,
   onReorderChapters = null,
+  onPublishSceneChange = null,
   onDeleteDocument = null,
   onSaveProjectCalendar = null,
   onCreateTimelineEvent = null,
@@ -5737,6 +5710,7 @@ export function StoryWriterWorkspace({
   const [continuityAuditErrorsByDocument, setContinuityAuditErrorsByDocument] = useState({});
   const [continuityAuditLoadingKey, setContinuityAuditLoadingKey] = useState(null);
   const [selectedContinuityIssueId, setSelectedContinuityIssueId] = useState(null);
+  const [outlineStory,setOutlineStory]=useState(null);
   const [editorScrollTarget, setEditorScrollTarget] = useState(null);
   const [focusMode, setFocusMode] = useState(false);
   const focusModeLayoutRef = useRef(null);
@@ -5853,13 +5827,13 @@ export function StoryWriterWorkspace({
     [workspace?.timeline_events],
   );
   const activeStory = activeStoryForProject || STORIES.find((s) => s.active) || STORIES[0] || null;
-  const activeStoryYear = storyAnchorYear(activeStory);
+  const activeStoryYear = storyAnchorYear(activeStory,projectTimelineEvents);
   const [viewYear, setViewYear] = useState(activeStoryYear ?? projectCalendar.presentYear);
   useEffect(() => {
     setViewYear(activeStoryYear ?? projectCalendar.presentYear);
   }, [activeStoryYear, projectCalendar.presentYear, workspace?.project_id]);
   const viewSource =
-    workspace?.stories?.find((story) => storyAnchorYear(story) === viewYear) ||
+    workspace?.stories?.find((story) => storyAnchorYear(story,projectTimelineEvents) === viewYear) ||
     STORIES.find((s) => s.anchor?.year === viewYear) ||
     null;
   const newChapterStoryForProject =
@@ -6087,6 +6061,16 @@ export function StoryWriterWorkspace({
     calendar: workspace?.calendar,
   }), [workspace?.stories, workspace?.documents, workspace?.world_entries,
     workspace?.world_categories, workspace?.timeline_events, workspace?.calendar]);
+  // Use the same raw passage ranges for the breadcrumb, search and approval controls.
+  const activeScenes = activeOutlineModel.scenes;
+  const sceneSuggestion = useSceneDefaults(workspace, activeOpenDocumentTab, cursorPosition, activeScenes);
+  const sceneLabel = useMemo(() => {
+    if (!activeDocumentIsManuscript) return 'Document';
+    if (!activeScenes?.length) return 'No scenes';
+    const start = sourceOffset(documentContent ?? activeDocument?.content ?? '', cursorPosition.selectionStart ?? 0);
+    const index = activeScenes.findIndex((span) => start >= span.start && start <= span.end);
+    return index < 0 ? 'Between scenes' : 'Scene ' + (index + 1);
+  }, [activeDocumentIsManuscript, activeScenes, documentContent, activeDocument?.content, cursorPosition.selectionStart]);
   const activeContinuityDocumentKey = activeDocument
     ? projectDocumentKey(activeDocument.story_id, activeDocument.document_id)
     : null;
@@ -6097,6 +6081,7 @@ export function StoryWriterWorkspace({
   // draft instead, including changes made while the model was still working.
   const auditStale =
     savedAudit && (savedAudit.auditedContent !== (documentContent ?? activeDocument?.content ?? '') ||
+      savedAudit.sceneVersion !== activeOpenDocumentTab?.diskVersion ||
       savedAudit.interpretation !== interpretation);
   const continuityAuditResult = auditStale ? null : savedAudit;
   const continuityAuditError = auditStale
@@ -6215,6 +6200,7 @@ export function StoryWriterWorkspace({
   const aiApproval = (profileId = null) => aiSession.bind(
     activeAssistantConversationKey,
     profileId || assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId,
+    sceneSuggestion,
   );
   const selectedAssistantContextLimit = useMemo(() => {
     const selectedProfileId =
@@ -6538,7 +6524,7 @@ export function StoryWriterWorkspace({
   };
   const createTimelineAnchor = (story) => {
     if (story.mode === 'exact') return 'exact:' + story.year;
-    if (story.mode === 'relative') return 'relative:' + story.relTo + ':' + story.offset;
+    if (story.mode === 'relative') return 'event:' + story.relTo + ':' + story.offset;
     if (story.mode === 'vague') return 'vague:' + (story.era || story.vagueNote || 'unspecified');
     return 'unknown:' + (story.vagueNote || 'unspecified');
   };
@@ -7535,6 +7521,7 @@ export function StoryWriterWorkspace({
           [auditKey]: {
             ...response,
             auditedContent: activeContinuityDocument.content,
+            sceneVersion:activeOpenDocumentTab?.diskVersion,
             interpretation: aiSession.interpretationSnapshot().get(activeAssistantConversationKey),
           },
         }));
@@ -7638,10 +7625,11 @@ export function StoryWriterWorkspace({
     }
     if (!item) return;
 
-    const jumped = jumpToOutlineNavigationItem(activeManuscriptEditorView(), item);
+    const position = editorOffset(documentContent ?? activeDocument?.content ?? '', item.position);
+    const jumped = jumpToOutlineNavigationItem(activeManuscriptEditorView(), {position});
     if (!jumped) {
       setEditorScrollTarget((current) => ({
-        position: item.position,
+        position,
         revision: (current?.revision || 0) + 1,
       }));
     }
@@ -8027,7 +8015,7 @@ export function StoryWriterWorkspace({
         } else if (arg === 'start') {
           const years = [
             ...projectTimelineEvents.map((event) => event.year).filter(Number.isFinite),
-            ...(workspace?.stories || []).map(storyAnchorYear).filter(Number.isFinite),
+            ...(workspace?.stories || []).map(story=>storyAnchorYear(story,projectTimelineEvents)).filter(Number.isFinite),
           ];
           setViewYear(years.length ? Math.min(...years) : projectCalendar.presentYear);
         } else {
@@ -8200,6 +8188,18 @@ export function StoryWriterWorkspace({
           onOpenSettings={() => openSettings()}
           panelOpen={sidebarVisible}
         />
+        {outlineStory && workspace && <StoryOutline key={editorHistoryScopeKey+':'+outlineStory} workspace={workspace} storyId={outlineStory} tabs={openDocumentTabs} onPublish={onPublishSceneChange} onClose={()=>setOutlineStory(null)}
+          onJump={async (id,body,start,end)=>{
+            const story=outlineStory;
+            setOutlineStory(null);
+            await onOpenDocument?.(story,id);
+            // The editor verifies owner, neighborhood and actual quoted text after activation.
+            setEditorScrollTarget(current=>({position:start,revision:(current?.revision||0)+1,evidence:{
+              historyScopeKey:editorHistoryScopeKey,documentKey:projectDocumentKey(story,id),
+              quote:body.slice(start,end),before:body.slice(Math.max(0,start-24),start),after:body.slice(end,end+24),
+              onStale:()=>toast('The scene changed. Refresh the story outline and choose it again.','info')
+            }}));
+          }}/>}
         {sidebarVisible && activity === 'files' && (
           <Sidebar
             activeFileId={renderedActiveTabId}
@@ -8229,6 +8229,7 @@ export function StoryWriterWorkspace({
             timelineEvents={projectTimelineEvents}
             workspace={workspace}
             outlineModel={activeOutlineModel}
+            onStoryOutline={activeStoryForProject ? ()=>setOutlineStory(activeStoryForProject.id) : undefined}
             onOutlineJump={jumpToOutlineItem}
           />
         )}
@@ -8236,6 +8237,7 @@ export function StoryWriterWorkspace({
           activity === 'search' &&
           (isRealProject ? (
             <ProjectSearchPanel
+              scene={sceneSuggestion}
               projectPath={project?.path || workspace?.root_path || ''}
               loadedDocuments={loadedSearchDocuments}
               onOpenResult={openSearchResult}
@@ -8322,6 +8324,8 @@ export function StoryWriterWorkspace({
             </aside>
           ))}
         <Editor
+          sceneLabel={sceneLabel}
+          viewpoint={sceneSuggestion?.viewpoint}
           tabs={renderedTabs}
           activeId={renderedActiveTabId}
           onActivate={isRealProject ? openFile : setActiveTabId}

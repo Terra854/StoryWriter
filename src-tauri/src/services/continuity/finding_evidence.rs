@@ -262,6 +262,8 @@ pub(super) fn bind(
         })
         .collect::<Vec<_>>();
     let approved = disclosure::approved_dependencies();
+    // The active structure matters even for edits that cite no secondary passage.
+    dependencies.extend(approved.iter().filter(|d| d.field == "scene_structure").cloned());
     for anchor in &anchors {
         if anchor.source.kind == "world_fact" {
             // A note alias can make an accepted fact relevant to a particular name.

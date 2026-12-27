@@ -19,60 +19,55 @@ pub struct DocumentSection {
 
 /// Implements the detect document sections operation for Document sections.
 pub fn detect_document_sections(content: &str) -> Vec<DocumentSection> {
-    let mut starts = markdown_heading_starts(content);
-    if starts.len() < 2 {
-        starts = scene_marker_starts(content);
-    }
-    if starts.len() < 2 {
-        starts = paragraph_window_starts(content);
-    }
+    let mut headings = Vec::new();
+    let mut labels = Vec::new();
+    let mut consumed = 0;
+    let mut chars = 0;
+    // Keep headings and numbered labels as legacy model windows only. An actual scene
+    // boundary always takes precedence, including a single toolbar break.
+    let spans =
+        crate::services::document_store::scene_boundaries::scan(content, |raw, _, _, separator| {
+            if separator {
+                return;
+            }
+            let line = raw.trim();
+            let heading = markdown_heading_title(line);
+            let label = line.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("scene "))
+                || line.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("chapter "));
+            if heading.is_none() && !label {
+                return;
+            }
+            let byte = raw.as_ptr() as usize - content.as_ptr() as usize;
+            chars += content[consumed..byte].chars().count();
+            consumed = byte;
+            if let Some(title) = heading {
+                headings.push((chars, title));
+            }
+            if label {
+                labels.push((chars, line.to_string()));
+            }
+        });
+    let starts = if spans.len() > 1 {
+        let mut offset = 0;
+        let mut cursor = 0;
+        spans
+            .iter()
+            .enumerate()
+            .map(|(i, span)| {
+                let start = if i == 0 { 0 } else { span.start };
+                offset += content[cursor..start].chars().count();
+                cursor = start;
+                (offset, format!("Scene {}", i + 1))
+            })
+            .collect()
+    } else if headings.len() >= 2 {
+        headings
+    } else if labels.len() >= 2 {
+        labels
+    } else {
+        paragraph_window_starts(content)
+    };
     sections_from_starts(content, starts)
-}
-
-/// Implements the markdown heading starts operation for Document sections.
-fn markdown_heading_starts(content: &str) -> Vec<(usize, String)> {
-    content
-        .split_inclusive('\n')
-        .scan(0usize, |char_start, line| {
-            let current = *char_start;
-            *char_start += line.chars().count();
-            Some((current, line))
-        })
-        .filter_map(|(char_start, line)| {
-            let trimmed = line.trim_start();
-            let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
-            if (1..=3).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
-                let title = trimmed[hashes + 1..].trim().to_string();
-                return Some((char_start, title));
-            }
-            None
-        })
-        .collect()
-}
-
-/// Implements the scene marker starts operation for Document sections.
-fn scene_marker_starts(content: &str) -> Vec<(usize, String)> {
-    content
-        .split_inclusive('\n')
-        .scan(0usize, |char_start, line| {
-            let current = *char_start;
-            *char_start += line.chars().count();
-            Some((current, line))
-        })
-        .filter_map(|(char_start, line)| {
-            let trimmed = line.trim();
-            if looks_like_scene_marker(trimmed) {
-                return Some((char_start, trimmed.to_string()));
-            }
-            None
-        })
-        .collect()
-}
-
-/// Implements the looks like scene marker operation for Document sections.
-fn looks_like_scene_marker(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.starts_with("scene ") || lower.starts_with("chapter ") || lower == "***"
 }
 
 /// Implements the paragraph window starts operation for Document sections.

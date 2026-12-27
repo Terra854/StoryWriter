@@ -3,6 +3,7 @@
  * and store state into author-facing controls.
  */
 import * as React from 'react';
+import type { SceneSuggestion } from '../editor/scene-defaults';
 import { ScenePolicyFields } from './scene-policy';
 import type { EvidenceAnchor, ScenePolicy } from './story-memory.types';
 
@@ -29,6 +30,7 @@ import type {
  * Describes the Project Search Panel Props shape used by the Project search workflow.
  */
 interface ProjectSearchPanelProps {
+  scene?: SceneSuggestion;
   projectPath: string;
   loadedDocuments: SearchLoadedDocument[];
   onOpenResult: (result: ProjectSearchResult) => void;
@@ -63,6 +65,7 @@ function ProjectSearchSession({
   onOpenCitation,
   currentStoryId,
   viewpoints,
+  scene,
 }: ProjectSearchPanelProps) {
   const [page, setPage] = React.useState(1);
   const [refresh, setRefresh] = React.useState(0);
@@ -306,6 +309,22 @@ function ProjectSearchSession({
           )}
         </div>
 
+        {scene?.policy && (
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => {
+              setPage(1);
+              setTemporal(scene.policy!);
+              setPendingPolicy(null);
+            }}
+          >
+            Use {scene.label} · year {scene.policy.cutoff}
+          </button>
+        )}
+        {scene?.mixed && (
+          <p>Different or unknown dates or viewpoints. A single cutoff applies to all results.</p>
+        )}
         <ScenePolicyFields
           value={pendingPolicy ?? temporal}
           dirty={!!pendingPolicy}

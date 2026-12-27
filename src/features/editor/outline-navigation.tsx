@@ -9,13 +9,14 @@ import type { OutlineNavigationItem, OutlineNavigationModel } from './outline-na
  */
 interface OutlineNavigationViewProps {
   model: OutlineNavigationModel;
+  onStory?: () => void;
   onJump: (item: OutlineNavigationItem) => void;
 }
 
 /**
  * Renders or coordinates Outline Navigation View for the Outline navigation UI flow.
  */
-export function OutlineNavigationView({ model, onJump }: OutlineNavigationViewProps) {
+export function OutlineNavigationView({ model, onJump, onStory }: OutlineNavigationViewProps) {
   const emptyTitle = model.enabled ? 'No outline yet' : 'No manuscript open';
   const emptyMessage = model.enabled
     ? 'Headings and scene breaks in the active manuscript will appear here.'
@@ -28,6 +29,11 @@ export function OutlineNavigationView({ model, onJump }: OutlineNavigationViewPr
           <h3>Outline</h3>
           <div className="project-sub">{model.documentTitle}</div>
         </div>
+        {onStory && (
+          <button className="btn-ghost" type="button" onClick={onStory}>
+            Story outline
+          </button>
+        )}
         <span className="outline-count">{model.items.length}</span>
       </div>
 

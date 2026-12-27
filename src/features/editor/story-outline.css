@@ -1,0 +1,180 @@
+/* Keep story navigation inside the existing themed workspace, including narrow windows. */
+.story-outline {
+  margin: auto;
+  padding: 0;
+  width: min(680px, 94vw);
+  max-height: 90vh;
+  color: var(--text-hi);
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--chrome-2);
+  box-shadow: 0 18px 70px #0004;
+  font: 14px/1.5 var(--ui-font);
+}
+.story-outline[open] {
+  display: flex;
+  flex-direction: column;
+}
+.story-outline::backdrop {
+  background: #08090c99;
+  backdrop-filter: blur(3px);
+}
+.story-outline header,
+.story-outline h3,
+.scene-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.story-outline header {
+  padding: 17px 20px 12px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.story-outline header div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.story-outline h2,
+.story-outline h3,
+.story-outline p {
+  margin: 0;
+}
+.story-outline h2 {
+  font-size: 18px;
+}
+.story-outline h3 {
+  font-size: 14px;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  margin: 10px 0 5px;
+}
+.story-outline small,
+.story-outline header span,
+.story-outline p {
+  color: var(--text-md);
+  font-weight: 400;
+}
+.story-outline small {
+  white-space: nowrap;
+}
+.story-outline > p {
+  padding: 10px 20px;
+}
+.story-outline-list {
+  overflow: auto;
+  padding: 0 20px 18px;
+}
+.story-outline section {
+  padding: 6px 0 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.scene-jump,
+.tree-row .chapter-open {
+  background: none;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  border: none;
+  font: inherit;
+  min-width: 0;
+}
+.tree-row .chapter-open {
+  flex: 1;
+  padding: 0;
+}
+.scene-jump {
+  flex: 1;
+  padding: 7px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  border-radius: 5px;
+}
+.scene-jump span {
+  color: var(--text-lo);
+  margin-right: 12px;
+  font-family: var(--mono-font);
+}
+.scene-jump:hover {
+  background: var(--accent-soft);
+}
+.story-outline :focus-visible,
+.tree-row .chapter-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.story-outline [role='alert'] {
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
+.scene-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding-top: 12px;
+}
+.scene-form h3,
+.scene-wide {
+  grid-column: 1/-1;
+}
+.scene-form label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-md);
+}
+.scene-form :is(input, textarea, select) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--chrome-1);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  color: var(--text-hi);
+  font: inherit;
+  padding: 7px 9px;
+}
+.scene-form textarea {
+  resize: vertical;
+}
+.scene-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 0;
+}
+.scene-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.scene-compare pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--chrome-1);
+  max-height: 28vh;
+  overflow: auto;
+  padding: 10px;
+  font: inherit;
+}
+.story-outline-list p {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.story-outline-list summary {
+  cursor: pointer;
+  color: var(--accent);
+  padding: 8px 0;
+}
+.story-outline-list .scene-row > span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 550px) {
+  .scene-form,
+  .scene-compare {
+    grid-template-columns: 1fr;
+  }
+}

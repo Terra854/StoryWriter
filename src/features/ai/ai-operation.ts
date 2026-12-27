@@ -1,4 +1,5 @@
 /** Coordinates one window's local AI previews and the exact requests they authorize. */
+import type { SceneSuggestion } from '../editor/scene-defaults';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ScenePolicy, SourceExcerpt, SourceKey } from '../search/story-memory.types';
 import type { OpenDocumentTab } from '../editor/multiple-document-tabs.types';
@@ -8,6 +9,7 @@ export type AiWorkflow = 'chat' | 'rewrite' | 'expand' | 'condense' | 'continuit
 
 /** A local renderer handle. Only explicit workflow fields cross the Tauri boundary. */
 export interface AiApproval {
+  scene?: SceneSuggestion;
   session: AiOperationSession;
   key: string;
   profileId: string | null;
@@ -89,6 +91,7 @@ interface DraftSnapshot {
 
 /** The dialog may remain open while refreshing or reporting a local planning error. */
 interface Review {
+  scene?: SceneSuggestion;
   id: string;
   selectedRoute?: string;
   projectPath: string;
@@ -333,8 +336,8 @@ export class AiOperationSession {
   snapshot = () => this.review;
 
   /** Capture the active model choice at submission, before any asynchronous work. */
-  bind(key: string, profileId: string | null): AiApproval {
-    return { session: this, key, profileId };
+  bind(key: string, profileId: string | null, scene?: SceneSuggestion): AiApproval {
+    return { session: this, key, profileId, scene };
   }
 
   /** Publish a fresh local decision, removing the preceding approval immediately. */
@@ -369,7 +372,11 @@ export class AiOperationSession {
         source_keys: [],
         pinned_sources: [],
         excluded_sources: [],
-        temporal: { mode: 'research' },
+        temporal:
+          binding.scene?.policy &&
+          (!binding.scene.mixed || (input.selection && binding.scene.selectionInside))
+            ? binding.scene.policy
+            : { mode: 'research' },
         document_ids: [],
         revision: 1,
       });
@@ -386,6 +393,7 @@ export class AiOperationSession {
     };
     const base = {
       id,
+      scene: task.binding.scene,
       selectedRoute: task.selectedRoute,
       projectPath: task.input.project_path,
       targetId: task.input.document_id,

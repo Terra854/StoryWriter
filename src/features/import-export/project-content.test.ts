@@ -48,7 +48,7 @@ it('summarizes project export results with skipped files', () => {
       skipped: [{ path: null, item_id: 'missing', reason: 'Missing' }],
       workspace,
     }),
-  ).toBe('Exported 1 file(s) to /tmp/export · 1 skipped.');
+  ).toBe('Exported 1 file to /tmp/export · 1 skipped.');
 });
 
 /**
@@ -79,5 +79,5 @@ it('summarizes clean project import results', () => {
       skipped: [],
       workspace,
     }),
-  ).toBe('Imported 2 item(s).');
+  ).toBe('Imported 2 items.');
 });

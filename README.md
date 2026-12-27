@@ -28,7 +28,8 @@ review.
 - Reviewable inline diffs for AI-assisted edits.
 - Optional AI assistant, rewrite, continuity, and context workflows.
 - Model profile management for local or hosted OpenAI-compatible endpoints.
-- Export and import workflows for project content.
+- [Compile a reading copy](docs/author-workflows.md#compile-a-manuscript) as Markdown, plain text, DOCX, EPUB or PDF.
+- [Review imports and export editable sources](docs/author-workflows.md#exchange-editable-files), with recovery for interrupted imports.
 - Desktop packaging through Tauri.
 
 ## Tech Stack

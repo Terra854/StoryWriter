@@ -34,19 +34,6 @@ export interface ImportedProjectItem {
 }
 
 /**
- * Describes the Export Project Content Input shape used by the Project content workflow.
- */
-export interface ExportProjectContentInput {
-  projectPath: string;
-  targetPath: string;
-  includeManuscripts: boolean;
-  includeWorldEntries: boolean;
-  storyIds?: string[];
-  documentIds?: string[];
-  worldEntryIds?: string[];
-}
-
-/**
  * Describes the Export Project Content Result shape used by the Project content workflow.
  */
 export interface ExportProjectContentResult {
@@ -59,17 +46,6 @@ export interface ExportProjectContentResult {
   exported_files: ExportedProjectFile[];
   skipped: ImportExportNotice[];
   workspace: ProjectWorkspace;
-}
-
-/**
- * Describes the Import Clean Project Content Input shape used by the Project content workflow.
- */
-export interface ImportCleanProjectContentInput {
-  projectPath: string;
-  sourcePaths: string[];
-  importAs: 'manuscript' | 'world_entry';
-  targetStoryId?: string | null;
-  worldCategoryId?: string | null;
 }
 
 /**

@@ -27,6 +27,7 @@ pub(crate) fn create_world_entry_with_content(
     request: CreateWorldEntryRequest,
     notes: &str,
 ) -> Result<WorldEntryResponse, String> {
+    let mut request = request;
     let root = Path::new(&request.project_path);
     let mut tx = crate::services::project_store::atomic_write::SaveTransaction::begin(root)?;
     let manifest = read_manifest(root)?;
@@ -35,17 +36,33 @@ pub(crate) fn create_world_entry_with_content(
         return Err("Choose an existing world category before creating an entry.".to_string());
     }
 
+    let reserved = read_world_entries(root)?.into_iter().map(|entry| entry.id).collect();
+    request.summary = request.summary.trim().to_owned();
+    let entry = stage_entry(&mut tx, root, &manifest.id, &request, notes, &reserved)?;
+    tx.commit()?;
+
+    Ok(WorldEntryResponse { entry, workspace: project_lifecycle::read_workspace(root)? })
+}
+
+/// Share all identity, sidecar and retirement checks with the journaled intake path.
+pub(crate) fn stage_entry(
+    tx: &mut crate::services::project_store::atomic_write::SaveTransaction<'_>,
+    root: &Path,
+    project_id: &str,
+    request: &CreateWorldEntryRequest,
+    notes: &str,
+    reserved: &std::collections::HashSet<String>,
+) -> Result<WorldEntry, String> {
     // Retirements and creation share the editor lock so an identity is never recycled mid-delete.
     ensure_folder(root, Path::new("world/entries"))?;
-    let existing = read_world_entries(root)?;
-    let retired = retired_ids(root)?;
     let name = required_name(&request.name, "World entry name is required.")?;
     let entries_root = root.join("world/entries");
-    let base = unique_id("entry", &name, |_| false);
+    let mut base = unique_id("entry", &name, |_| false);
+    // Long titles stay in metadata, while portable filenames have room for sidecars.
+    base.truncate(96);
     let mut id = base.clone();
     let mut suffix = 2;
-    while retired.contains(&id)
-        || existing.iter().any(|entry| entry.id == id)
+    while reserved.contains(&id)
         || is_retired(root, "world_entry", None, &id)?
         || occupied(&entries_root.join(format!("{id}.md")))?
         || occupied(&entries_root.join(format!("{id}.json")))?
@@ -57,12 +74,12 @@ pub(crate) fn create_world_entry_with_content(
     let notes_path = format!("world/entries/{id}.md");
     let entry = WorldEntry {
         id: id.clone(),
-        project_id: manifest.id,
-        category_id: request.category_id,
+        project_id: project_id.to_owned(),
+        category_id: request.category_id.clone(),
         name: name.clone(),
         aliases: Vec::new(),
         status: fallback_value(&request.status, "draft").to_lowercase(),
-        summary: request.summary.trim().to_string(),
+        summary: request.summary.clone(),
         notes_path: notes_path.clone(),
         pinned: false,
     };
@@ -71,20 +88,7 @@ pub(crate) fn create_world_entry_with_content(
     // Reserve the optional sidecar too, so a conflicting file cannot become inherited facts.
     tx.stage(&entries_root.join(format!("{id}.facts.jsonl")), None, String::new())?;
     tx.stage(&entries_root.join(format!("{id}.json")), None, pretty(&entry)?)?;
-    tx.commit()?;
-
-    Ok(WorldEntryResponse { entry, workspace: project_lifecycle::read_workspace(root)? })
-}
-
-/// An unreadable ledger blocks creation rather than risking inheritance of an old reference.
-pub(super) fn retired_ids(root: &Path) -> Result<std::collections::BTreeSet<String>, String> {
-    let Some(raw) = crate::services::project_store::atomic_write::read_optional(
-        &root.join("world/retired-entry-ids.json"),
-    )?
-    else {
-        return Ok(Default::default());
-    };
-    serde_json::from_str(&raw).map_err(|_| "Unreadable retired world identity ledger.".into())
+    Ok(entry)
 }
 
 /// Implements the read world entries operation for Create world entries.

@@ -129,6 +129,34 @@ records and the highlighted passage. When it can identify a match, the warning
 names the record the draft follows and the one that differs. Review both records
 and decide which is authoritative before changing the draft.
 
-## Import And Export
+## Compile a manuscript
 
-Import and export belong under File workflows, not settings. Export writes selected manuscript and world-entry content to a chosen folder. Import accepts clean Markdown or text files and creates editable project items.
+Choose **File → Compile manuscript…** to make a reading copy. Pick a story and format. Under **Chapters**, choose the chapters and their order. Open the scene count beside a chapter to select passages. These choices leave the story outline unchanged.
+
+1. Under **Book details**, check the suggested title. A working name can reveal a spoiler. Enter your public byline, language, rights, dedication and any front or back matter.
+2. Under **Layout**, choose numbering, chapter titles and a scene separator. Rich formats also support chapter breaks and typography. Save a named layout to reuse it in this story. Save the details explicitly to keep them for next time.
+3. If you have unsaved work, use **Save all** to save open drafts, then review. **Review saved copy** deliberately leaves unsaved changes out. Review again after changing a selected chapter, scene or publication choice.
+4. Inspect the preview and any warnings. Choose an existing folder outside the project and a new filename. Publish only when the reading copy is ready. A used name remains protected.
+
+| Format | What to expect |
+| --- | --- |
+| Markdown or plain text | One UTF-8 book. The preview shows the exact text. Plain text removes emphasis. |
+| DOCX | Editable paragraphs, named headings, emphasis and word processor layout. |
+| EPUB | A reflowable book with navigation. Chapter breaks can create separate reading sections. |
+| PDF | The actual generated pages. Use the page and zoom controls to inspect running headers, spacing and page breaks. |
+
+Word processors and ebook readers control final pagination. The built-in PDF renderer uses Libertinus Serif for left-to-right text. If a character or writing direction is unsupported, choose another format such as DOCX. Compilation supports up to 10,000 chapters within a 32 MiB source and metadata budget. A generated file can be up to 32 MiB. Review again after 30 minutes or if the desktop releases an older preview.
+
+Reading copies exclude private scene plans, world records and project history. Compilation removes recognized opening metadata and HTML comments and converts ordinary links and images to visible labels. Check the reading copy for unsupported formatting, local references and any private material typed into the prose. Images and linked files are not bundled. Keep the originals.
+
+## Exchange editable files
+
+**File → Export project content…** writes one new folder. Choose an existing parent outside the project and a new folder name. Review the stories and chapters. **World entries** starts off each time. Enabling it can disclose private summaries and notes. Editable Markdown keeps source comments and front matter. Check the proposed inventory before choosing **Export content**. Share only the new package with an intended collaborator. Use **Back up or restore…** to preserve private project history.
+
+**File → Import clean files…** accepts Markdown, UTF-8 text, DOCX, folders and editable packages. To import a package choose its folder or manifest and the kind of content to import. Repeat for world entries if needed. A loose Markdown file can use its first heading as a title. Plain text preserves a leading hash as text. DOCX import covers visible paragraphs, standard headings and direct bold and italic. Inspect conversion notices for tables, notes, comments, revisions, images and layout.
+
+Choose the target story or world category. To divide a manuscript, choose **By heading**, **Numbered chapters** or a **Custom delimiter** on its own line. Review order, titles and text. Exclude or merge proposals as needed. A repeated or previously committed item requires **Create another copy**. Confirm **Import files** to create new items. Your writing tab stays open.
+
+Import review accepts up to 2,000 files and folders across 24 levels, with up to 2,000 proposed items, 16 MiB per source and 48 MiB each for total input and proposed text. An editable export can be larger. For exchange in both directions, use smaller packages and allow room for the manifest. Save text as UTF-8 before retrying an encoding error.
+
+**After an interruption**, reopen the same project and review the same sources and destination. Leave completed items unchecked to resume. Earlier items may already be saved. If an export is interrupted, verify the requested name before retrying. A forced exit can leave a private temporary sibling beginning with `.storywriter-copy-` or `.storywriter-`. Keep the parent folder private. Share only a completed output and inspect abandoned temporary data before removing it.

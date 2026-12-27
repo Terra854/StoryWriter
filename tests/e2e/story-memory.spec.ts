@@ -165,6 +165,32 @@ async function memoryWorkspace(
             case 'get_workspace_summary':
             case 'save_workspace_open_tabs':
               return workspace;
+            case 'load_publication_profile':
+              return {
+                version: 'test',
+                profile: {
+                  title: 'Ferry',
+                  byline: '',
+                  language: 'en',
+                  rights: '',
+                  dedication: '',
+                  front: '',
+                  back: '',
+                  presets: [],
+                  layout: {
+                    numbering: 'arabic',
+                    start: 1,
+                    show_titles: true,
+                    indent: true,
+                    spacing: 0,
+                    separator: '***',
+                    chapter_break: true,
+                    page_size: 'book',
+                    font_size: 12,
+                    header: false,
+                  },
+                },
+              };
             case 'review_scene_change': {
               // Native transform/recovery is covered in Rust. Enforce the exact renderer
               // handshake here and expose the acknowledged new body to a subsequent read.
@@ -448,6 +474,64 @@ for (const [blocks, mark, entries] of [
     },
   );
 }
+
+/** Exercise the real menu and the native dialog focus boundary on a small writing window. */
+test('keyboard File workflows isolate private choices and restore focus', async ({ page }) => {
+  await memoryWorkspace(page);
+  await page.setViewportSize({ width: 760, height: 560 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await expect(page.locator('.cm-content').first()).toContainText('winter ferry');
+  const menu = page.getByRole('menuitem', { name: 'File', exact: true });
+  const dialog = page.getByRole('dialog');
+  for (const action of [
+    'Export project content',
+    'Import clean files',
+    'Compile manuscript',
+    'Export project content',
+  ]) {
+    await menu.press('Enter');
+    await page.locator('.mbar-item').filter({ hasText: action }).press('Enter');
+    await expect(dialog).toBeVisible();
+    if (action === 'Export project content') {
+      const world = dialog.getByRole('checkbox', { name: 'World entries' });
+      await expect(world).not.toBeChecked();
+      await expect(dialog.getByLabel('Export folder')).toHaveValue('');
+      await world.press('Space');
+      await expect(world).toBeChecked();
+      await dialog.getByLabel('Export folder').fill('/private-location');
+      await dialog.getByRole('button', { name: 'Review export' }).press('Tab');
+      await expect(dialog.getByRole('button', { name: 'Dismiss' })).toBeFocused();
+      await page.keyboard.press('Shift+Tab');
+      await expect(dialog.getByRole('button', { name: 'Review export' })).toBeFocused();
+    }
+    if (action === 'Compile manuscript') {
+      await expect(dialog.getByLabel('Format')).toBeEnabled();
+      const review = dialog.getByRole('button', { name: 'Review manuscript' });
+      await expect(review).toBeEnabled();
+      await review.press('Tab');
+      await expect(dialog.getByRole('button', { name: 'Close compilation' })).toBeFocused();
+      await page.keyboard.press('Shift+Tab');
+      await expect(review).toBeFocused();
+    }
+    if (action === 'Import clean files') {
+      await dialog.getByRole('button', { name: 'Close', exact: true }).press('Tab');
+      await expect(dialog.getByRole('button', { name: 'Dismiss' })).toBeFocused();
+    }
+    await expect
+      .poll(() =>
+        dialog.evaluate(
+          (node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight,
+        ),
+      )
+      .toBe(true);
+    await page.keyboard.press('Control+k');
+    await expect(page.getByPlaceholder('Type a command…')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(menu).toBeFocused();
+  }
+});
 
 /** Exercise native keyboard focus and raw activation on the last bounded outline page. */
 test('reach a distant scene with the keyboard', async ({ page }) => {

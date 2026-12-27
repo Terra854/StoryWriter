@@ -34,6 +34,15 @@ clap = { version = "4.6.1", features = ["derive"] }
 sha2 = "0.10.9"
 tokio = { version = "1.52.3", features = ["time", "macros", "rt", "sync"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
+base64 = "0.22"
+zip = { version = "7.4", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+krilla = { version = "0.8.2", default-features = false, features = ["simple-text"] }
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+ttf-parser = "0.25"
+rustybuzz = "0.20.1"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
 
 # The manual operator verifies multi-gigabyte local weights even in debug builds.
 [profile.dev.package.sha2]
@@ -49,5 +58,6 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
+lopdf = { version = "0.38", default-features = false }
 assert_fs = "1.1.3"
 tempfile = "3.27.0"

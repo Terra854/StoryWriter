@@ -46,7 +46,7 @@ impl Chapter {
 }
 
 /// Check the project and story independently of renderer-provided chapter identifiers.
-pub(super) fn verify_story(root: &Path, project: &str, story: &str) -> Result<(), String> {
+pub(crate) fn verify_story(root: &Path, project: &str, story: &str) -> Result<(), String> {
     use crate::services::project_store::manifest_repository::read_manifest;
     manuscript_metadata_path(root, story, "owner")?;
     let dir = root.join("stories").join(story);

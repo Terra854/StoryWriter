@@ -44,32 +44,68 @@ pub(crate) fn create_chapter_with_content(
         return Err("Selected story does not exist.".to_string());
     }
 
-    crate::services::project_store::project_lifecycle::manuscript_metadata_path(
-        project_root,
-        &story_id,
-        "chapter",
-    )?;
-    ensure_folder(project_root, &Path::new("stories").join(&story_id).join("manuscript"))?;
-    let document_id = unique_document_id(project_root, &story_id, title)?;
     let display_order = workspace_before
         .documents
         .iter()
-        .filter(|document| document.story_id == story_id)
-        .map(|document| document.display_order)
+        .filter(|d| d.story_id == story_id)
+        .map(|d| d.display_order)
         .max()
         .unwrap_or(0)
-        + 1;
+        .checked_add(1)
+        .ok_or("No more chapter positions.")?;
+    let document = stage_chapter(
+        &mut tx,
+        project_root,
+        &story_id,
+        title,
+        content,
+        display_order,
+        (&request.kind, &request.status),
+        &Default::default(),
+    )?;
+    let document_id = document.id.clone();
+    let now = document.updated_at.clone();
+    manifest.active_story_id = Some(story_id.clone());
+    manifest.active_document_id = Some(document_id.clone());
+    manifest.updated_at = now;
+    structural::stage_manifest(&mut tx, project_root, raw, &manifest)?;
+    tx.commit()?;
+
+    let workspace = read_workspace(project_root)?;
+    let active_document = read_document(project_root, &story_id, &document_id)?;
+
+    Ok(CreateChapterResponse { document, workspace, active_document })
+}
+
+/// Reserve the body and metadata together. Imports choose order and keep existing editor focus.
+pub(crate) fn stage_chapter(
+    tx: &mut SaveTransaction<'_>,
+    project_root: &Path,
+    story_id: &str,
+    title: &str,
+    content: &str,
+    display_order: i32,
+    (kind, status): (&str, &str),
+    reserved: &std::collections::HashSet<String>,
+) -> Result<ManuscriptDocument, String> {
+    crate::services::project_store::project_lifecycle::manuscript_metadata_path(
+        project_root,
+        story_id,
+        "chapter",
+    )?;
+    ensure_folder(project_root, &Path::new("stories").join(story_id).join("manuscript"))?;
+    let document_id = unique_document_id(project_root, story_id, title, reserved)?;
     let now = now_rfc3339();
     let content_path = format!("stories/{story_id}/manuscript/{document_id}.md");
     let metadata_path = format!("stories/{story_id}/manuscript/{document_id}.json");
-    let manuscript_root = project_root.join("stories").join(&story_id).join("manuscript");
+    let manuscript_root = project_root.join("stories").join(story_id).join("manuscript");
 
     let document = ManuscriptDocument {
         id: document_id.clone(),
-        story_id: story_id.clone(),
+        story_id: story_id.to_owned(),
         title: title.to_string(),
-        kind: request.kind.trim().to_lowercase(),
-        status: request.status.trim().to_lowercase(),
+        kind: kind.trim().to_lowercase(),
+        status: status.trim().to_lowercase(),
         content_path: content_path.clone(),
         metadata_path,
         display_order,
@@ -85,25 +121,47 @@ pub(crate) fn create_chapter_with_content(
     tx.stage(&project_root.join(content_path), None, content.to_owned())?;
     tx.stage(&manuscript_root.join(format!("{document_id}.json")), None, pretty(&document)?)?;
 
-    manifest.active_story_id = Some(story_id.clone());
-    manifest.active_document_id = Some(document_id.clone());
-    manifest.updated_at = now;
-    structural::stage_manifest(&mut tx, project_root, raw, &manifest)?;
-    tx.commit()?;
+    Ok(document)
+}
 
-    let workspace = read_workspace(project_root)?;
-    let active_document = read_document(project_root, &story_id, &document_id)?;
-
-    Ok(CreateChapterResponse { document, workspace, active_document })
+/// Stamp the imported batch without changing the author's current tab or chapter.
+pub(crate) fn stage_import_timestamp(
+    root: &Path,
+    tx: &mut SaveTransaction<'_>,
+    project_id: &str,
+) -> Result<(), String> {
+    let (mut manifest, raw) = structural::manifest(root)?;
+    if manifest.id != project_id {
+        return Err("The import project changed. Review again.".into());
+    }
+    manifest.updated_at = now_rfc3339();
+    structural::stage_manifest(tx, root, raw, &manifest)
 }
 
 /// Implements the unique document id operation for Create chapters.
-fn unique_document_id(project_root: &Path, story_id: &str, title: &str) -> Result<String, String> {
-    let base = slugify(title);
+fn unique_document_id(
+    project_root: &Path,
+    story_id: &str,
+    title: &str,
+    reserved: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let mut base = slugify(title);
+    // Keep readable titles in metadata while leaving space for filename suffixes on every platform.
+    base.truncate(96);
+    // Windows device names remain reserved even when followed by a .md or .json extension.
+    if matches!(base.as_str(), "con" | "aux" | "prn" | "nul")
+        || matches!(
+            base.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+    {
+        base.insert_str(0, "chapter-");
+    }
     let mut candidate = base.clone();
     let mut suffix = 2;
     let folder = project_root.join("stories").join(story_id).join("manuscript");
-    while occupied(&folder.join(format!("{candidate}.md")))?
+    while reserved.contains(&candidate)
+        || occupied(&folder.join(format!("{candidate}.md")))?
         || occupied(&folder.join(format!("{candidate}.json")))?
         || is_retired(project_root, "manuscript", Some(story_id), &candidate)?
     {

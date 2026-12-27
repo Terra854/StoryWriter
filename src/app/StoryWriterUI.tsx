@@ -131,6 +131,7 @@ import {
   ProjectContentExportDialog,
   ProjectContentImportDialog,
 } from '../features/import-export/project-content';
+import { CompileManuscriptDialog } from '../features/import-export/compile-manuscript';
 import { ProjectBackupDialog } from '../features/workspace/project-backup';
 import { buildDestructiveActionConfirmation } from '../features/workspace/confirm-destructive-actions.store';
 import { formatRecoverableError } from '../features/workspace/error-recovery.store';
@@ -3986,6 +3987,7 @@ const MENUS = [
         action: 'importProjectContent',
       },
       { label: 'Back up or restore…', icon: 'folder', action: 'projectBackup' },
+      { label: 'Compile manuscript…', icon: 'doc', action: 'compileManuscript' },
       {
         label: 'Export project content…',
         icon: 'doc',
@@ -5657,9 +5659,11 @@ export function StoryWriterWorkspace({
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [catsOpen, setCatsOpen] = useState(false);
   const [addCategorySeed, setAddCategorySeed] = useState(0);
-  const [exportProjectContentOpen, setExportProjectContentOpen] = useState(false);
+  // A dialog, its selected paths and any pending jobs belong to a single project session.
+  const [publication, setPublication] = useState(null);
+  const PublishingDialog = publication && publication.project === project &&
+    publication.path === editorHistoryScopeKey ? publication.view : null;
   const [projectBackupOpen, setProjectBackupOpen] = useState(false);
-  const [importProjectContentOpen, setImportProjectContentOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsGroup, setSettingsGroup] = useState(null);
   const openSettings = (group) => {
@@ -7778,10 +7782,13 @@ export function StoryWriterWorkspace({
         requestDeleteWorldEntry();
         break;
       case 'importProjectContent':
-        setImportProjectContentOpen(true);
+        setPublication({ project, path: editorHistoryScopeKey, view: ProjectContentImportDialog });
         break;
       case 'exportProjectContent':
-        setExportProjectContentOpen(true);
+        setPublication({ project, path: editorHistoryScopeKey, view: ProjectContentExportDialog });
+        break;
+      case 'compileManuscript':
+        setPublication({ project, path: editorHistoryScopeKey, view: CompileManuscriptDialog });
         break;
       case 'projectBackup':
         setProjectBackupOpen(true);
@@ -8062,6 +8069,23 @@ export function StoryWriterWorkspace({
 
   useEffect(() => {
     const onKey = (event) => {
+      const dialog = event.target?.closest?.('dialog.publishing-dialog');
+      if (dialog) {
+        // Native dialogs make the workspace inert, but Chromium still tabs to browser chrome
+        // at the edges. Wrap visible controls without opening a workspace shortcut underneath.
+        if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          const controls = Array.from(dialog.querySelectorAll(
+            'button, input, textarea, select, summary, a[href], [tabindex]',
+          )).filter((node) => node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length);
+          const first = controls[0];
+          const last = controls.at(-1);
+          if (!first || (event.shiftKey ? event.target === first : event.target === last)) {
+            event.preventDefault();
+            (event.shiftKey ? last : first)?.focus();
+          }
+        }
+        return;
+      }
       if (event.target?.closest?.('dialog.project-backup')) return;
       if (event.key === 'Escape') {
         setPaletteOpen(false);
@@ -8628,13 +8652,17 @@ export function StoryWriterWorkspace({
         initialCategoryId={newWorldEntryCategoryId}
         onCreate={createWorldEntryFromModal}
       />
-      <ProjectContentImportDialog
-        open={importProjectContentOpen}
-        onClose={() => setImportProjectContentOpen(false)}
-        projectPath={project?.path || workspace?.root_path || ''}
-        workspace={workspace}
-        onWorkspaceChange={onImportExportWorkspaceChange || (() => undefined)}
-      />
+      {PublishingDialog && workspace && (
+        <PublishingDialog
+          key={editorHistoryScopeKey + ':' + workspace.project_id}
+          projectPath={project?.path || workspace.root_path}
+          workspace={workspace}
+          tabs={openDocumentTabs}
+          onSaveAll={onSaveAllDocuments || (async () => false)}
+          onWorkspaceChange={onImportExportWorkspaceChange}
+          onClose={() => setPublication(null)}
+        />
+      )}
       {projectBackupOpen && (
         <ProjectBackupDialog
           projectPath={project?.path || workspace?.root_path}
@@ -8642,13 +8670,6 @@ export function StoryWriterWorkspace({
           onClose={() => setProjectBackupOpen(false)}
         />
       )}
-      <ProjectContentExportDialog
-        open={exportProjectContentOpen}
-        onClose={() => setExportProjectContentOpen(false)}
-        projectPath={project?.path || workspace?.root_path || ''}
-        workspace={workspace}
-        onWorkspaceChange={onImportExportWorkspaceChange || (() => undefined)}
-      />
       {restoreProjectPath && restoreProjectPath === (project?.path || workspace?.root_path) && (
         <DeletedWorkDialog
           key={restoreProjectPath}

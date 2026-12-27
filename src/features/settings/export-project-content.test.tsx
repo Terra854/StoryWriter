@@ -1,118 +1,235 @@
-/**
- * Tests Export project content behavior for the settings feature. The cases describe the
- * expected contract for future changes to preserve.
- */
-/**
- * Covers the behavior where the app settings frontend behavior for Export Project Content.
- */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { expect, it, vi } from 'vitest';
+/** Verify that editable disclosure requires a current selection and an explicit second action. */
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { createOpenDocumentTab } from '../editor/multiple-document-tabs.store';
+import {
+  ProjectContentExportDialog,
+  type PublishingDialogProps,
+} from '../import-export/project-content';
+import { runPublishing } from '../import-export/publishing-job';
 
-import { ProjectContentExportDialog } from '../import-export/project-content';
-
-/**
- * Stores the export Project Content value used by the Export project content workflow.
- */
-const exportProjectContent = vi.fn();
-
-vi.mock('../../features/import-export/project-content.api', () => ({
-  exportProjectContent: (...args: unknown[]) => exportProjectContent(...args),
-  importCleanProjectContent: vi.fn(),
-}));
-
-vi.mock('@tauri-apps/plugin-dialog', () => ({
-  open: vi.fn(),
-}));
-
-/**
- * Stores the workspace value used by the Export project content workflow.
- */
-const workspace = {
-  project_id: 'project-1',
-  project_name: 'Project',
-  root_path: '/tmp/project',
-  active_story_id: 'story-main',
-  active_document_id: 'chapter-1',
-  stories: [
-    {
-      id: 'story-main',
-      project_id: 'project-1',
-      name: 'Story',
+vi.mock('../import-export/publishing-job', () => ({ runPublishing: vi.fn() }));
+const run = vi.mocked(runPublishing);
+const chapter = createOpenDocumentTab({
+  storyId: 's',
+  documentId: 'one',
+  title: 'Draft',
+  content: 'Private revision',
+});
+const world = createOpenDocumentTab({
+  kind: 'worldEntry',
+  entryId: 'island',
+  title: 'Island',
+  content: 'Private note',
+});
+const props: PublishingDialogProps = {
+  projectPath: '/book',
+  onClose: vi.fn(),
+  onSaveAll: vi.fn(),
+  onWorkspaceChange: vi.fn(),
+  tabs: [],
+  workspace: {
+    project_id: 'p',
+    project_name: 'Book',
+    root_path: '/book',
+    active_story_id: 's',
+    active_document_id: 'one',
+    stories: ['s', 't'].map((id, i) => ({
+      id,
+      name: 'Story ' + id,
+      project_id: 'p',
       kind: 'novel',
       status: 'draft',
       logline: '',
       timeline_anchor: null,
-      display_order: 1,
-    },
-  ],
-  documents: [
-    {
-      id: 'chapter-1',
-      story_id: 'story-main',
-      title: 'Chapter 1',
+      display_order: i,
+    })),
+    documents: ['s', 't'].map((story_id) => ({
+      id: 'one',
+      story_id,
+      title: 'Chapter ' + story_id,
       kind: 'chapter',
       status: 'draft',
       content_path: '',
       metadata_path: '',
       display_order: 1,
-      word_count: 10,
+      word_count: 1,
       scene_count: 1,
       created_at: '',
       updated_at: '',
       last_saved_at: null,
-    },
-  ],
-  world_categories: [],
-  world_entries: [],
-};
-
-/**
- * Covers the behavior where the app exports project content from the File menu dialog.
- */
-it('exports project content from the File menu dialog', async () => {
-  exportProjectContent.mockResolvedValue({
-    package: {
-      id: 'export-1',
-      target_path: '/tmp/export',
-      included_ids: ['chapter-1'],
-      status: 'complete',
-    },
-    exported_files: [
+    })),
+    world_entries: [
       {
-        item_id: 'chapter-1',
-        kind: 'manuscript',
-        title: 'Chapter 1',
-        path: 'manuscripts/Story/Chapter-1.md',
+        id: 'island',
+        name: 'Island',
+        project_id: 'p',
+        category_id: 'c',
+        aliases: [],
+        summary: '',
+        status: 'draft',
+        notes_path: '',
+        pinned: false,
       },
     ],
-    skipped: [],
-    workspace,
-  });
+  },
+};
+const review = {
+  token: 'approved',
+  target_path: '/out/Proof',
+  warnings: ['Linked image omitted'],
+  files: [
+    {
+      path: 'Story/Chapter.md',
+      title: 'Chapter s',
+      kind: 'manuscript',
+      item_id: 'one',
+      story_id: 's',
+      order: 1,
+      summary: null,
+    },
+  ],
+};
 
-  render(
+/** Choose an explicit new package under a parent directory. */
+function destination() {
+  fireEvent.change(screen.getByLabelText('Export folder'), { target: { value: '/out' } });
+  fireEvent.change(screen.getByLabelText('New folder name'), { target: { value: 'Proof' } });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  run.mockReset();
+});
+
+it('reviews the acknowledged disk version only after all draft saves finish', async () => {
+  run.mockResolvedValueOnce(review);
+  const onSaveAll = vi.fn(async () => {
+    view.rerender(
+      <ProjectContentExportDialog {...props} tabs={[{ ...chapter, diskVersion: 'new' }]} />,
+    );
+    return true;
+  });
+  const view = render(
     <ProjectContentExportDialog
-      open
-      onClose={() => undefined}
-      projectPath="/tmp/project"
-      workspace={workspace}
-      onWorkspaceChange={vi.fn()}
+      {...props}
+      tabs={[{ ...chapter, dirty: true }]}
+      onSaveAll={onSaveAll}
     />,
   );
+  destination();
+  fireEvent.click(screen.getByRole('button', { name: 'Save all and review' }));
+  expect(await screen.findByRole('button', { name: 'Export content' })).toBeEnabled();
+  expect(onSaveAll).toHaveBeenCalledOnce();
+  expect(run).toHaveBeenCalledOnce();
+  expect(run.mock.calls[0][0]).toBe('review_editable_export');
+  expect(screen.getByRole('status')).toHaveTextContent('Review 1 file before exporting.');
+});
 
-  fireEvent.change(screen.getByLabelText('Export folder'), {
-    target: { value: '/tmp/export' },
+it('keeps world content private by default and publishes the reviewed qualified chapter list', async () => {
+  run.mockResolvedValueOnce(review).mockResolvedValueOnce({
+    package: { target_path: '/out/Proof', status: 'complete' },
+    exported_files: review.files,
+    skipped: [],
+    workspace: props.workspace,
   });
+  render(<ProjectContentExportDialog {...props} tabs={[{ ...world, dirty: true }]} />);
+  destination();
+  expect(screen.getByRole('checkbox', { name: 'World entries' })).not.toBeChecked();
+  fireEvent.click(screen.getByLabelText('Chapter t'));
+  fireEvent.click(screen.getByRole('button', { name: 'Review export' }));
+  expect(await screen.findByText('Linked image omitted')).toBeInTheDocument();
+  expect(run).toHaveBeenCalledTimes(1);
+  const selection = {
+    project_path: '/book',
+    project_id: 'p',
+    parent: '/out',
+    name: 'Proof',
+    chapters: [{ story_id: 's', id: 'one' }],
+    world_entry_ids: [],
+    include_world_entries: false,
+  };
+  expect(run.mock.calls[0].slice(0, 2)).toEqual(['review_editable_export', selection]);
   fireEvent.click(screen.getByRole('button', { name: 'Export content' }));
+  expect(await screen.findByText(/Exported 1 file/)).toBeInTheDocument();
+  expect(run.mock.calls[1].slice(0, 2)).toEqual([
+    'apply_editable_export',
+    { selection, token: 'approved' },
+  ]);
+});
 
-  await waitFor(() =>
-    expect(exportProjectContent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        projectPath: '/tmp/project',
-        targetPath: '/tmp/export',
-        includeManuscripts: true,
-        includeWorldEntries: true,
-      }),
-    ),
+it('requires renewed consent after a selected draft changes and surfaces failed saves', async () => {
+  const dirty = { ...chapter, dirty: true };
+  const onSaveAll = vi.fn().mockResolvedValue(false);
+  run.mockResolvedValueOnce(review);
+  const view = render(
+    <ProjectContentExportDialog {...props} tabs={[dirty]} onSaveAll={onSaveAll} />,
   );
-  expect(await screen.findByText('Exported 1 file(s) to /tmp/export.')).toBeInTheDocument();
+  destination();
+  expect(screen.getByRole('button', { name: 'Review export' })).toBeDisabled();
+  fireEvent.click(screen.getByRole('button', { name: 'Save all and review' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/save/i);
+  expect(run).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByLabelText(/Use saved versions/));
+  fireEvent.click(screen.getByRole('button', { name: 'Review export' }));
+  expect(await screen.findByRole('button', { name: 'Export content' })).toBeInTheDocument();
+  view.rerender(
+    <ProjectContentExportDialog
+      {...props}
+      tabs={[{ ...dirty, generation: 2 }]}
+      onSaveAll={onSaveAll}
+    />,
+  );
+  expect(screen.getByRole('button', { name: 'Review export' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: 'Export content' })).not.toBeInTheDocument();
+});
+
+it('never broadens an empty selection and warns on dirty world entries after opt-in', () => {
+  render(<ProjectContentExportDialog {...props} tabs={[{ ...world, dirty: true }]} />);
+  destination();
+  fireEvent.click(screen.getByLabelText('Manuscripts'));
+  expect(screen.getByRole('button', { name: 'Review export' })).toBeDisabled();
+  fireEvent.click(screen.getByLabelText('World entries'));
+  expect(screen.getByLabelText(/Use saved versions/)).toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText(/Use saved versions/));
+  expect(screen.getByRole('button', { name: 'Review export' })).toBeEnabled();
+  fireEvent.click(screen.getByLabelText('Island'));
+  expect(screen.getByRole('button', { name: 'Review export' })).toBeDisabled();
+});
+
+it('cancels work without dismissing the dialog and ignores late events after unmount', async () => {
+  let finish!: (value: unknown) => void;
+  run.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const view = render(<ProjectContentExportDialog {...props} />);
+  destination();
+  fireEvent.click(screen.getByRole('button', { name: 'Review export' }));
+  const signal = run.mock.calls[0][2];
+  expect(screen.getByRole('status')).toHaveTextContent(/review/i);
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel operation' }));
+  expect(signal.aborted).toBe(true);
+  expect(props.onClose).not.toHaveBeenCalled();
+  view.unmount();
+  await act(async () => {
+    finish(review);
+  });
+  expect(props.onWorkspaceChange).not.toHaveBeenCalled();
+});
+
+it('handles Escape and restores the invoking control when the dialog closes', async () => {
+  const button = document.createElement('button');
+  document.body.append(button);
+  button.focus();
+  const view = render(<ProjectContentExportDialog {...props} />);
+  const dialog = screen.getByRole('dialog', { name: 'Export Project Content' });
+  expect(dialog).toHaveAttribute('open');
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  await waitFor(() => expect(props.onClose).toHaveBeenCalledOnce());
+  view.unmount();
+  expect(button).toHaveFocus();
+  button.remove();
 });

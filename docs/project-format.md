@@ -71,6 +71,17 @@ The `trash/retired.json` ledger and `trash/<operation-id>/` directories preserve
 
 Ordinary automatic saves group historical snapshots by target over one-minute intervals. Manual changes, accepted suggestions and restores have separate attribution. New snapshots include integrity information. Older records can lack it. History repair preserves the original index in `revisions/repair/`. History and deleted work may contain sensitive writing and can grow over time.
 
+## Publication settings and editable exchange
+
+Publication keeps project format `1.0.0`. Opening an older project requires no migration. Two optional files participate in the existing save journal and private backup.
+
+- `stories/<story-id>/publication.json` stores edition settings, front and back matter, typography and named layout presets. Output destinations and permission to export world entries are excluded. A concurrent edit invalidates the loaded settings version.
+- `revisions/imports.json` stores local receipt fingerprints and created identities. It contains no source path or manuscript body. Creation commits in groups of up to 16 items with matching receipts. Earlier commits survive cancellation and later author edits. Preserve the ledger when moving the project to keep duplicate recognition.
+
+An editable package has its own version 1 `manifest.json` with format `storywriter-editable`. Each ordered member identifies a kind, title, one-based order, item ID, relative path and applicable story ID or summary. Markdown beneath `manuscripts/` and `world/` is the exact body. Titles and summaries are stored separately so reimport can distinguish an opening heading from the chapter title. Import creates new identities in the chosen target. Facts, scene plans, linked assets, history and settings stay outside this package.
+
+A compiled book is a separate publication artifact. Its preview is held temporarily in memory and its saved sources are checked again before publication. Keep generated books and editable packages outside the project folder.
+
 ## Independent local backups
 
 Choose **File → Back up or restore…** in a project. Save all documents first to include your latest edits. Choose a parent folder outside the project and give the backup a new name. Backups are manual. Each successful backup creates a separate folder and leaves older copies in place.
@@ -81,7 +92,7 @@ Keep these three items together in the backup folder.
 - `storywriter.backup.json` records the backup version, project ID and each included file’s relative path, byte length and SHA-256 digest.
 - `storywriter.backup.sha256` checks the inventory itself for accidental changes. Anyone with access to the backup can read or modify it. Keep it in a trusted location.
 
-The copy leaves out unsaved edits, private draft checkpoints, open tabs, settings, model credentials, caches, conversations, diagnostic captures, harness runs and exports. Authored files and recovered history are copied byte for byte, including any private text you put in them.
+The copy leaves out unsaved edits, private draft checkpoints, open tabs, application settings, model credentials, caches, conversations, diagnostic captures, harness runs and exports. Authored files and recovered history are copied byte for byte, including any private text you put in them.
 
 To restore without the original project, choose **File → Restore project backup…** on Home. Select the folder containing the inventory, then choose a destination outside the backup and a new folder name. StoryWriter checks the inventory and the copied files before publishing the new project. It refuses altered files, linked paths inside the copy and occupied destinations. If verification fails, keep the backup intact and try a different copy. After success, use **Open project** to open the new folder.
 

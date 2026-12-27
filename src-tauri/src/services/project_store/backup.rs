@@ -80,7 +80,7 @@ fn regular_metadata(path: &Path) -> Result<fs::Metadata, String> {
 }
 
 /// Validate both endpoints before any project lock can create files or recover a pending save.
-fn endpoints(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn endpoints(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf), String> {
     if !source.is_absolute() || !target.is_absolute() || !regular_metadata(source)?.is_dir() {
         return Err("Choose a local source and destination folder.".into());
     }
@@ -92,7 +92,16 @@ fn endpoints(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf), String>
         .map_err(|_| "Choose an existing destination parent.")?;
     let name = target.file_name().and_then(|s| s.to_str()).ok_or("Choose a new folder name.")?;
     let target = destination(&parent, name)?;
-    if target.starts_with(&source) || source.starts_with(&target) {
+    // A typed path can differ in case even on a case-insensitive local volume.
+    // Compare complete components so a neighbouring folder such as Book Two is allowed.
+    let overlaps = target.starts_with(&source) || source.starts_with(&target);
+    #[cfg(any(windows, target_os = "macos"))]
+    let overlaps = overlaps || {
+        let folded = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+        let (src, dst) = (folded(&source), folded(&target));
+        dst.starts_with(&src) || src.starts_with(&dst)
+    };
+    if overlaps {
         return Err("Choose a destination outside the source folder.".into());
     }
     match fs::symlink_metadata(&target) {
@@ -120,8 +129,8 @@ fn allowed(path: &str, directory: bool) -> bool {
         | ["world", "categories.json" | "retired-entry-ids.json"]
         | ["timeline", "events.jsonl"]
         | ["ai", "continuity-issue-states.json"]
-        | ["stories", _, "story.json" | "outline.json"]
-        | ["revisions", "manifest.jsonl"]
+        | ["stories", _, "story.json" | "outline.json" | "publication.json"]
+        | ["revisions", "manifest.jsonl" | "imports.json"]
         | ["trash", "retired.json"] => true,
         ["stories", _, "manuscript", file] => file.ends_with(".md") || file.ends_with(".json"),
         ["world", "entries", file] => {
@@ -257,7 +266,10 @@ fn copy_file(root: &Path, key: &str, target: &Path) -> Result<(), String> {
 
 /// Write to a private unique sibling, verify its full inventory, then publish exclusively.
 /// On a failed operation only our own unpublished staging tree is eligible for cleanup.
-fn publish(target: &Path, build: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn publish(
+    target: &Path,
+    build: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let parent = target.parent().ok_or(OCCUPIED)?;
     let stage = parent.join(format!(".storywriter-copy-{}", Uuid::new_v4()));
     fs::create_dir(&stage).map_err(|_| "Cannot create a new folder here. Check permissions.")?;

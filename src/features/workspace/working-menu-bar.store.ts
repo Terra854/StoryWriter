@@ -94,10 +94,13 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if ((key === 'importProjectContent' || key === 'exportProjectContent') && !context.projectOpen) {
+  if (
+    ['importProjectContent', 'exportProjectContent', 'compileManuscript'].includes(key) &&
+    !context.projectOpen
+  ) {
     return {
       enabled: false,
-      disabledReason: 'Open a project before importing or exporting content.',
+      disabledReason: 'Open a project before importing, exporting or compiling content.',
     };
   }
 

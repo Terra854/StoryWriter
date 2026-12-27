@@ -237,7 +237,7 @@ impl<'a> SaveTransaction<'a> {
                 name.ends_with(".md") || name.ends_with(".json") || name.ends_with(".facts.jsonl")
             }
             ["stories", _, "manuscript", name] => name.ends_with(".md") || name.ends_with(".json"),
-            ["stories", _, "story.json" | "outline.json"]
+            ["stories", _, "story.json" | "outline.json" | "publication.json"]
             | ["storywriter.project.json"]
             | ["world", "categories.json"] => true,
             ["revisions", "repair", name] => name.ends_with(".jsonl"),
@@ -246,7 +246,7 @@ impl<'a> SaveTransaction<'a> {
                     || name.ends_with(".world.json")
                     || name.ends_with(".scene.json")
             }
-            ["revisions", "manifest.jsonl"] => true,
+            ["revisions", "manifest.jsonl" | "imports.json"] => true,
             _ => false,
         };
         if !valid {

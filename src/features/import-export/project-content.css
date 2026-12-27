@@ -1,0 +1,143 @@
+/* Respect the existing modal chrome while keeping long file inventories keyboard-scrollable. */
+dialog.project-exchange {
+  padding: 0;
+  margin: auto;
+  width: min(660px, 94vw);
+  max-height: 92vh;
+  color: var(--text-hi);
+  font: 13px/1.45 var(--ui-font);
+  overflow-wrap: anywhere;
+}
+dialog.project-exchange[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog.project-exchange::backdrop {
+  background: rgba(8, 9, 12, 0.6);
+  backdrop-filter: blur(3px);
+}
+.project-exchange .modal-body {
+  display: block;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.project-exchange fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+.project-exchange .import-export-card,
+.project-exchange .exchange-list,
+.project-exchange .exchange-file,
+.project-exchange .exchange-group,
+.project-exchange .exchange-drafts {
+  display: grid;
+  gap: 9px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.project-exchange .exchange-drafts {
+  border-left: 2px solid var(--accent);
+  background: var(--chrome-2);
+  padding: 10px;
+  justify-items: start;
+}
+.project-exchange .exchange-file {
+  gap: 2px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.project-exchange .exchange-file span,
+.project-exchange .exchange-source {
+  font: 11px/1.5 var(--mono-font);
+  color: var(--text-md);
+}
+.project-exchange .exchange-line,
+.project-exchange .import-export-card header,
+.project-exchange .modal-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.project-exchange .exchange-line {
+  align-items: flex-end;
+}
+.project-exchange .exchange-line .import-export-field {
+  flex: 1 1 170px;
+}
+.project-exchange .exchange-line .import-export-field,
+.project-exchange .set-select,
+.project-exchange .set-text {
+  min-width: 0;
+  max-width: 100%;
+}
+.project-exchange .set-select,
+.project-exchange .set-text {
+  width: 100%;
+}
+.project-exchange label:not(.import-export-field) {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 22px;
+  cursor: pointer;
+}
+.project-exchange input[type='checkbox'] {
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+.project-exchange .modal-head .modal-x {
+  margin-left: auto;
+  font-size: 18px;
+}
+.project-exchange :disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.project-exchange p {
+  margin: 0;
+  color: var(--text-md);
+}
+.project-exchange .exchange-warning,
+.project-exchange [role='alert'] {
+  color: var(--accent);
+}
+.project-exchange summary {
+  cursor: pointer;
+}
+.project-exchange pre {
+  background: var(--chrome-2);
+  max-height: 28vh;
+  overflow: auto;
+  padding: 10px;
+  font: 13px/1.65 var(--mono-font);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.project-exchange .exchange-progress:not(:empty),
+.project-exchange .import-export-message {
+  padding: 8px 18px;
+  max-height: 16vh;
+  flex-shrink: 0;
+  overflow: auto;
+  font-size: 12px;
+  border-top: 1px solid var(--border-soft);
+  user-select: text;
+}
+.project-exchange :focus-visible:not(.modal-body) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.project-exchange .modal-body:focus-visible {
+  outline: 1px solid var(--accent-line);
+  outline-offset: -2px;
+}
+@media (max-height: 610px) {
+  .project-exchange .modal-head,
+  .project-exchange .modal-foot {
+    padding: 8px 14px;
+  }
+}

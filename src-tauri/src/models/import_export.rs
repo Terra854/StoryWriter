@@ -54,7 +54,8 @@ pub struct ExportProjectContentRequest {
     pub target_path: String,
     #[serde(default = "default_true")]
     pub include_manuscripts: bool,
-    #[serde(default = "default_true")]
+    /// Sharing private world notes always requires explicit consent.
+    #[serde(default)]
     pub include_world_entries: bool,
     #[serde(default)]
     pub story_ids: Vec<String>,

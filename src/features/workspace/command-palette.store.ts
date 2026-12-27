@@ -83,7 +83,14 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     group: 'Project',
     title: 'Import Clean Files',
     action: 'importProjectContent',
-    keywords: 'file import markdown text manuscript world entry',
+    keywords: 'file import markdown text manuscript world entry folder docx package',
+  },
+  {
+    id: 'project.compileManuscript',
+    group: 'Project',
+    title: 'Compile Manuscript',
+    action: 'compileManuscript',
+    keywords: 'file publish reading copy book word docx epub pdf markdown text',
   },
   {
     id: 'project.exportContent',

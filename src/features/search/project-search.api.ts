@@ -42,6 +42,7 @@ export function searchProject(
       page: input.page ?? 1,
       page_size: pageSize,
       current_story_id: input.currentStoryId ?? null,
+      ...(input.semantic ? { semantic: true } : {}),
       temporal: input.temporal ?? { mode: 'research' },
       filters: filtersToBackend(input.filters),
       loaded_documents: overlays.map(loadedDocumentToBackend),

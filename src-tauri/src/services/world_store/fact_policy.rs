@@ -1,4 +1,5 @@
 //! One authority and chronology policy for research, scene evidence, peek cards and review.
+pub use super::fact_context::story_context;
 use crate::models::{story_memory::ScenePolicy, timeline::TimelineEvent, world_fact::WorldFact};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path};
@@ -12,7 +13,7 @@ pub struct FactAssessment {
     pub reason: String,
 }
 
-/// The project has no independent record of what a particular character has learned.
+/// Only an explicit, verified knowledge record can change this default.
 fn result(classification: &str, eligible: bool, reason: &str) -> FactAssessment {
     FactAssessment {
         classification: classification.into(),
@@ -50,6 +51,9 @@ pub fn validate_fact(f: &WorldFact) -> Result<(), String> {
     }
     if !(0.0..=1.0).contains(&f.confidence) {
         return Err("Invalid fact confidence.".into());
+    }
+    if f.extra.contains_key("story_context") {
+        story_context(f)?;
     }
     Ok(())
 }
@@ -119,6 +123,60 @@ pub fn classify_facts(facts: &[WorldFact], policy: Option<&ScenePolicy>) -> Vec<
                     states[j] = states[i].clone();
                 }
             }
+        }
+    }
+    // Resolve contradictions before hiding facts by viewpoint. An unseen competing
+    // claim must never turn another disputed assertion into an established fact.
+    if let Some(scene) = policy.filter(|p| p.mode == "scene") {
+        for (fact, state) in facts.iter().zip(&mut states) {
+            if !state.eligible || !fact.extra.contains_key("story_context") {
+                continue;
+            }
+            let Ok(context) = story_context(fact) else {
+                *state = result("invalid", false, "Invalid story context.");
+                continue;
+            };
+            if context.known_by.is_empty() {
+                continue;
+            }
+            let learned = context.known_by.iter().find(|record| {
+                scene.viewpoint_id.as_deref() == Some(record.entry_id.as_str())
+                    && scene.cutoff.is_some_and(|year| record.learned_year <= year)
+            });
+            if let Some(record) = learned {
+                state.viewpoint_known = true;
+                state.reason = format!(
+                    "Author-approved. This viewpoint learned the fact in {}.",
+                    record.learned_year
+                );
+            } else {
+                *state = FactAssessment {
+                    classification: "not_known".into(),
+                    eligible: false,
+                    viewpoint_known: false,
+                    reason: "No knowledge is recorded for this viewpoint by the scene year.".into(),
+                };
+            }
+        }
+    }
+    states
+}
+
+/// Apply the same chronology and authority rules, then check every linked identity on disk.
+/// Legacy facts without annotations need no extra filesystem reads.
+pub fn classify_project_facts(
+    root: &Path,
+    facts: &[WorldFact],
+    policy: Option<&ScenePolicy>,
+) -> Vec<FactAssessment> {
+    let mut states = classify_facts(facts, policy);
+    let mut graph = super::fact_context::FactGraph::new(root);
+    for (fact, state) in facts.iter().zip(&mut states) {
+        if fact.extra.contains_key("story_context")
+            && (state.eligible || state.classification == "not_known")
+            && graph.verify(fact).is_err()
+        {
+            *state = result("invalid", false, "A story context link is missing or invalid.");
         }
     }
     states

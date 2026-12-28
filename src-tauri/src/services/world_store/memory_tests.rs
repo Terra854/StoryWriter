@@ -219,6 +219,8 @@ fn modified_quotation_blocks_acceptance_but_can_be_rejected() {
     )
     .unwrap();
     let mut input = ReviewWorldFactRequest {
+        story_context: None,
+        cause_versions: Default::default(),
         project_path: path.clone(),
         entry_id: id,
         expected_disk_version: initial.disk_version,
@@ -300,6 +302,8 @@ fn approved_changes_are_guarded_and_reversible() {
             .unwrap()
     };
     let input = ReviewWorldFactRequest {
+        story_context: None,
+        cause_versions: Default::default(),
         project_path: path.clone(),
         entry_id: id.clone(),
         expected_disk_version: read().disk_version,

@@ -17,6 +17,8 @@ pub mod delete_world_entries;
 pub mod edit_world_entries;
 /// Groups edit world entries projection backend code under the Mod module.
 pub mod edit_world_entries_projection;
+/// Validate authored knowledge, relationship targets and directed cause chains.
+mod fact_context;
 /// Shared authority and scene-time filters for all evidence consumers.
 pub mod fact_policy;
 #[cfg(test)]

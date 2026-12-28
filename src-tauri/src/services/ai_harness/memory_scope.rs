@@ -9,9 +9,11 @@ use crate::models::{
     world_entry::WorldEntry,
 };
 use crate::services::{
-    search::retrieval::{rank_passages, read_owned_text, RankedSource},
+    search::retrieval::{
+        rank_passages, rank_semantic_passages, read_owned_text, RankedPassage, RankedSource,
+    },
     world_store::fact_policy::{
-        classify_chronology_event, classify_facts, fact_text, read_world_facts,
+        classify_chronology_event, classify_project_facts, fact_text, read_world_facts,
     },
 };
 use serde::Serialize;
@@ -123,6 +125,59 @@ impl Evidence {
             version: source_version(text),
         });
     }
+}
+
+/// Alternate word and meaning matches without double-counting a source field or
+/// trusting that either independent ranking accounted for the other one's bytes.
+fn combine_passages(
+    lexical: Vec<RankedPassage>,
+    related: Vec<RankedPassage>,
+    limit: usize,
+    mut remaining: usize,
+) -> Vec<RankedPassage> {
+    let mut chosen = Vec::new();
+    let mut fields = HashSet::new();
+    let mut words = lexical.into_iter();
+    let mut meaning = related.into_iter();
+    while words.len() + meaning.len() > 0 {
+        for hit in [words.next(), meaning.next()].into_iter().flatten() {
+            if chosen.len() == limit || remaining == 0 {
+                return chosen;
+            }
+            let anchor = &hit.anchor;
+            if anchor.quote.len() <= remaining
+                && fields.insert((anchor.source.clone(), anchor.field.clone()))
+            {
+                remaining -= anchor.quote.len();
+                chosen.push(hit);
+            }
+        }
+    }
+    chosen
+}
+
+/// A duplicate hit costs nothing. Different fields and same-slug chapters stay distinct.
+#[test]
+fn hybrid_passages_respect_field_identity_order_and_utf8_budget() {
+    let hit = |story: &str, field: &str, quote: &str| RankedPassage {
+        anchor: make_anchor(
+            owner("p", story, "chapter"),
+            field,
+            "Title",
+            None,
+            quote,
+            0,
+            quote.encode_utf16().count(),
+        )
+        .unwrap(),
+        reason: "match".into(),
+        score: 1,
+    };
+    let words = vec![hit("s", "body", "a"), hit("s", "title", "too long")];
+    let related = vec![hit("s", "body", "b"), hit("other", "body", "🌊"), hit("s", "title", "c")];
+    let merged = combine_passages(words.clone(), related.clone(), 3, 5);
+    assert_eq!(merged.iter().map(|p| p.anchor.quote.as_str()).collect::<Vec<_>>(), ["a", "🌊"]);
+    assert_eq!(combine_passages(words, related, 1, 100).len(), 1);
 }
 
 /// Internal builder result includes local explanations separately from the permitted catalog.
@@ -546,7 +601,16 @@ pub(super) fn freeze(
     // Leave space for the task, response and catalog. The fully rendered request is
     // independently checked after any section routing, follow-up or repair.
     let max_bytes = allowance.min(8192);
-    let passages = rank_passages(&ranked, &query, Some(story), 12, max_bytes);
+    let mut passages = rank_passages(&ranked, &query, Some(story), 12, max_bytes);
+    // Only sources left after exclusions, scene checks and mandatory pins reach the encoder.
+    if scope.semantic && scope.mode != "active" && !ranked.is_empty() {
+        match rank_semantic_passages(&ranked, &query, Some(story), 12, max_bytes) {
+            Ok(related) => passages = combine_passages(passages, related, 12, max_bytes),
+            Err(_) => result.blockers.push(
+                "Meaning search could not run. Check the local search model or turn off matches by meaning and review again.".into()
+            ),
+        }
+    }
     let mut remaining = max_bytes;
     for passage in passages {
         let anchor = passage.anchor;
@@ -658,7 +722,8 @@ fn collect_records(
             continue;
         };
         let mut eligible = false;
-        for (fact, assessment) in facts.iter().zip(classify_facts(&facts, scope.temporal.as_ref()))
+        for (fact, assessment) in
+            facts.iter().zip(classify_project_facts(root, &facts, scope.temporal.as_ref()))
         {
             if !assessment.eligible || fact.entry_id != entry.id {
                 continue;

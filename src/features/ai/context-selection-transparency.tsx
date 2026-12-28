@@ -261,7 +261,22 @@ export function AiOperationReview({
     return session.cancel(id);
   };
   const changeScope = (mode: AiScope['mode']) =>
-    session.refresh(id, { ...scope, mode, document_ids: [], source_keys: [] });
+    session.refresh(id, {
+      ...scope,
+      mode,
+      semantic: mode === 'active' ? false : scope.semantic,
+      document_ids: [],
+      source_keys: [],
+    });
+  // Narrow an existing preview without bringing any omitted records back into scope.
+  // Parent notes are left unselected. Explicit exclusion would also suppress their facts.
+  const sceneFacts = (preview?.included ?? []).flatMap(({ source }) =>
+    source?.kind === 'world_fact' ? [source] : [],
+  );
+  const factsOnly =
+    scope.mode === 'selected' &&
+    !scope.document_ids.length &&
+    scope.source_keys.every((key) => key.kind === 'world_fact');
   // A conflicting pin must stay visible until the author resolves it, never silently drop it.
   const toggleSource = (
     list: 'source_keys' | 'pinned_sources' | 'excluded_sources',
@@ -349,6 +364,19 @@ export function AiOperationReview({
                 <option value="project">Entire project</option>
               </select>
             </label>
+            {scope.mode !== 'active' && (
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  disabled={!!draft}
+                  checked={scope.semantic ?? false}
+                  onChange={(event) =>
+                    session.refresh(id, { ...scope, semantic: event.target.checked })
+                  }
+                />
+                Include matches by meaning from allowed sources (local search)
+              </label>
+            )}
             {review.scene && (
               <div className="scene-policy-notice">
                 <p>
@@ -383,6 +411,31 @@ export function AiOperationReview({
                 if (draft) session.refresh(id, { ...scope, temporal: draft });
               }}
             />
+            {scope.temporal.mode === 'scene' && review.targetStoryId !== 'world-entry' && (
+              <div className="scene-policy-notice">
+                <p>
+                  Scene dates and recorded knowledge filter structured facts. Prose and notes can
+                  reveal later events or details the viewpoint character has yet to learn.
+                </p>
+                {scope.mode !== 'active' && !factsOnly && sceneFacts.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={!!draft}
+                    onClick={() =>
+                      session.refresh(id, {
+                        ...scope,
+                        mode: 'selected',
+                        document_ids: [],
+                        source_keys: sceneFacts,
+                      })
+                    }
+                  >
+                    Keep current chapter and included facts only
+                  </button>
+                )}
+              </div>
+            )}
             {scope.mode !== 'active' && choices.length > 0 && (
               <fieldset className="story-memory-sources" disabled={!!draft}>
                 <legend>Additional sources</legend>

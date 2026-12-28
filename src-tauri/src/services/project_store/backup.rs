@@ -11,6 +11,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Device-local scheduling stays separate from the project's portable files.
+pub mod schedule;
+
 /// The backup envelope is separate from the unchanged project format inside it.
 const INDEX: &str = "storywriter.backup.json";
 const SEAL: &str = "storywriter.backup.sha256";
@@ -380,8 +383,20 @@ fn summary(path: &Path, index: &BackupIndex) -> CopySummary {
 
 /// Save one independent version. Existing backups are never reused, rotated or pruned.
 pub fn create_backup(root: &Path, destination: &Path) -> Result<CopySummary, String> {
+    create_bound_backup(root, destination, None)
+}
+
+/// A scheduled copy may disclose saved work only for the originally authorized project.
+fn create_bound_backup(
+    root: &Path,
+    destination: &Path,
+    expected_id: Option<&str>,
+) -> Result<CopySummary, String> {
     let (source, target) = endpoints(root, destination)?;
-    identity(&source)?;
+    let project_id = identity(&source)?;
+    if expected_id.is_some_and(|id| id != project_id) {
+        return Err("The project changed. Reopen it before backing up.".into());
+    }
     // Recovery may read or create files in these locations before the full inventory.
     for relative in [
         "revisions",
@@ -402,11 +417,10 @@ pub fn create_backup(root: &Path, destination: &Path) -> Result<CopySummary, Str
     let _lock = SaveTransaction::begin(&source).map_err(|_| {
         "Cannot reconcile an interrupted save. Repair the project or make a rescue copy first."
     })?;
-    let index = BackupIndex {
-        version: 1,
-        project_id: identity(&source)?,
-        files: inventory(&source, false)?,
-    };
+    if identity(&source)? != project_id {
+        return Err(CHANGED.into());
+    }
+    let index = BackupIndex { version: 1, project_id, files: inventory(&source, false)? };
     publish(&target, |stage| {
         let payload = stage.join("project");
         for key in index.files.keys() {

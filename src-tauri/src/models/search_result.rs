@@ -105,6 +105,8 @@ use super::story_memory::{EvidenceAnchor, ScenePolicy, SourceDependency, SourceK
 pub struct StoryMemoryRequest {
     pub project_path: String,
     pub query: String,
+    /// Only an explicit opt-in loads the device-local encoder. Legacy requests stay literal.
+    pub semantic: bool,
     pub filters: SearchFilters,
     pub loaded_documents: Vec<SearchLoadedDocument>,
     pub page: usize,

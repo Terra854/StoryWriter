@@ -10,6 +10,8 @@ export interface DraftReview {
   draft: EditorDraft;
   saved: EditorDraft | null;
   conflict?: boolean;
+  /** Undefined or null means the current comparison has no safe automated merge. */
+  merged?: string | null;
   readError?: string;
 }
 
@@ -21,7 +23,7 @@ export function DraftReviewDialog({
 }: {
   review: DraftReview;
   canRestore: boolean;
-  onChoice: (action: 'restore' | 'discard' | 'defer' | 'reload') => Promise<void>;
+  onChoice: (action: 'restore' | 'discard' | 'defer' | 'reload' | 'merge') => Promise<void>;
 }) {
   const ref = useRef<InstanceType<typeof window.HTMLDialogElement>>(null);
   const [error, setError] = useState('');
@@ -93,6 +95,18 @@ export function DraftReviewDialog({
           <textarea readOnly value={draft.content} />
         </label>
       </div>
+      {conflict && review.merged != null && (
+        <div className="draft-merge">
+          <label>
+            Merged preview
+            <textarea readOnly value={review.merged} />
+          </label>
+          <p>
+            The edits affect separate lines. Opening this version replaces the draft and starts a
+            new undo history. The saved file stays unchanged until you save or resume editing.
+          </p>
+        </div>
+      )}
       <p>
         {conflict
           ? 'Save a separate copy before reloading if you need to keep your edits.'
@@ -109,9 +123,20 @@ export function DraftReviewDialog({
           Save separate copy…
         </button>
         {conflict ? (
-          <button disabled={busy || !saved} onClick={() => void run(() => onChoice('reload'))}>
-            Discard edits and reload
-          </button>
+          <>
+            <button disabled={busy || !saved} onClick={() => void run(() => onChoice('reload'))}>
+              Discard edits and reload
+            </button>
+            {review.merged != null && (
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() => void run(() => onChoice('merge'))}
+              >
+                Open merged draft
+              </button>
+            )}
+          </>
         ) : (
           <>
             <button disabled={busy} onClick={() => void run(() => onChoice('discard'))}>

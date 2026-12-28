@@ -68,6 +68,7 @@ function ProjectSearchSession({
   viewpoints,
   scene,
 }: ProjectSearchPanelProps) {
+  const [semantic, setSemantic] = React.useState(false);
   const [page, setPage] = React.useState(1);
   const [refresh, setRefresh] = React.useState(0);
   const [temporal, setTemporal] = React.useState<ScenePolicy>({ mode: 'research' });
@@ -90,6 +91,7 @@ function ProjectSearchSession({
       refresh,
       input: {
         query: query.trim(),
+        semantic,
         filters,
         loadedDocuments,
         limit: pageSize,
@@ -98,7 +100,17 @@ function ProjectSearchSession({
         temporal,
       },
     }),
-    [projectPath, refresh, query, filters, loadedDocuments, page, currentStoryId, temporal],
+    [
+      projectPath,
+      refresh,
+      query,
+      semantic,
+      filters,
+      loadedDocuments,
+      page,
+      currentStoryId,
+      temporal,
+    ],
   );
   const [completed, setCompleted] = React.useState<{
     request: typeof request;
@@ -167,7 +179,9 @@ function ProjectSearchSession({
                 error: err,
                 fallbackMessage: 'Search failed.',
                 fallbackRecovery: [
-                  'Try a shorter query or reopen the project if the folder moved.',
+                  request.input.semantic
+                    ? 'Switch to Exact wording or check the local search model installation.'
+                    : 'Try a shorter query or reopen the project if the folder moved.',
                 ],
               }),
             });
@@ -291,6 +305,27 @@ function ProjectSearchSession({
           />
           <span className="hint">{shortcutLabel('findProject')}</span>
         </div>
+
+        <div className="filter-row search-filter-row" role="group" aria-label="Search mode">
+          {[
+            { label: 'Exact wording', enabled: false },
+            { label: 'Similar meaning', enabled: true },
+          ].map(({ label, enabled }) => (
+            <button
+              key={label}
+              type="button"
+              className={'chip' + (semantic === enabled ? ' on' : '')}
+              aria-pressed={semantic === enabled}
+              onClick={() => {
+                setPage(1);
+                setSemantic(enabled);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {semantic && <p>Ranked locally by meaning. Check the quoted passages for relevance.</p>}
 
         <div className="filter-row search-filter-row">
           <button

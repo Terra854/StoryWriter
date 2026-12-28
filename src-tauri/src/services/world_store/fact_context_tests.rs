@@ -1,0 +1,258 @@
+//! Exercise actual guarded world writes and assess only saved, author-approved evidence.
+use super::*;
+use crate::models::{
+    revision::{ListRevisionsRequest, RestoreRevisionRequest},
+    story_memory::ScenePolicy,
+    world_store_edit_world_entries::{
+        ReadWorldEntryRequest, ReviewWorldFactRequest, WorldEntryDetailsResponse,
+    },
+};
+use crate::services::{
+    revisions::revision_history::{list_revisions, restore_revision_checked},
+    world_store::{
+        create_world_entries::create_world_entry,
+        edit_world_entries::{read_world_entry, review_world_fact},
+        fact_policy::classify_project_facts,
+        memory_tests::fixture,
+    },
+};
+use serde_json::{json, Value};
+use std::fs;
+
+/// The second author-approved fact deliberately reuses the first fact ID in another entry.
+fn project() -> (tempfile::TempDir, String, String, String) {
+    let (tmp, mut create, owner) = fixture();
+    create.name = "River".into();
+    let other = create_world_entry(create.clone()).unwrap().entry.id;
+    for (entry_id, year) in [(&owner, 5), (&other, 3)] {
+        let row = json!({"entry_id":entry_id, "id":"cause", "predicate":"origin","value":"Port",
+            "source":"Notes","status":"accepted","valid_from":year,"valid_to":null,
+            "confidence":1.0, "future_key":{"keep":true}});
+        fs::write(
+            Path::new(&create.project_path).join(format!("world/entries/{entry_id}.facts.jsonl")),
+            format!("{row}\n"),
+        )
+        .unwrap();
+    }
+    (tmp, create.project_path, owner, other)
+}
+
+/// Use the same native API as the review pane to capture an exact owner version.
+fn read(path: &str, owner: &str) -> WorldEntryDetailsResponse {
+    read_world_entry(ReadWorldEntryRequest { project_path: path.into(), entry_id: owner.into() })
+        .unwrap()
+}
+
+/// Decode the actual renderer payload, including omitted legacy options.
+fn request(project: &str, owner: &str, fields: Value) -> ReviewWorldFactRequest {
+    serde_json::from_value(json!({
+        "project_path":project, "entry_id":owner, "action":"context","fact_id":"cause",
+        "expected_disk_version":read(project,owner).disk_version,"story_context":fields
+    }))
+    .unwrap()
+}
+
+/// A confirmed scene can use a claim only after the named viewpoint learns it.
+#[test]
+fn knowledge_is_inclusive_and_a_missing_character_cannot_prove_it() {
+    let (_temp, path, owner, other) = project();
+    let root = Path::new(&path);
+    let input = request(
+        &path,
+        &owner,
+        json!({
+            "known_by":[{"entry_id":other,"learned_year":7}],
+            "relationships":[{"entry_id":other,"label":"Mentor"}],
+        }),
+    );
+    let result = review_world_fact(input.clone()).unwrap();
+    assert!(review_world_fact(input).unwrap_err().contains("save_conflict"));
+    assert_eq!(result.facts[0].extra["future_key"], json!({"keep":true}));
+    assert_eq!(story_context(&result.facts[0]).unwrap().relationships[0].label, "Mentor");
+    assert!(result.assessments[0].eligible && !result.assessments[0].viewpoint_known);
+    let assess = |year, viewpoint_id| {
+        classify_project_facts(
+            root,
+            &result.facts,
+            Some(&ScenePolicy { mode: "scene".into(), cutoff: Some(year), viewpoint_id }),
+        )[0]
+        .clone()
+    };
+    assert_eq!(assess(4, Some(other.clone())).classification, "future");
+    assert_eq!(assess(6, Some(other.clone())).classification, "not_known");
+    assert_eq!(assess(7, None).classification, "not_known");
+    assert!(!assess(7, Some(owner.clone())).eligible);
+    let known = assess(7, Some(other.clone()));
+    assert!(known.eligible && known.viewpoint_known && known.reason.contains("7"));
+    fs::remove_file(root.join(format!("world/entries/{other}.json"))).unwrap();
+    let bad = assess(7, Some(other));
+    assert_eq!(bad.classification, "invalid");
+    assert!(!bad.eligible && !bad.viewpoint_known);
+}
+
+/// External cause approval is bound to the displayed source, even when the owner is unchanged.
+#[test]
+fn direct_cause_versions_cycles_dates_and_history_are_checked() {
+    let (_temp, path, owner, other) = project();
+    let mut input =
+        request(&path, &owner, json!({"caused_by":[{"entry_id":other,"fact_id":"cause"}]}));
+    assert!(review_world_fact(input.clone()).unwrap_err().contains("external cause"));
+    input.cause_versions.insert(other.clone(), "stale".into());
+    assert!(review_world_fact(input.clone()).unwrap_err().contains("save_conflict"));
+    input.cause_versions.insert(other.clone(), read(&path, &other).disk_version);
+    let approved = review_world_fact(input).unwrap();
+    assert!(approved.assessments[0].eligible);
+    let mut inverse =
+        request(&path, &other, json!({"caused_by":[{"entry_id":owner,"fact_id":"cause"}]}));
+    inverse.cause_versions.insert(owner.clone(), approved.disk_version.clone());
+    assert!(review_world_fact(inverse.clone()).unwrap_err().contains("after its effect"));
+    // Make the dates coincide. The reverse edge now fails specifically on graph topology.
+    let file = Path::new(&path).join(format!("world/entries/{other}.facts.jsonl"));
+    let mut cause = read(&path, &other).facts[0].clone();
+    cause.valid_from = Some(5);
+    fs::write(&file, serde_json::to_string(&cause).unwrap()).unwrap();
+    inverse.expected_disk_version = read(&path, &other).disk_version;
+    assert!(review_world_fact(inverse).unwrap_err().contains("cycle"));
+    let history = list_revisions(ListRevisionsRequest {
+        project_path: path.clone(),
+        target_type: "world_entry".into(),
+        entry_id: Some(owner.clone()),
+        story_id: None,
+        document_id: None,
+    })
+    .unwrap()
+    .revisions;
+    assert_eq!(history.len(), 1);
+    restore_revision_checked(
+        RestoreRevisionRequest {
+            project_path: path.clone(),
+            revision_id: history[0].id.clone(),
+            expected_current_content: Some(approved.notes),
+        },
+        Some(&approved.disk_version),
+    )
+    .unwrap();
+    let restored = read(&path, &owner);
+    assert!(!restored.facts[0].extra.contains_key("story_context"));
+    assert_eq!(restored.facts[0].extra["future_key"], json!({"keep":true}));
+}
+
+/// Invalid links never advance the version, and proposals cannot pre-authorize context changes.
+#[test]
+fn rejects_untrusted_context_and_keeps_the_original_record() {
+    let (_temp, path, owner, other) = project();
+    let original = read(&path, &owner);
+    for data in [
+        json!({"known_by":[{"entry_id":other,"learned_year":4}]}),
+        json!({"known_by":[{"entry_id":"missing","learned_year":6}]}),
+        json!({"known_by":[{"entry_id":other,"learned_year":6},{"entry_id":other,"learned_year":7}]}),
+        json!({"relationships":[{"entry_id":owner,"label":"Self"}]}),
+        json!({"relationships":[{"entry_id":other,"label":" "}]}),
+        json!({"caused_by":[{"entry_id":owner,"fact_id":"cause"}]}),
+        json!({"caused_by":[{"entry_id":owner,"fact_id":"not-real"}]}),
+        json!({"caused_by":[{"entry_id":"../outside","fact_id":"cause"}]}),
+    ] {
+        assert!(review_world_fact(request(&path, &owner, data)).is_err());
+    }
+    let mut proposal =
+        request(&path, &owner, json!({"known_by":[{"entry_id":owner,"learned_year":6}]}));
+    proposal.action = "propose".into();
+    assert!(review_world_fact(proposal).unwrap_err().contains("separately"));
+    assert_eq!(read(&path, &owner).disk_version, original.disk_version);
+}
+
+/// Knowledge filtering must never make the other half of a contradiction look established.
+#[test]
+fn hidden_competing_authority_still_prevents_a_definitive_claim() {
+    let (_temp, path, owner, other) = project();
+    let mut facts = read(&path, &owner).facts;
+    let mut hidden = facts[0].clone();
+    hidden.id = "different".into();
+    hidden.value = "Station".into();
+    hidden
+        .extra
+        .insert("story_context".into(), json!({"known_by":[{"entry_id":other,"learned_year":6}]}));
+    facts.push(hidden);
+    let policy = ScenePolicy { mode: "scene".into(), cutoff: Some(7), viewpoint_id: Some(owner) };
+    let states = classify_project_facts(Path::new(&path), &facts, Some(&policy));
+    assert!(states.iter().all(|s| s.classification == "disputed" && !s.eligible));
+}
+
+/// A generic accepted note proposal has no authority to strip or forge reviewed annotations.
+#[test]
+fn reviewed_links_survive_prose_proposals_and_require_explicit_removal() {
+    use crate::models::world_store_edit_world_entries::{
+        ApplyWorldEntryEditProposalRequest, WorldEntryEditProposalRequest,
+    };
+    use crate::services::world_store::edit_world_entries::{
+        accept_world_entry_edit_proposal, propose_world_entry_edit,
+    };
+    let (_temp, path, owner, other) = project();
+    let saved = review_world_fact(request(
+        &path,
+        &owner,
+        json!({"known_by":[{"entry_id":other,"learned_year":8}]}),
+    ))
+    .unwrap();
+    let proposal = propose_world_entry_edit(WorldEntryEditProposalRequest {
+        project_path: path.clone(),
+        entry_id: owner.clone(),
+        instruction: "Add a note.".into(),
+        draft: None,
+    })
+    .unwrap()
+    .proposal;
+    let edited = accept_world_entry_edit_proposal(ApplyWorldEntryEditProposalRequest {
+        project_path: path.clone(),
+        proposal,
+    })
+    .unwrap();
+    assert_eq!(saved.facts, edited.facts);
+    assert_ne!(saved.notes, edited.notes);
+    let cleared = review_world_fact(request(
+        &path,
+        &owner,
+        json!({
+            "known_by":[], "relationships":[], "caused_by":[]
+        }),
+    ))
+    .unwrap();
+    assert!(!cleared.facts[0].extra.contains_key("story_context"));
+    assert_eq!(cleared.facts[0].extra["future_key"], json!({"keep":true}));
+}
+
+/// A same-entry cause uses the owner's approval version. A corrupted edge elsewhere
+/// in the graph must never make its dependent appear as established evidence.
+#[test]
+fn same_entry_causes_are_versioned_and_a_later_cycle_fails_closed() {
+    let (_temp, path, owner, _other) = project();
+    let file = Path::new(&path).join(format!("world/entries/{owner}.facts.jsonl"));
+    let existing = fs::read_to_string(&file).unwrap();
+    let mut earlier = read(&path, &owner).facts[0].clone();
+    earlier.id = "earlier".into();
+    earlier.valid_from = Some(4);
+    earlier.predicate = "arrival".into();
+    fs::write(&file, format!("{existing}{}\n", serde_json::to_string(&earlier).unwrap())).unwrap();
+    let reviewed = review_world_fact(request(
+        &path,
+        &owner,
+        json!({"caused_by":[{"entry_id":owner,"fact_id":"earlier"}]}),
+    ))
+    .unwrap();
+    assert!(reviewed.assessments.iter().all(|s| s.eligible));
+    earlier.valid_from = Some(5);
+    earlier.extra.insert(
+        "story_context".into(),
+        json!({"caused_by":[{"entry_id":owner,"fact_id":"cause"}]}),
+    );
+    fs::write(
+        &file,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&reviewed.facts[0]).unwrap(),
+            serde_json::to_string(&earlier).unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(read(&path, &owner).assessments.iter().all(|s| !s.eligible && !s.viewpoint_known));
+}

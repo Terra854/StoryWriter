@@ -8,6 +8,7 @@ import { countManuscriptWords } from './word-and-scene-counts.store';
 import { ScenePlanForm, type SceneRecord, type ScenePlan } from './scene-plan';
 import { checkSceneTabs, reviewScene, type ScenePreview, type SceneRequest } from './scene-change';
 import { SceneOrganizer } from './scene-organizer';
+import { useSceneDrag } from './scene-drag';
 import './story-outline.css';
 
 import { sceneYear } from './scene-time';
@@ -303,6 +304,17 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
   }
   const words = chapters.reduce((total, c) => total + c.words, 0);
   const scenes = chapters.reduce((total, c) => total + c.ranges.length, 0);
+  const movable = !!onPublish && !pending && !busy && !review && !editing;
+  const drag = useSceneDrag(chapters, currentPage, movable, preview);
+  /** Do not advertise a drop on stale, unavailable, or unsaved content. The preview and
+   * application perform the authoritative checks again if a tab changes during review. */
+  function moveOwner(chapter: (typeof chapters)[number]) {
+    const { tab, version } = chapter;
+    if (!movable || !version || chapter.error || chapter.warning) return undefined;
+    if (tab && (tab.dirty || tab.saving || tab.pendingClose || tab.diskVersion !== version))
+      return undefined;
+    return chapter.id;
+  }
   return (
     <dialog
       className="story-outline"
@@ -310,7 +322,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
       aria-labelledby="story-outline-heading"
       onCancel={(e) => {
         e.preventDefault();
-        if (busy) return;
+        if (drag.cancel() || busy) return;
         if (review) {
           setReview(null);
           setError('');
@@ -457,6 +469,12 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                 ? ' · Reading ' + chapters.length + ' of ' + snapshot.total + ' chapters'
                 : ''}
               {pending || chapters.some((c) => c.error) ? ' · Incomplete' : ''}
+              {movable && scenes > 0 && (
+                <small className="scene-drag-hint">
+                  Drag a grip above or below a scene, or onto a chapter title to append. Review
+                  before saving.
+                </small>
+              )}
             </p>
             {lastPage > 0 && (
               <nav className="scene-pages" aria-label="Story outline pages">
@@ -493,7 +511,11 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
               {chapters.length === 0 && <p>Create a chapter to begin this story.</p>}
               {visible.map(({ chapter, first, ranges }) => (
                 <section key={chapter.id}>
-                  <h3>
+                  <h3
+                    data-scene-owner={moveOwner(chapter)}
+                    data-scene-end=""
+                    data-scene-slot={chapter.ranges.length}
+                  >
                     {chapter.title}
                     {onPublish && (
                       <button
@@ -523,11 +545,28 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                       </p>
                     ))}
                   {chapter.error && <p role="alert">{chapter.error}</p>}
-                  {!chapter.ranges.length && !chapter.error && <p>Empty chapter</p>}
+                  {!chapter.ranges.length && !chapter.error && (
+                    <p data-scene-owner={moveOwner(chapter)} data-scene-end="" data-scene-slot={0}>
+                      Empty chapter
+                    </p>
+                  )}
                   {ranges.map(({ start, end }, localIndex) => {
                     const index = first + localIndex;
                     return (
-                      <div key={start} className="scene-row">
+                      <div
+                        key={start}
+                        className="scene-row"
+                        data-scene-owner={moveOwner(chapter)}
+                        data-scene-slot={index}
+                      >
+                        {moveOwner(chapter) && (
+                          <span
+                            className="scene-grip"
+                            aria-hidden="true"
+                            title="Drag to review a move, or choose Organize"
+                            {...drag.handle(chapter.id, index)}
+                          />
+                        )}
                         <button
                           className="scene-jump"
                           onClick={() => onJump(chapter.id, chapter.body, start, end)}

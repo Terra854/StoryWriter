@@ -21,7 +21,9 @@
     "test:a11y": "playwright test tests/e2e/accessibility-basics.spec.ts",
     "test:tauri": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "test:tauri:core": "cargo test --locked --manifest-path src-tauri/Cargo.toml --tests -- --skip stress_runner --skip stress_batch --skip stress_context_refinement",
-    "test:harness": "node --test scripts/test-harness.test.mjs && node scripts/test-harness.mjs",
+    "model:semantic:install": "node scripts/install-semantic-model.mjs --install",
+    "model:semantic:check": "node scripts/install-semantic-model.mjs --check",
+    "test:harness": "node --test scripts/test-harness.test.mjs scripts/local-model.test.mjs scripts/install-semantic-model.test.mjs && node scripts/test-harness.mjs",
     "bench:editor": "npm run build && playwright test --config playwright.performance.config.ts",
     "test:perf": "cargo test --locked --manifest-path src-tauri/Cargo.toml --test project_tests --test search_tests --test context_assembly_tests --test ai_operation_tests --test long_form_generation_harness_tests -- --nocapture",
     "test:ui": "vitest --ui"

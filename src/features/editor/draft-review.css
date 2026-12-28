@@ -38,6 +38,12 @@
   background: var(--paper-bg);
   font: 16px/1.55 var(--prose-font);
 }
+.draft-review:has(.draft-merge) textarea {
+  height: min(20vh, 240px);
+}
+.draft-merge {
+  margin-top: 12px;
+}
 .draft-review footer {
   display: flex;
   justify-content: flex-end;

@@ -34,6 +34,8 @@ export interface SearchLoadedDocument {
 export interface ProjectSearchRequest {
   /** Opaque operation identity for superseded desktop reads. */
   requestId?: string;
+  /** Opt into local passage embeddings for this search. */
+  semantic?: boolean;
   query: string;
   filters: ProjectSearchFilters;
   limit?: number;

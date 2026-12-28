@@ -123,6 +123,9 @@ export function aliasesFromText(value: string): string[] {
  */
 function normalizeFactDraft(fact: WorldEntryFactDraft): WorldEntryFactDraft {
   return {
+    // Ordinary note edits must preserve reviewed evidence and author-owned connections.
+    ...(fact.provenance ? { provenance: fact.provenance } : {}),
+    ...(fact.story_context ? { story_context: fact.story_context } : {}),
     id: fact.id?.trim() || null,
     predicate: fact.predicate.trim(),
     value: fact.value.trim(),

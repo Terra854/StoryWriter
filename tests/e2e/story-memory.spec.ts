@@ -140,6 +140,7 @@ async function memoryWorkspace(
               entry_id: string;
               anchors: unknown[];
               query: string;
+              semantic?: boolean;
             };
           } = {},
         ) => {
@@ -162,6 +163,8 @@ async function memoryWorkspace(
               return [project];
             case 'open_project':
               return project;
+            case 'project_backup_schedule':
+              return { schedule: null, error: null };
             case 'get_workspace_summary':
             case 'save_workspace_open_tabs':
               return workspace;
@@ -271,15 +274,25 @@ async function memoryWorkspace(
             case 'read_world_entry':
               return details();
             case 'search_story_memory': {
+              // A paraphrase has no literal hit. Return a real source quote only after opt-in.
               const results =
-                request?.query === 'quartz'
-                  ? [false, true].map((fact) => ({
-                      anchor: anchor(fact),
-                      reason: fact ? 'Proposed fact' : 'Manuscript body',
-                      score: 1,
-                      snippet: fact ? 'Cargo quartz' : drafts[1].content,
-                    }))
-                  : [];
+                request?.semantic && request.query === 'navigation device'
+                  ? [
+                      {
+                        anchor: anchor(false),
+                        reason: 'Semantic match · cosine 0.61',
+                        score: 610,
+                        snippet: drafts[1].content,
+                      },
+                    ]
+                  : request?.query === 'quartz'
+                    ? [false, true].map((fact) => ({
+                        anchor: anchor(fact),
+                        reason: fact ? 'Proposed fact' : 'Manuscript body',
+                        score: 1,
+                        snippet: fact ? 'Cargo quartz' : drafts[1].content,
+                      }))
+                    : [];
               return {
                 results,
                 total: results.length,
@@ -320,6 +333,29 @@ async function tabTo(page: Page, target: import('@playwright/test').Locator) {
   }
   throw new Error('Target could not be reached by keyboard');
 }
+
+test('choose local meaning search with the keyboard and open the original wording', async ({
+  page,
+}) => {
+  await memoryWorkspace(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await expect(page.locator('.cm-content').first()).toContainText('winter ferry');
+  await page.keyboard.press('Control+Shift+f');
+  await tabTo(page, page.getByLabel('Search project', { exact: true }));
+  await page.keyboard.type('navigation device');
+  await expect(page.getByText('No matching passages.')).toBeVisible();
+  const meaning = page.getByRole('button', { name: 'Similar meaning' });
+  await tabTo(page, meaning);
+  await page.keyboard.press('Enter');
+  await expect(meaning).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText(/Semantic match/)).toBeVisible();
+  await tabTo(page, page.getByRole('button', { name: /Manuscript Opening Second/ }));
+  await page.keyboard.press('Enter');
+  await expect
+    .poll(() => page.evaluate(() => window.getSelection()?.toString()))
+    .toBe('quartz compass');
+});
 
 test('follow a passage across stories, inspect and accept its proposed fact with the keyboard', async ({
   page,
@@ -411,6 +447,41 @@ test('review a scene reorder and adopt only the confirmed result', async ({ page
   await expect(page.getByText('Scene change saved.')).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).press('Enter');
   await expect(editor.locator('.cm-line').first()).toHaveText('The crossing.');
+});
+
+/** Use actual pointer capture, hit testing and Escape. No native move may run without Apply. */
+test('drag a scene to review its new position before saving', async ({ page }) => {
+  await memoryWorkspace(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  const firstLine = page.locator('.cm-content .cm-line').first();
+  await expect(firstLine).toHaveText('The winter ferry.');
+  await page.getByRole('button', { name: 'Story outline', exact: true }).press('Enter');
+  const dialog = page.getByRole('dialog');
+  const grip = dialog.locator('.scene-grip').nth(1);
+  const first = dialog.locator('.scene-row').first();
+  for (const action of ['escape', 'cancel', 'apply']) {
+    await grip.hover();
+    const bounds = (await first.boundingBox())!;
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 50, bounds.y + 4, { steps: 6 });
+    await expect(first).toHaveAttribute('data-scene-drop', 'before');
+    if (action === 'escape') {
+      await page.keyboard.press('Escape');
+      await page.mouse.up();
+      await expect(grip).toBeVisible();
+      await expect(first).not.toHaveAttribute('data-scene-drop');
+      continue;
+    }
+    await page.mouse.up();
+    await expect(dialog.getByText('Review scene change')).toBeVisible();
+    await expect(firstLine).toHaveText('The winter ferry.');
+    await dialog
+      .getByRole('button', { name: action === 'cancel' ? 'Cancel' : 'Apply change' })
+      .click();
+  }
+  await expect(dialog.getByText('Scene change saved.')).toBeVisible();
+  await expect(firstLine).toHaveText('The crossing.');
 });
 
 /** Keep machine timing out of the smoke suite. Duplicate the audit's frame proxy with
@@ -531,6 +602,28 @@ test('keyboard File workflows isolate private choices and restore focus', async 
     await expect(dialog).toHaveCount(0);
     await expect(menu).toBeFocused();
   }
+});
+
+/** The daily schedule can be inspected on a small screen without authorizing any copies. */
+test('review daily backups by keyboard without choosing a destination', async ({ page }) => {
+  await memoryWorkspace(page);
+  await page.setViewportSize({ width: 760, height: 560 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await expect(page.locator('.cm-content').first()).toContainText('winter ferry');
+  const menu = page.getByRole('menuitem', { name: 'File', exact: true });
+  await menu.press('Enter');
+  await page.locator('.mbar-item').filter({ hasText: 'Back up or restore' }).press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Back up this project' });
+  await dialog.getByText('Daily backups · Off').press('Enter');
+  const enable = dialog.getByRole('button', { name: /Enable daily backups/ });
+  await expect(enable).toBeVisible();
+  await expect(enable).toBeDisabled();
+  await expect(dialog.getByText(/Overdue copies run/)).toBeVisible();
+  expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(menu).toBeFocused();
 });
 
 /** Exercise native keyboard focus and raw activation on the last bounded outline page. */

@@ -23,8 +23,39 @@ does not automatically switch destinations after a failure.
 The reference setup uses [llama.cpp b13721](https://github.com/ggml-org/llama.cpp/releases/tag/b13721)
 and [Gemma 4 12B QAT Q4_0](https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/tree/29d097773436b69ff9feafd636ab4cf873786537).
 Download the server for your hardware and verify the model file against its publisher's
-checksum. On Windows, set `$weights` to the absolute path of the GGUF file. Run this
-from the server directory if you have chosen the loopback address below.
+checksum. On Windows, set `$weights` to the absolute path of the GGUF file and
+`$server` to the absolute path of your trusted `llama-server.exe`.
+
+### Start and stop from the repository
+
+With Node.js installed, run these commands from the repository root. The first
+checks local paths, the GGUF header and launch options without running the server or contacting
+any endpoint. The second starts one local server when you explicitly request it.
+
+```powershell
+node scripts/local-model.mjs check --server "$server" --weights "$weights"
+node scripts/local-model.mjs start --server "$server" --weights "$weights"
+```
+
+Wait for **Ready** and keep the terminal open. Press **Ctrl+C** in that terminal
+to stop the server it launched. The launcher refuses an occupied port and leaves
+existing servers alone. It checks the model path, alias, slot count and context
+through loopback metadata only. It sends no prompts or API keys, downloads no
+weights and leaves StoryWriter settings unchanged. If loading fails or takes
+longer than three minutes, the launcher stops its child. Use the manual command
+below to inspect startup diagnostics.
+
+For a different local profile, supply matching `--port`, `--alias` and `--context`
+options to both commands. The host stays fixed at `127.0.0.1`. The default flags
+are for the reference Gemma setup. For an additional identity check, append
+`--manifest "$manifest"` with the [trusted operator manifest](stress-harness.md#confirm-a-reference-run).
+This checks the selected file's SHA-256 and configuration before launch and
+compares the server build when it becomes ready. Without this file the launcher
+does not verify the model checksum. Keep the manifest and weights outside the repository.
+
+### Start manually
+
+From the server directory, use the following command for the reference setup.
 
 ```powershell
 .\llama-server.exe -m $weights --host 127.0.0.1 --port 8080 --alias storywriter-gemma4-12b `

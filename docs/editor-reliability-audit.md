@@ -4,6 +4,14 @@ Reviewed StoryWriter at `08660d8` on 2026-12-27. The original findings and line 
 
 ## Implementation and verification follow-up
 
+### Reviewed manuscript conflict merges
+
+**Compare with disk** can offer a **Merged preview** for an unlinked manuscript when the author and another editor changed separate line ranges against one saved version. The comparison preserves whitespace, Unicode and original line endings. Each side contributes one contiguous span, so multiple local edits around a disk change can require manual reconciliation. Repeated lines with ambiguous boundaries, overlapping edits, title changes, world entries, linked text and missing versions keep the comparison and separate-copy workflow.
+
+**Open merged draft** rechecks the project identity, story and chapter, current tab, disk version and reviewed text. The editor starts a fresh undo history with the merged draft still dirty. The next save checks against the reviewed external version. Recovery protects the merged generation separately. The [merge tests](../src/features/editor/conflict-merge.test.ts) cover line boundaries and exclusions. [Application tests](../src/App.test.tsx) exercise guarded save, stale previews and project replacement.
+
+### Original release checks
+
 The five blocker scenarios were repeated on Windows with a rebuilt Tauri debug executable and production frontend assets. The desktop tests used isolated WebView and application storage, synthetic projects and no live model. Updated instructions are in [Author workflows](author-workflows.md) and [Project format](project-format.md).
 
 | Original risk | Observed result after implementation |

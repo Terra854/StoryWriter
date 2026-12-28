@@ -2,6 +2,8 @@
 // can be rebuilt when content changes.
 pub mod index;
 pub mod retrieval;
+/// Optional local passage encoder. Only explicit meaning-based searches load weights.
+pub(crate) mod semantic;
 mod cache;
 pub mod memory;
 

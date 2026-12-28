@@ -5,6 +5,7 @@
 import { invokeCommand } from '../../shared/api/tauriClient';
 
 import type {
+  FactStoryContext,
   SaveWorldEntryInput,
   WorldEntryDetails,
   WorldEntryDraft,
@@ -36,6 +37,12 @@ export function reviewWorldFact(
   version: string,
   decision:
     | { action: 'accept' | 'reject'; fact_id: string }
+    | {
+        action: 'context';
+        fact_id: string;
+        story_context: FactStoryContext;
+        cause_versions: Record<string, string>;
+      }
     | {
         action: 'propose';
         predicate: string;

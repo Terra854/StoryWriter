@@ -266,6 +266,40 @@ async fn qualified_disclosure_checks(root: &std::path::Path) {
         capture_scoped_send(projected, &key, "points east").await;
     })
     .await;
+    // Simulate an unavailable model in routine tests, even on machines with a real install.
+    // A separate opt-in run can exercise the same disclosure boundary with actual weights.
+    let semantic = json!({"mode":"selected","source_keys":[key],"excluded_sources":[excluded],
+        "semantic":true});
+    let mut paraphrase = input.clone();
+    paraphrase["question"] = json!("automobile");
+    paraphrase["loaded_context_documents"] = json!([
+        {"story_id":other.story.id,"document_id":"chapter-1","title":"Earlier",
+            "content":"The car sped down the highway.","word_count":6,"scene_count":1},
+        {"story_id":denied.story.id,"document_id":"chapter-1","title":"FORBIDDEN_TITLE",
+            "content":"FORBIDDEN automobile","word_count":2,"scene_count":1}
+    ]);
+    if std::env::var("STORYWRITER_TEST_SEMANTIC_MODEL").as_deref() == Ok("1") {
+        let ranked = preview(semantic, &paraphrase).unwrap();
+        assert_eq!(ranked["blockers"], json!([]));
+        assert_eq!(ranked["evidence"].as_array().unwrap().len(), 1);
+        assert!(ranked["evidence"][0]["reason"].as_str().unwrap().contains("Semantic match"));
+        let (bound, projected) =
+            authorize("main", "chat", paraphrase, Some(token(&ranked))).unwrap();
+        assert!(!projected.to_string().contains("FORBIDDEN"));
+        within(bound, capture_scoped_send(projected, &key, "car sped")).await;
+    } else {
+        let variable = "STORYWRITER_SEMANTIC_MODEL_DIR";
+        let before = std::env::var_os(variable);
+        std::env::set_var(variable, root.join("missing-weights"));
+        let unavailable = preview(semantic, &paraphrase).unwrap();
+        assert!(unavailable["blockers"].to_string().contains("Meaning search"));
+        assert!(authorize("main", "chat", paraphrase, Some(token(&unavailable))).is_err());
+        if let Some(value) = before {
+            std::env::set_var(variable, value);
+        } else {
+            std::env::remove_var(variable);
+        }
+    }
     // A small selection in a long draft must not substitute the whole chapter for
     // the disclosure estimate, or lose the permitted supporting excerpt at rendering.
     let lead = format!("FORBIDDEN_DISTANT {} Near the pier 🌊 ", "風🌊".repeat(7000));
@@ -398,6 +432,35 @@ async fn scene_disclosure_checks(root: &std::path::Path) {
     assert!(!unknown["blockers"].as_array().unwrap().is_empty());
     let research = preview(json!({"mode":"research"}));
     assert_eq!(research["evidence"].as_array().unwrap().len(), 2);
+    // The same dated fact becomes eligible only for its named reader at the learned year.
+    // An annotation-only edit must invalidate a prepared send even if the quote is unchanged.
+    let original = std::fs::read_to_string(&path).unwrap();
+    let restrict = |year| {
+        let mut fact: serde_json::Value =
+            serde_json::from_str(&claim("CurrentCargo", "accepted", 1)).unwrap();
+        fact["story_context"] = json!({"known_by":[{"entry_id":entry.id,"learned_year":year}]});
+        std::fs::write(&path, fact.to_string()).unwrap();
+    };
+    restrict(5);
+    for denied in [
+        scene.clone(),
+        json!({"mode":"scene","cutoff":4,"viewpoint_id":entry.id}),
+        json!({"mode":"scene","cutoff":5}),
+    ] {
+        let hidden = preview(denied);
+        assert!(!hidden["blockers"].as_array().unwrap().is_empty());
+        assert!(!hidden.to_string().contains("CurrentCargo"));
+    }
+    let known = preview(json!({"mode":"scene","cutoff":5,"viewpoint_id":entry.id}));
+    assert_eq!(known["evidence"][0]["anchor"]["field"], "CurrentCargo");
+    assert!(known["evidence"][0]["reason"].as_str().unwrap().contains("learned"));
+    assert!(!known["evidence"].to_string().contains("known_by"));
+    restrict(4);
+    assert_eq!(
+        authorize("main", "chat", input.clone(), Some(token(&known))).err().as_deref(),
+        Some("stale_source")
+    );
+    std::fs::write(&path, original).unwrap();
     let prior = preview(scene);
     std::fs::write(&path, claim("CurrentCargo", "accepted", 2)).unwrap();
     assert_eq!(

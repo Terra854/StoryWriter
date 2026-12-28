@@ -476,12 +476,13 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [loadAppModelProfiles]);
 
-  // Recovery never writes over a changed draft. A reload adopts the reviewed disk baseline.
+  // A merge keeps the reviewed disk baseline separate from the new unsaved text.
   const adoptDraft = useCallback(
-    (current: OpenDocumentTab, draft: EditorDraft, reload: boolean) => {
+    (current: OpenDocumentTab, draft: EditorDraft, reload: boolean, baseline?: EditorDraft) => {
+      const saved = reload ? draft : baseline;
       // Restore is a review action. Leave the recovered generation unsaved until save or another edit.
       if (!reload) restoredGeneration.current.set(current.id, current.generation + 1);
-      else setLaunchError(null);
+      if (saved) setLaunchError(null);
       setOpenDocumentTabs((tabs) =>
         tabs.map((tab) =>
           tab !== current
@@ -498,14 +499,14 @@ function App() {
                 wordCount: countWords(draft.content),
                 sceneCount: countScenes(draft.content),
                 diskVersion: draft.diskVersion ?? tab.diskVersion,
-                ...(reload
+                ...(saved
                   ? {
-                      savedContent: draft.content,
-                      savedTitle: draft.title,
+                      savedContent: saved.content,
+                      savedTitle: saved.title,
                       historyUndoDepth: 0,
                       savedUndoDepth: 0,
                       reloadEpoch: (tab.reloadEpoch ?? 0) + 1,
-                      entityLinks: draft.entityLinks,
+                      entityLinks: saved.entityLinks,
                     }
                   : {}),
               },

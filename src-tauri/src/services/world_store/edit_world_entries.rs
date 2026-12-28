@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::fact_policy::{classify_facts, validate_fact};
+use super::fact_context::FactGraph;
+use super::fact_policy::{classify_project_facts, validate_fact};
 use crate::models::revision::{Revision, WorldRevisionSnapshot};
 use crate::models::world_entry::WorldEntry;
 use crate::models::world_fact::WorldFact;
@@ -61,7 +62,7 @@ pub fn read_world_entry(
     let current = snapshot(root, &request.entry_id)?;
 
     Ok(WorldEntryDetailsResponse {
-        assessments: classify_facts(&current.facts, None),
+        assessments: classify_project_facts(root, &current.facts, None),
         entry: current.entry,
         notes: current.notes,
         facts: current.facts,
@@ -140,7 +141,19 @@ pub fn update_world_entry_with_revision(
                 if old.status == "proposed" && fact.status != "proposed" {
                     return Err("Review this proposal before changing its authority.".into());
                 }
+                // Generic forms and AI proposals do not own author-reviewed knowledge.
+                // Never silently transplant these links onto a replacement assertion.
+                if old.extra.contains_key("story_context") && old != fact {
+                    return Err(
+                        "Clear the reviewed story context before changing this fact.".into()
+                    );
+                }
             }
+        }
+        if current.facts.iter().any(|old| {
+            old.extra.contains_key("story_context") && !facts.iter().any(|item| item.id == old.id)
+        }) {
+            return Err("Clear the reviewed story context before removing this fact.".into());
         }
         serialize_facts(&facts)?
     };
@@ -210,7 +223,7 @@ fn publish_entry(
             disk_version: version,
             entry,
             notes,
-            assessments: classify_facts(&facts, None),
+            assessments: classify_project_facts(root, &facts, None),
             facts,
             workspace: project_lifecycle::read_workspace(root)?,
         },
@@ -247,6 +260,51 @@ fn verify_provenance(
     Ok(())
 }
 
+/// Update only the selected annotation. The write lock also covers the linked versions
+/// shown in the cause picker, including when a current dependency has been replaced.
+fn annotate_fact(
+    root: &Path,
+    request: &ReviewWorldFactRequest,
+    facts: &mut [WorldFact],
+) -> Result<(), String> {
+    let id = request.fact_id.as_deref().ok_or("Select an approved fact.")?;
+    let mut matches = facts.iter_mut().filter(|f| f.id == id);
+    let fact = matches.next().ok_or("Fact no longer exists.")?;
+    if matches.next().is_some()
+        || fact.entry_id != request.entry_id
+        || !matches!(fact.status.as_str(), "accepted" | "canon")
+    {
+        return Err("Select a unique author-approved fact.".into());
+    }
+    let context = request.story_context.as_ref().ok_or("Review the fact context first.")?;
+    // A newer, unknown schema cannot be silently overwritten by an older client.
+    if let Some(previous) = fact.extra.get("story_context") {
+        serde_json::from_value::<crate::models::world_fact::StoryContext>(previous.clone())
+            .map_err(|_| "Unrecognized story context. Check the saved record before editing.")?;
+    }
+    if context == &Default::default() {
+        fact.extra.remove("story_context");
+        return Ok(());
+    }
+    fact.extra
+        .insert("story_context".into(), serde_json::to_value(context).map_err(|e| e.to_string())?);
+    validate_fact(fact)?;
+    // Check bounded links and ownership before opening the complete cause snapshots.
+    FactGraph::new(root).verify(fact)?;
+    let mut visited = HashSet::new();
+    for cause in &context.caused_by {
+        if cause.entry_id == fact.entry_id || !visited.insert(&cause.entry_id) {
+            continue;
+        }
+        let version = request
+            .cause_versions
+            .get(&cause.entry_id)
+            .ok_or("Review the external cause before saving this context.")?;
+        check_version(Some(version), &snapshot(root, &cause.entry_id)?.version)?;
+    }
+    Ok(())
+}
+
 /// Persist a provisional claim or one decision. Decisions never trust a replacement supplied by the UI.
 pub fn review_world_fact(
     request: ReviewWorldFactRequest,
@@ -267,7 +325,16 @@ pub fn review_world_fact_with_drafts(
         return Err("World entry belongs to a different project.".into());
     }
     let mut facts = current.facts.clone();
+    if request.action != "context"
+        && (request.story_context.is_some() || !request.cause_versions.is_empty())
+    {
+        return Err("Review story context separately after accepting the fact.".into());
+    }
     let summary = match request.action.as_str() {
+        "context" => {
+            annotate_fact(root, &request, &mut facts)?;
+            "Reviewed fact knowledge, relationships and causes"
+        }
         "propose" => {
             verify_provenance(&request.project_path, request.provenance.as_ref(), drafts)?;
             let proposal = WorldFact {
@@ -308,6 +375,9 @@ pub fn review_world_fact_with_drafts(
             }
             validate_fact(fact)?;
             if request.action == "accept" {
+                if fact.extra.contains_key("story_context") {
+                    return Err("Recreate this proposal without preassigned story context.".into());
+                }
                 required_text(&fact.source, "Name the source of this claim before accepting it.")?;
                 verify_provenance(&request.project_path, fact.provenance.as_ref(), drafts)?;
                 fact.status = "accepted".into();

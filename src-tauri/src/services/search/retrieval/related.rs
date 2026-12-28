@@ -1,0 +1,256 @@
+//! Optional offline similarity ranking. Retain coordinates only, never passage vectors or drafts.
+//! Search and AI share source identity, exact quotations, cancellation and score ordering.
+use super::{make_anchor, passage_ranges, passage_start, RankedPassage, RankedSource};
+use crate::services::{ai_harness::operations::checkpoint, search::semantic};
+use std::collections::HashSet;
+
+/// Suppress weak matches in small projects instead of always returning the nearest sentence.
+/// This is cosine similarity, never an estimate of factual certainty.
+const MIN_SIMILARITY: f32 = 0.30;
+
+/// Byte ranges belong to the exact caller-owned snapshot used to compute the embedding.
+pub(in crate::services::search) struct Candidate {
+    pub(in crate::services::search) index: usize,
+    start: usize,
+    end: usize,
+    similarity: f32,
+}
+
+impl Candidate {
+    /// Compute a full-field fingerprint and UTF-16 coordinates only for visible evidence.
+    pub(in crate::services::search) fn passage(
+        &self,
+        sources: &[RankedSource],
+    ) -> Result<RankedPassage, String> {
+        let field = &sources[self.index];
+        let start = field.text[..self.start].encode_utf16().count();
+        let end = start + field.text[self.start..self.end].encode_utf16().count();
+        let anchor = make_anchor(
+            field.source.clone(),
+            &field.field,
+            &field.title,
+            field.story_name.clone(),
+            &field.text,
+            start,
+            end,
+        )
+        .ok_or("invalid_semantic_passage")?;
+        Ok(RankedPassage {
+            anchor,
+            score: (self.similarity * 1000.0).round() as i32,
+            reason: format!("Semantic match · cosine {:.2}", self.similarity),
+        })
+    }
+}
+
+/// Compute scores only on already authorized text. The encoder is injectable so automated
+/// tests can verify projection and ranking without any installed weights or live endpoint.
+pub(in crate::services::search) fn semantic_candidates(
+    sources: &[RankedSource],
+    query: &str,
+    current_story: Option<&str>,
+    max_bytes: usize,
+    encode: &dyn Fn(&str) -> Vec<f32>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<Candidate>, String> {
+    check()?;
+    if query.trim().is_empty() || max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let intent = encode(query.trim());
+    check()?;
+    if intent.is_empty() || !intent.iter().all(|v| v.is_finite()) {
+        return Err(
+            "The local model could not represent this query. Try other words or literal search."
+                .into(),
+        );
+    }
+    let mut candidates = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        check()?;
+        // Splitting a typed claim could detach a value from its predicate and validity.
+        let ranges = if source.source.kind == "world_fact" {
+            vec![(0, source.text.len())]
+        } else {
+            passage_ranges(&source.text)
+        };
+        for (i, &(_, end)) in ranges.iter().enumerate() {
+            check()?;
+            let start = passage_start(source, &ranges, i);
+            if end == start || end - start > max_bytes {
+                continue;
+            }
+            let embedding = encode(&source.text[start..end]);
+            if embedding.is_empty() {
+                continue;
+            }
+            if embedding.len() != intent.len() {
+                return Err(
+                    "Inconsistent local embedding dimensions. Check the installed model.".into()
+                );
+            }
+            // Both vectors are L2 normalized by the encoder. Round-off can put the
+            // dot product slightly above one even for two identical inputs.
+            let similarity = intent.iter().zip(embedding).map(|(a, b)| a * b).sum::<f32>();
+            if similarity.is_finite() && similarity >= MIN_SIMILARITY {
+                candidates.push(Candidate { index, start, end, similarity: similarity.min(1.0) });
+            }
+        }
+    }
+    check()?;
+    let same_story =
+        |s: &RankedSource| current_story.is_some() && current_story == s.source.story_id.as_deref();
+    candidates.sort_unstable_by(|a, b| {
+        let (left, right) = (&sources[a.index], &sources[b.index]);
+        b.similarity
+            .total_cmp(&a.similarity)
+            .then_with(|| same_story(right).cmp(&same_story(left)))
+            .then_with(|| left.source.cmp(&right.source))
+            .then_with(|| left.field.cmp(&right.field))
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.end.cmp(&b.end))
+    });
+    check()?;
+    Ok(candidates)
+}
+
+/// Opt-in AI evidence. Keep one whole passage per field, fit the actual UTF-8 budget,
+/// and propagate missing weights and cancellation instead of silently changing modes.
+pub fn rank_semantic_passages(
+    sources: &[RankedSource],
+    query: &str,
+    current_story: Option<&str>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<Vec<RankedPassage>, String> {
+    checkpoint()?;
+    if limit == 0 || max_bytes == 0 || query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = semantic::load()?;
+    rank_with(sources, query, current_story, limit, max_bytes, &|s| model.encode(s))
+}
+
+/// AI approvals carry a field-level source identity. Search can display multiple hits
+/// within one field, while an AI prompt can spend its budget on that field only once.
+fn rank_with(
+    sources: &[RankedSource],
+    query: &str,
+    current_story: Option<&str>,
+    limit: usize,
+    max_bytes: usize,
+    encode: &dyn Fn(&str) -> Vec<f32>,
+) -> Result<Vec<RankedPassage>, String> {
+    let candidates =
+        semantic_candidates(sources, query, current_story, max_bytes, encode, &checkpoint)?;
+    let mut used = HashSet::new();
+    let mut results = Vec::new();
+    let mut remaining = max_bytes;
+    for candidate in candidates {
+        checkpoint()?;
+        if results.len() >= limit || remaining == 0 {
+            break;
+        }
+        let source = &sources[candidate.index];
+        let bytes = candidate.end - candidate.start;
+        if bytes <= remaining && used.insert((&source.source, &source.field)) {
+            results.push(candidate.passage(sources)?);
+            remaining -= bytes;
+        }
+    }
+    checkpoint()?;
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::story_memory::SourceKey;
+
+    /// Use identical chapter IDs to check that ownership survives ranking and selection.
+    fn chapter(story: &str, text: &str) -> RankedSource {
+        RankedSource {
+            source: SourceKey {
+                project_id: "project".into(),
+                kind: "manuscript".into(),
+                story_id: Some(story.into()),
+                document_id: "opening".into(),
+            },
+            field: "body".into(),
+            title: "Opening".into(),
+            text: text.into(),
+            story_name: Some(story.into()),
+            aliases: Vec::new(),
+        }
+    }
+
+    /// Ties prefer the active story. Repeated hits cannot displace another authorized field.
+    #[test]
+    fn semantic_ai_selection_honors_source_and_utf8_budgets() {
+        let sources = [chapter("a", "🚲 Bike. A car."), chapter("z", "🚲 Bike. A van.")];
+        let score = |text: &str| {
+            if text.contains("Bike") || text == "bicycle" {
+                vec![1.0, 0.0]
+            } else {
+                vec![0.8, 0.6]
+            }
+        };
+        let ranked = rank_with(&sources, "bicycle", Some("z"), 5, 200, &score).unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].anchor.source.story_id.as_deref(), Some("z"));
+        assert_eq!(ranked[1].anchor.source.story_id.as_deref(), Some("a"));
+        let budget = "🚲 Bike.".len() + "A car.".len();
+        let tight = rank_with(&sources, "bicycle", Some("z"), 5, budget, &score).unwrap();
+        assert_eq!(tight[0].anchor.quote, "🚲 Bike.");
+        assert_eq!(tight[1].anchor.quote, "A car.");
+        assert_eq!(tight.iter().map(|s| s.anchor.quote.len()).sum::<usize>(), budget);
+        assert!(rank_with(&sources, "bicycle", None, 5, 4, &score).unwrap().is_empty());
+        assert_eq!(rank_with(&sources, "bicycle", None, 1, 200, &score).unwrap().len(), 1);
+    }
+
+    /// Optional operator check only. The normal suite never loads locally installed weights.
+    #[test]
+    #[ignore = "requires an explicitly installed local semantic model"]
+    fn installed_semantic_model_retrieves_paraphrase() {
+        use crate::{
+            models::search_result::{StoryMemoryRequest, ValidateStoryEvidenceRequest},
+            services::{
+                project_store::project_lifecycle::{create_project, save_document},
+                search::memory::{search_story_memory, validate_story_evidence},
+            },
+        };
+        let sources =
+            [chapter("negative", "Fresh carrots and onions."), chapter("positive", "A car.")];
+        let results = rank_semantic_passages(&sources, "automobile", None, 2, 1024).unwrap();
+        for result in &results {
+            eprintln!("{}: {}", result.anchor.quote, result.reason);
+        }
+        assert_eq!(results.first().map(|p| p.anchor.quote.as_str()), Some("A car."));
+
+        // Exercise the desktop request contract and the same navigation revalidation as Find.
+        let parent = tempfile::tempdir().unwrap();
+        let project = create_project(parent.path(), "Passage review").unwrap();
+        let text =
+            "🌊 The tide rose.\r\nThe car sped down the highway.\r\nFresh carrots and onions.";
+        save_document(&project.path, "story-main", "chapter-1", text).unwrap();
+        let mut request: StoryMemoryRequest = serde_json::from_value(serde_json::json!({
+            "project_path": project.path, "query": "automobile", "semantic": true,
+            "filters": {"storyIds": ["story-main"]}
+        }))
+        .unwrap();
+        let response = search_story_memory(request.clone()).unwrap();
+        let top = response.results.first().expect("a related passage");
+        eprintln!("On-disk passage {}: {}", top.anchor.quote, top.reason);
+        assert_eq!(top.anchor.quote, "The car sped down the highway.");
+        assert_eq!(top.anchor.start, "🌊 The tide rose.\r\n".encode_utf16().count());
+        let validation = validate_story_evidence(ValidateStoryEvidenceRequest {
+            project_path: project.path,
+            anchors: vec![top.anchor.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(validation.results[0].status, "current");
+        request.semantic = false;
+        assert_eq!(search_story_memory(request).unwrap().total, 0);
+    }
+}

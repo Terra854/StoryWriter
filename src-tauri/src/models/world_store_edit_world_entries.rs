@@ -22,6 +22,11 @@ pub struct ReviewWorldFactRequest {
     pub expected_disk_version: String,
     pub action: String,
     pub fact_id: Option<String>,
+    /// Only an explicit author context action can change these annotations.
+    pub story_context: Option<super::world_fact::StoryContext>,
+    /// Reviewed disk versions for directly selected causes in other entries.
+    #[serde(default)]
+    pub cause_versions: std::collections::BTreeMap<String, String>,
     pub predicate: Option<String>,
     pub value: Option<String>,
     pub source: Option<String>,

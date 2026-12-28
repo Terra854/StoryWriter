@@ -1,11 +1,15 @@
-//! Pure lexical retrieval over a caller-authorized snapshot. No provider, global corpus, or hidden history.
+//! Offline retrieval over a caller-authorized snapshot. No provider, global corpus, or hidden history.
+mod related;
 use crate::models::{
+    context_automatic_suggestions::AutomaticContextSuggestion,
     story_memory::{make_anchor, EvidenceAnchor, SourceKey},
     world_entry::WorldEntry,
 };
 use crate::services::context::automatic_suggestions_projection::project_automatic_context_entries;
 use crate::services::project_store::path_safety::join_project_path;
 pub use crate::services::world_store::fact_policy::fact_text;
+pub use related::rank_semantic_passages;
+pub(super) use related::semantic_candidates;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
@@ -194,11 +198,15 @@ fn clues(text: &str) -> BTreeSet<&str> {
 
 /// Resolve a record and all its typed fact fields as one named owner. The shared resolver
 /// applies whole-word boundaries, longest label precedence and collision handling.
-fn named_world_owners(sources: &[RankedSource], query: &str) -> HashSet<String> {
+fn world_mentions<'a>(
+    sources: impl IntoIterator<Item = &'a RankedSource>,
+    query: &str,
+) -> Vec<AutomaticContextSuggestion> {
     let mut entries = vec![];
     let mut seen = HashSet::new();
-    for source in
-        sources.iter().filter(|s| matches!(s.source.kind.as_str(), "world_entry" | "world_fact"))
+    for source in sources
+        .into_iter()
+        .filter(|s| matches!(s.source.kind.as_str(), "world_entry" | "world_fact"))
     {
         if !source
             .aliases
@@ -222,9 +230,89 @@ fn named_world_owners(sources: &[RankedSource], query: &str) -> HashSet<String> 
         });
     }
     project_automatic_context_entries(&entries, "", "", query, &HashSet::new(), &HashSet::new())
-        .into_iter()
-        .map(|s| s.candidate.id)
-        .collect()
+}
+
+/// Query labels are resolved against only the caller's approved catalog. Expand a name
+/// to other author-supplied labels of the same owner, never to guessed synonyms. Long
+/// requests with many named entities fall back to the original lexical ranking.
+fn alternate_labels<'a>(
+    sources: &'a [RankedSource],
+    query: &str,
+    named: &HashSet<String>,
+) -> (BTreeSet<String>, Vec<&'a RankedSource>) {
+    let mut labels = BTreeSet::new();
+    if named.is_empty() {
+        return (labels, Vec::new());
+    }
+    for record in sources {
+        if record.source.project_id != sources[0].source.project_id {
+            // Do not use one project's alias dictionary to infer a match in another.
+            return Default::default();
+        }
+        if !matches!(record.source.kind.as_str(), "world_entry" | "world_fact")
+            || !named.contains(&record.source.document_id)
+        {
+            continue;
+        }
+        for raw in std::iter::once(&record.title).chain(&record.aliases) {
+            let label = fold(raw.trim());
+            if label.len() <= 128
+                && label.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+                && !query.contains(&label)
+            {
+                labels.insert(label);
+                if labels.len() > 24 {
+                    return Default::default();
+                }
+            }
+        }
+    }
+    if labels.is_empty() {
+        return Default::default();
+    }
+    // Ordinary whole-word competitors share at least one word. Keep all possible rivals
+    // for punctuation-edged names, where even a non-word overlap could change ownership.
+    let punctuation_edge = labels.iter().any(|label| {
+        !label.starts_with(char::is_alphanumeric) || !label.ends_with(char::is_alphanumeric)
+    });
+    let words: HashSet<_> = labels
+        .iter()
+        .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let competitors = sources
+        .iter()
+        .filter(|s| matches!(s.source.kind.as_str(), "world_entry" | "world_fact"))
+        .filter(|s| {
+            punctuation_edge
+                || std::iter::once(&s.title).chain(&s.aliases).any(|label| {
+                    fold(label)
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| words.contains(word))
+                })
+        })
+        .collect();
+    (labels, competitors)
+}
+
+/// Keep a dependent sentence with its preceding assertion, but never cross a paragraph.
+/// Both lexical and optional semantic ranking charge the entire quote to the budget.
+fn passage_start(source: &RankedSource, ranges: &[(usize, usize)], i: usize) -> usize {
+    let (start, end) = ranges[i];
+    if i > 0 && source.source.kind == "world_entry" && source.field == "body" {
+        let (previous, boundary) = ranges[i - 1];
+        if !source.text[boundary..start].contains(['\n', '\r'])
+            && source.text[start..end].split_whitespace().next().is_some_and(|word| {
+                matches!(
+                    fold(word).as_str(),
+                    "this" | "these" | "that" | "those" | "it" | "its" | "they" | "their" | "such"
+                )
+            })
+        {
+            return previous;
+        }
+    }
+    start
 }
 
 /// Rank authorized excerpts by literal phrase, distinct words, then unambiguous labels.
@@ -241,7 +329,8 @@ pub fn rank_passages(
         return vec![];
     }
     let terms = clues(&query);
-    let named_world = named_world_owners(sources, &query);
+    let named_world = world_mentions(sources, &query).into_iter().map(|m| m.candidate.id).collect();
+    let (alternates, competitors) = alternate_labels(sources, &query, &named_world);
     let mut owners: HashMap<String, BTreeSet<&SourceKey>> = HashMap::new();
     for source in sources {
         if matches!(source.source.kind.as_str(), "world_entry" | "world_fact") {
@@ -264,15 +353,26 @@ pub fn rank_passages(
         } else {
             owners.values().any(|set| set.len() == 1 && set.contains(&source.source))
         };
+        let can_expand = source.source.kind == "manuscript" && !alternates.is_empty();
         // Most approved chapters are unrelated. Reject them before allocating sentence indexes.
         if !named {
             let whole = fold(&source.text);
-            if !whole.contains(&query) && !terms.iter().any(|term| whole.contains(*term)) {
+            if !whole.contains(&query)
+                && !terms.iter().any(|term| whole.contains(*term))
+                && !(can_expand && alternates.iter().any(|label| whole.contains(label)))
+            {
                 continue;
             }
         }
         let ranges = passage_ranges(&source.text);
         for (i, &(start, end)) in ranges.iter().enumerate() {
+            // A frequent alias can trigger ownership resolution in many consecutive lines.
+            if can_expand
+                && i % 128 == 0
+                && crate::services::ai_harness::operations::checkpoint().is_err()
+            {
+                return vec![];
+            }
             if end - start > max_bytes {
                 continue;
             }
@@ -284,47 +384,35 @@ pub fn rank_passages(
                 clues(&folded).intersection(&terms).count().min(32) as i32
             };
             let alias = named && i == 0;
-            if !phrase && overlap == 0 && !alias {
+            // Re-resolve the passage against *all* eligible owners. Query uniqueness alone
+            // cannot disambiguate a shared nickname or a longer, competing place name.
+            let alternate = can_expand
+                && !phrase
+                && alternates.iter().any(|label| folded.contains(label))
+                && world_mentions(competitors.iter().copied(), &folded).iter().any(|m| {
+                    named_world.contains(&m.candidate.id)
+                        && m.matched_labels.iter().any(|label| alternates.contains(&fold(label)))
+                });
+            if !phrase && overlap == 0 && !alias && !alternate {
                 continue;
             }
             let same_story =
                 current_story.is_some() && current_story == source.source.story_id.as_deref();
             let score = 1000 * i32::from(phrase)
                 + 20 * overlap
+                + 16 * i32::from(alternate)
                 + 10 * i32::from(same_story)
                 + 15 * i32::from(alias);
             let reason = if phrase {
                 "exact phrase"
+            } else if alternate {
+                "alternate world name or alias"
             } else if overlap > 0 {
                 "matching words"
             } else {
                 "unique source name or alias"
             };
-            // Score the match itself. A reference like "This count includes ..." needs
-            // the preceding assertion from the same note and paragraph. Charge both
-            // sentences to the byte budget and never return just the dependent tail.
-            let mut from = start;
-            if i > 0 && source.source.kind == "world_entry" && source.field == "body" {
-                let (previous, boundary) = ranges[i - 1];
-                if !source.text[boundary..start].contains(['\n', '\r'])
-                    && matches!(
-                        folded.split_whitespace().next(),
-                        Some(
-                            "this"
-                                | "these"
-                                | "that"
-                                | "those"
-                                | "it"
-                                | "its"
-                                | "they"
-                                | "their"
-                                | "such"
-                        )
-                    )
-                {
-                    from = previous;
-                }
-            }
+            let from = passage_start(source, &ranges, i);
             candidates.push((score, source, from, end, reason));
         }
     }

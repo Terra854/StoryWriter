@@ -1,7 +1,7 @@
 //! Source-scoped offline search and revalidation. Every query projects only the selected owners.
 use super::{
     cache::{PassageCache, Projection},
-    retrieval::{fold, matches_folded, read_owned_text},
+    retrieval::{fold, matches_folded, read_owned_text, semantic_candidates, RankedSource},
 };
 use crate::models::{
     search_result::*,
@@ -209,9 +209,11 @@ fn collect(
                     continue;
                 }
             };
-            for (fact, state) in
-                facts.iter().zip(fact_policy::classify_facts(&facts, request.temporal.as_ref()))
-            {
+            for (fact, state) in facts.iter().zip(fact_policy::classify_project_facts(
+                root,
+                &facts,
+                request.temporal.as_ref(),
+            )) {
                 check()?;
                 if fact.entry_id != entry.id {
                     coverage.failed.push(format!("{title} (unresolved fact)"));
@@ -329,6 +331,11 @@ pub(crate) fn search_with_check(
     request: StoryMemoryRequest,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<StoryMemoryResponse, String> {
+    if request.semantic && !request.query.trim().is_empty() {
+        check()?;
+        let model = super::semantic::load()?;
+        return semantic_search(&request, check, &|s| model.encode(s));
+    }
     let query = fold(request.query.trim());
     let page = request.page.max(1);
     let size = if request.page_size == 0 { 50 } else { request.page_size.min(200) };
@@ -417,6 +424,70 @@ pub(crate) fn search_with_check(
                 && request.temporal.as_ref().is_none_or(|p| p.mode == "research"),
         );
     }
+    Ok(StoryMemoryResponse {
+        returned: results.len(),
+        results,
+        total,
+        page,
+        page_size: size,
+        coverage,
+    })
+}
+
+/// Collect exactly the same authorized fields and draft overlays as literal Find. Numeric
+/// ranks and original byte ranges survive the scan, while text vectors remain transient.
+pub(super) fn semantic_search(
+    request: &StoryMemoryRequest,
+    check: &dyn Fn() -> Result<(), String>,
+    encode: &dyn Fn(&str) -> Vec<f32>,
+) -> Result<StoryMemoryResponse, String> {
+    check()?;
+    let (fields, coverage) = collect(request, false, check)?;
+    let page = request.page.max(1);
+    let size = if request.page_size == 0 { 50 } else { request.page_size.min(200) };
+    let offset = (page - 1).saturating_mul(size);
+    let mut sources = Vec::with_capacity(fields.len());
+    let mut reasons = Vec::with_capacity(fields.len());
+    for field in fields {
+        check()?;
+        // Filters still apply, but internal status strings and repeated category names
+        // are not prose. A fact's field is an arbitrary stable ID, never a metadata key.
+        if field.owner.kind != "world_fact"
+            && matches!(field.field.as_str(), "kind" | "status" | "story" | "category")
+        {
+            continue;
+        }
+        reasons.push(field.reason);
+        sources.push(RankedSource {
+            source: field.owner,
+            field: field.field,
+            title: field.title,
+            story_name: field.story,
+            text: field.text,
+            aliases: Vec::new(),
+        });
+    }
+    let candidates = semantic_candidates(
+        &sources,
+        &request.query,
+        request.current_story_id.as_deref(),
+        usize::MAX,
+        encode,
+        check,
+    )?;
+    let total = candidates.len();
+    let mut results = Vec::with_capacity(size.min(total));
+    for candidate in candidates.iter().skip(offset).take(size) {
+        check()?;
+        let passage = candidate.passage(&sources)?;
+        results.push(StoryMemoryHit {
+            reason: format!("{} · {}", reasons[candidate.index], passage.reason),
+            snippet: passage.anchor.quote.clone(),
+            anchor: passage.anchor,
+            score: passage.score,
+        });
+    }
+    check()?;
     Ok(StoryMemoryResponse {
         returned: results.len(),
         results,

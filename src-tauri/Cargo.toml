@@ -43,6 +43,7 @@ ttf-parser = "0.25"
 rustybuzz = "0.20.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+unicode-normalization = "0.1.26"
 
 # The manual operator verifies multi-gigabyte local weights even in debug builds.
 [profile.dev.package.sha2]

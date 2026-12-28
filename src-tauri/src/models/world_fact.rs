@@ -2,6 +2,43 @@
 // boundary between TypeScript, project files, and backend services.
 use serde::{Deserialize, Serialize};
 
+/// Optional author-reviewed metadata stored under `story_context` on the existing fact record.
+/// Empty knowledge lists preserve the historical, viewpoint-neutral interpretation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StoryContext {
+    #[serde(default)]
+    pub known_by: Vec<FactKnowledge>,
+    #[serde(default)]
+    pub relationships: Vec<FactRelationship>,
+    #[serde(default)]
+    pub caused_by: Vec<FactCause>,
+}
+
+/// A viewpoint gains access at the start of the author-selected story year.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FactKnowledge {
+    pub entry_id: String,
+    pub learned_year: i32,
+}
+
+/// A directed, author-named relationship from the owner of this fact to another entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FactRelationship {
+    pub entry_id: String,
+    pub label: String,
+}
+
+/// Fact IDs are local to their entry, including throughout a chain of causes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct FactCause {
+    pub entry_id: String,
+    pub fact_id: String,
+}
+
 /// Carries World Fact data across the World fact backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorldFact {

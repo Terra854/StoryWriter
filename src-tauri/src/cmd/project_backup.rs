@@ -1,6 +1,6 @@
-//! Desktop boundary for verified, manual copies. Directory scans run off the UI thread.
+//! Desktop boundary for verified manual and scheduled copies. Directory scans run off the UI thread.
 use crate::services::project_store::backup::{
-    create_backup, destination, restore_backup, CopySummary,
+    create_backup, destination, restore_backup, schedule, CopySummary,
 };
 use std::path::{Path, PathBuf};
 
@@ -38,4 +38,22 @@ pub async fn create_project_backup(request: CopyRequest) -> Result<CopySummary, 
 #[tauri::command]
 pub async fn restore_project_backup(request: CopyRequest) -> Result<CopySummary, String> {
     run_copy(request, restore_backup).await
+}
+
+/// Only a live workspace checks for due copies. The native clock determines eligibility.
+#[tauri::command]
+pub async fn project_backup_schedule(
+    app: tauri::AppHandle,
+    request: schedule::Request,
+) -> Result<schedule::Status, String> {
+    use tauri::Manager;
+    let storage = match std::env::var_os("STORYWRITER_APP_DATA_DIR") {
+        Some(path) => PathBuf::from(path),
+        None => app.path().app_local_data_dir().map_err(|_| "Cannot locate local settings.")?,
+    };
+    tauri::async_runtime::spawn_blocking(move || schedule::update(&storage, request))
+        .await
+        .map_err(|_| {
+            "The backup check was interrupted. Check the destination and retry.".to_string()
+        })?
 }

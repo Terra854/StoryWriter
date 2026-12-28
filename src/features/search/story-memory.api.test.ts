@@ -66,6 +66,7 @@ it('keeps blank sibling overlays, independent occurrences and original Unicode c
   });
   const response = await searchProject('project', {
     query: 'Nara',
+    semantic: true,
     filters: emptyProjectSearchFilters(),
     page: 2,
     loadedDocuments: [blank],
@@ -74,6 +75,7 @@ it('keeps blank sibling overlays, independent occurrences and original Unicode c
     request: expect.objectContaining({
       page: 2,
       page_size: 20,
+      semantic: true,
       loaded_documents: [expect.objectContaining({ story_id: 'first', content: '' })],
     }),
   });

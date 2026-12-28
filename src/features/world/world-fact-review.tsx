@@ -1,8 +1,10 @@
 /** Local world knowledge review. A proposal and an author decision are separate guarded writes. */
-import { useEffect, useRef, useState, type ComponentRef, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentRef, type FormEvent } from 'react';
 import type { EvidenceAnchor } from '../search/story-memory.types';
 import { readWorldEntry, reviewWorldFact } from './edit-world-entries.api';
 import type { WorldEntryDetails } from './edit-world-entries.types';
+import { FactConnectionEditor, FactConnectionSummary } from './fact-connections';
+import { entryLabels, readConnections } from './fact-connections.store';
 
 /** The shell owns editor dirty state and source navigation, while this panel owns the loaded review. */
 interface WorldFactReviewProps {
@@ -42,11 +44,29 @@ function FactSession({
   const [notice, setNotice] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [attach, setAttach] = useState(false);
+  const [selection, setSelection] = useState<{ id: string; version: string } | null>(null);
+  const editing = selection && selection.version === details?.disk_version ? selection.id : null;
+  const [assessed, setAssessed] = useState('');
   const target = useRef<HTMLElement | null>(null);
   const sequence = useRef({ version: 0 });
   const mode = scene?.mode;
   const cutoff = scene?.cutoff;
   const viewpoint = scene?.viewpoint_id;
+  const policy = JSON.stringify([mode, cutoff, viewpoint]);
+  const entries = useMemo(
+    () => (details ? entryLabels(details) : new Map<string, string>()),
+    [details],
+  );
+  const ambiguous = useMemo(() => {
+    const seen = new Set<string>();
+    const repeated = new Set<string>();
+    for (const fact of details?.facts ?? []) {
+      if (!fact.id) continue;
+      if (seen.has(fact.id)) repeated.add(fact.id);
+      seen.add(fact.id);
+    }
+    return repeated;
+  }, [details]);
   const form = useRef<ComponentRef<'form'>>(null);
 
   useEffect(() => {
@@ -61,6 +81,7 @@ function FactSession({
         if (current !== token.version) return;
         if (record.entry.id !== entryId) throw new Error('The selected world entry changed.');
         setDetails(record);
+        setAssessed(policy);
         setError('');
         setBusy(false);
       })
@@ -73,7 +94,7 @@ function FactSession({
     return () => {
       token.version++;
     };
-  }, [projectPath, entryId, diskVersion, refresh, mode, cutoff, viewpoint]);
+  }, [projectPath, entryId, diskVersion, refresh, mode, cutoff, viewpoint, policy]);
 
   const anchor =
     focusAnchor?.source.kind === 'world_fact' && focusAnchor.source.document_id === entryId
@@ -95,9 +116,11 @@ function FactSession({
     wording.slice(anchor.end).startsWith(anchor.after),
   );
   const stale = Boolean(diskVersion && details && diskVersion !== details.disk_version);
-  const disabled = busy || dirty || stale || !details?.disk_version || Boolean(error);
+  const disabled =
+    busy || dirty || stale || !details?.disk_version || Boolean(error) || policy !== assessed;
   const mutate = async (decision: Parameters<typeof reviewWorldFact>[3]) => {
     if (disabled || !details?.disk_version) return;
+    if (editing && (decision.action !== 'context' || decision.fact_id !== editing)) return;
     const token = sequence.current;
     const current = ++token.version;
     setBusy(true);
@@ -117,18 +140,26 @@ function FactSession({
       onSaved(saved);
       if (current !== token.version) return;
       setDetails(saved);
+      setSelection(null);
       if (decision.action === 'propose') {
         form.current?.reset();
         setAttach(false);
       }
       setNotice(
-        decision.action === 'propose'
-          ? 'Proposed for review.'
-          : decision.action === 'accept'
-            ? 'Fact accepted.'
-            : 'Fact rejected.',
+        decision.action === 'context'
+          ? 'Fact connections saved.'
+          : decision.action === 'propose'
+            ? 'Proposed for review.'
+            : decision.action === 'accept'
+              ? 'Fact accepted.'
+              : 'Fact rejected.',
       );
-      if (mode === 'scene') setRefresh((r) => r + 1);
+      // A save responds with author research. Wait for a fresh scene assessment before
+      // displaying knowledge or eligibility at the selected year and viewpoint.
+      if (mode === 'scene') {
+        setAssessed('');
+        setRefresh((r) => r + 1);
+      }
     } catch (err: unknown) {
       if (current === token.version) setError(String(err));
     } finally {
@@ -159,7 +190,10 @@ function FactSession({
       <h3>World facts</h3>
       <p className="ctx-sub">
         {scene?.mode === 'scene' ? 'Scene year ' + (scene.cutoff ?? 'unknown') : 'Author research'}{' '}
-        · Viewpoint knowledge unknown
+        {mode === 'scene' &&
+          (viewpoint
+            ? ' · ' + (entries.get(viewpoint) ?? 'Unknown viewpoint')
+            : ' · No viewpoint selected')}
       </p>
       {error && (
         <p role="alert" className="world-entry-error">
@@ -171,8 +205,9 @@ function FactSession({
       <button
         type="button"
         className="rev-act"
-        disabled={busy}
+        disabled={busy || (!!editing && !error)}
         onClick={() => {
+          setSelection(null);
           setBusy(true);
           setRefresh((r) => r + 1);
         }}
@@ -190,7 +225,12 @@ function FactSession({
           )}
           {!details.facts.length && <p>No facts recorded.</p>}
           {details.facts.map((fact, index) => {
-            const assessment = details.assessments?.[index];
+            const assessment = policy === assessed ? details.assessments?.[index] : undefined;
+            const connections = readConnections(fact);
+            const canEdit =
+              fact.id &&
+              !ambiguous.has(fact.id) &&
+              ['accepted', 'canon'].includes(fact.status ?? '');
             const authority = assessment?.classification ?? fact.status ?? 'invalid';
             const provenance = fact.provenance;
             const selected = verified && matching === fact;
@@ -218,9 +258,67 @@ function FactSession({
                   {fact.valid_to ?? 'unknown'}
                 </div>
                 <div>Source · {fact.source || 'Unknown'}</div>
-                {['invalid', 'disputed'].includes(authority) && (
+                {mode === 'scene' &&
+                  (assessment ? (
+                    <div>
+                      <div>
+                        {assessment.eligible
+                          ? 'Eligible for this scene'
+                          : 'Excluded from this scene'}{' '}
+                        ·{' '}
+                        {assessment.viewpoint_known
+                          ? 'Viewpoint knows this fact'
+                          : 'Viewpoint knowledge unconfirmed'}
+                      </div>
+                      <div>{assessment.reason}</div>
+                    </div>
+                  ) : (
+                    <div>Scene assessment unavailable.</div>
+                  ))}
+                {mode !== 'scene' && ['invalid', 'disputed'].includes(authority) && (
                   <p>{assessment?.reason ?? 'Review the source before relying on this claim.'}</p>
                 )}
+                {!connections && (
+                  <p role="alert">
+                    Cannot read these fact connections. Check the saved record before editing.
+                  </p>
+                )}
+                {connections &&
+                  (canEdit && editing === fact.id ? (
+                    <FactConnectionEditor
+                      key={details.disk_version}
+                      projectPath={projectPath}
+                      details={details}
+                      original={connections}
+                      entries={entries}
+                      fact={fact}
+                      busy={busy}
+                      disabled={disabled}
+                      onSave={(change) => void mutate(change)}
+                      onCancel={() => setSelection(null)}
+                    />
+                  ) : (
+                    <>
+                      <FactConnectionSummary
+                        value={connections}
+                        entries={entries}
+                        sources={new Map([[entryId, details]])}
+                      />
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className="rev-act"
+                          disabled={disabled || !!editing}
+                          onClick={() => {
+                            setNotice('');
+                            setSelection({ id: fact.id!, version: details.disk_version! });
+                          }}
+                        >
+                          Edit connections
+                        </button>
+                      )}
+                    </>
+                  ))}
                 {provenance && (
                   <>
                     <blockquote>{provenance.quote}</blockquote>
@@ -240,7 +338,7 @@ function FactSession({
                         key={action}
                         className="rev-act"
                         type="button"
-                        disabled={disabled}
+                        disabled={disabled || !!editing}
                         aria-label={(action === 'accept' ? 'Accept ' : 'Reject ') + fact.predicate}
                         onClick={() => void mutate({ action, fact_id: fact.id! })}
                       >
@@ -283,7 +381,7 @@ function FactSession({
               Valid through year
               <input name="to" type="number" step="1" min="-2147483648" max="2147483647" />
             </label>
-            <button type="submit" className="rev-act" disabled={disabled}>
+            <button type="submit" className="rev-act" disabled={disabled || !!editing}>
               Propose fact
             </button>
           </form>

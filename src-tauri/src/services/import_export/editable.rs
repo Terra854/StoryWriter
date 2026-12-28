@@ -1,6 +1,7 @@
 //! Reviewed, lossless exchange of selected Markdown bodies and their portable inventory.
 //! Publishing a new directory keeps unrelated files and old world notes out of a new copy.
 use super::Job;
+mod parts;
 use crate::{
     models::{
         import_export::{
@@ -365,17 +366,7 @@ fn capture(request: &Request, job: &Job, keep: bool) -> Result<Snapshot, String>
 /// Review reserves no paths. No draft, source or output file is changed at this step.
 pub fn review(request: Request, job: &Job) -> Result<Review, String> {
     let Snapshot { mut review, bodies, .. } = capture(&request, job, true)?;
-    // A useful standalone Markdown export may be larger than a single import. Warn before
-    // sharing so the author can choose to break it into independently portable packages.
-    let inventory_bytes =
-        serde_json::to_vec_pretty(&review.files).map_err(|e| e.to_string())?.len() + 256;
-    if bodies.len() >= 2_000
-        || inventory_bytes > 16 * 1024 * 1024
-        || bodies.iter().any(|body| body.len() > 16 * 1024 * 1024)
-        || bodies.iter().map(String::len).sum::<usize>() + inventory_bytes > 48 * 1024 * 1024
-    {
-        review.warnings.push("This package may exceed the import limits of 1,999 items, 16 MiB per file or 48 MiB total. For reimport, export smaller groups or split large chapters.".into());
-    }
+    parts::plan(&mut review, &bodies, job)?;
     Ok(review)
 }
 
@@ -534,16 +525,12 @@ fn publish(
     workspace: ProjectWorkspace,
     job: &Job,
 ) -> Result<ExportProjectContentResponse, String> {
-    let Snapshot { review, bodies, destination } = snapshot;
-    let manifest =
-        Manifest { format: "storywriter-editable".into(), version: 1, files: review.files };
-    let inventory = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let Snapshot { mut review, bodies, destination } = snapshot;
+    let groups = parts::plan(&mut review, &bodies, job)?;
     backup::publish(&destination, |stage| {
         #[cfg(windows)]
         hide_stage(stage, true)?;
-        stage_bodies(stage, &manifest.files, &bodies, job)?;
-        stage_file(&stage.join("manifest.json"), &inventory)?;
-        verify_members(stage, &manifest, job)?;
+        parts::write(stage, &review.files, &bodies, &groups, job)?;
         // Re-read each guarded pair after the last staged write. An edit while staging
         // invalidates the whole package, even if the editor has already refreshed.
         if capture(request, job, false)?.review.token != review.token {
@@ -554,7 +541,7 @@ fn publish(
         hide_stage(stage, false)?;
         job.check()
     })?;
-    let exported_files = manifest
+    let exported_files = review
         .files
         .into_iter()
         .map(|entry| ExportedFile {

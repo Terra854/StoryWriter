@@ -40,9 +40,15 @@ The integrated release gate passed lint, 499 frontend tests, the production buil
 
 The Windows release executable was built without an installer. The final synthetic checks exercised native menu actions, actual desktop commands, physical output files and reimport. No live model or author data was used.
 
+### DOCX table import follow-up
+
+The Word reader now imports ordinary table rows in document order, including tables that hold all the visible writing. It separates cells with a pipe, escapes literal pipes, and joins nonempty paragraphs within a cell with a slash. Empty cells in a populated row keep their place. Cell headings stay inside their rows so they cannot become chapter titles when splitting an import.
+
+The reader uses the same direct emphasis and visibility checks as body paragraphs. It skips deleted rows, deleted cells and merged continuations without walking their content. It never allocates columns from a supplied span count. Conversion notices identify flattened layout, tracked changes and unsupported structures. The [offline fixtures](../src-tauri/src/services/import_export/office/tests.rs) cover row ordering, literal separators, Unicode, table-only writing, hidden text, deletion and unsupported nested content.
+
 ### Remaining limits
 
-The native checks ran on Windows. Linux and macOS desktop behavior, physical power loss and exhausted storage remain unverified. PDF uses the installed application's bundled Libertinus fonts and rejects unsupported writing directions or missing glyphs, with a 5,000-page limit. DOCX intake is a visible-paragraph conversion. Images and linked files require separate handling. A source can contain unmarked private prose that a markup filter cannot identify. Inspect every release copy.
+The native checks ran on Windows. Linux and macOS desktop behavior, physical power loss and exhausted storage remain unverified. PDF uses the installed application's bundled Libertinus fonts and rejects unsupported writing directions or missing glyphs, with a 5,000-page limit. DOCX intake converts paragraphs and simple tables to text. Nested tables, merged layout and inherited style semantics remain unsupported. Images and linked files require separate handling. A source can contain unmarked private prose that a markup filter cannot identify. Inspect every release copy.
 
 ---
 

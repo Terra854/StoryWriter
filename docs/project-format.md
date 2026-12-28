@@ -43,6 +43,14 @@ Each entry uses:
 
 Optional claims live in `world/entries/<entry-id>.facts.jsonl`. Each record identifies its owning entry, predicate, value, source, authority, confidence and optional validity years. A proposed claim may also have a versioned source quotation. An accepted claim can have a limited validity period. Competing values with overlapping dates for the same predicate require review.
 
+An accepted fact may include an optional `story_context` object. This is an additive field in format `1.0.0`. Each list can contain up to 64 items.
+
+- `known_by` records a viewpoint's world `entry_id` and inclusive integer `learned_year`. An absent or empty list leaves the fact unrestricted. A nonempty list restricts scene evidence to the recorded viewpoints from their learned years onward, within the fact's validity dates.
+- `relationships` pairs another world `entry_id` with a single-line `label` of up to 120 characters.
+- `caused_by` pairs an `entry_id` with a `fact_id`. Both identifiers are required, even for causes in the same entry.
+
+Missing links, contradictory cause records, cycles and inconsistent dates prevent verified use. Traversal is bounded to 256 linked entries and 4,096 cause edges per check. Complete world revisions and backups preserve these records. The links do not give a model permission to read another entry. Local search vectors are transient and do not change project files.
+
 `world/retired-entry-ids.json` records retired identifiers. Preserve this file when moving a project. Recreating a deleted entry by name receives a new identity.
 
 ## Source identity and review
@@ -80,11 +88,13 @@ Publication keeps project format `1.0.0`. Opening an older project requires no m
 
 An editable package has its own version 1 `manifest.json` with format `storywriter-editable`. Each ordered member identifies a kind, title, one-based order, item ID, relative path and applicable story ID or summary. Markdown beneath `manuscripts/` and `world/` is the exact body. Titles and summaries are stored separately so reimport can distinguish an opening heading from the chapter title. Import creates new identities in the chosen target. Facts, scene plans, linked assets, history and settings stay outside this package.
 
+For large selections the outer `manifest.json` has format `storywriter-editable-parts`, version 1 and a part count. Each numbered `Part 00001`, `Part 00002` and subsequent folder is a complete editable package with its own one-based manifest. Select each part separately. The outer inventory contains no input paths. All parts publish together in one new folder.
+
 A compiled book is a separate publication artifact. Its preview is held temporarily in memory and its saved sources are checked again before publication. Keep generated books and editable packages outside the project folder.
 
 ## Independent local backups
 
-Choose **File → Back up or restore…** in a project. Save all documents first to include your latest edits. Choose a parent folder outside the project and give the backup a new name. Backups are manual. Each successful backup creates a separate folder and leaves older copies in place.
+Choose **File → Back up or restore…** in a project. Save all documents first to include your latest edits. Choose a parent folder outside the project and give the backup a new name, or enable daily copies with generated names. Each successful backup creates a separate folder and leaves older copies in place. Daily backup preferences and the last verified copy's time and folder name live in device-local application storage, keyed by project UUID and resolved source path. They stay outside the project and its backups.
 
 Keep these three items together in the backup folder.
 

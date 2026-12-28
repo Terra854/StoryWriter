@@ -11,9 +11,9 @@ use std::{
 };
 
 /// Bound both discovered file count and the aggregate read and conversion cost per review.
-const MAX_FILES: usize = 2000;
-const MAX_FILE: usize = 16 * 1024 * 1024;
-const MAX_TOTAL: usize = 48 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 2000;
+pub(crate) const MAX_FILE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TOTAL: usize = 48 * 1024 * 1024;
 
 /// Files carry original hashes until commit. No private source paths enter the receipt ledger.
 pub(super) type Inventory = std::collections::BTreeMap<String, String>;
@@ -224,6 +224,11 @@ impl Discovery<'_> {
     fn package(&mut self, path: &Path) -> Result<(), String> {
         let parent = path.parent().ok_or("Choose a package folder.")?;
         let (raw, _) = self.read(path)?;
+        if serde_json::from_slice::<super::PartsIndex>(&raw)
+            .is_ok_and(|index| index.format == "storywriter-editable-parts")
+        {
+            return Err("Choose one numbered Part folder at a time, in order, to import this large export.".into());
+        }
         let data: Manifest = serde_json::from_slice(&raw).map_err(|_| {
             "Unrecognized package inventory. Choose the Markdown files individually."
         })?;

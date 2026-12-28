@@ -61,6 +61,8 @@ interface Preview {
 
 /** Replacing scope always creates a new preview and revision. */
 export interface AiScope {
+  /** Include local meaning matches only within the approved source set. */
+  semantic?: boolean;
   mode: 'active' | 'story' | 'selected' | 'project';
   source_keys: SourceKey[];
   pinned_sources: SourceKey[];
@@ -218,6 +220,7 @@ function interpretation(scope: AiScope) {
   const { mode, cutoff, viewpoint_id } = scope.temporal;
   return JSON.stringify([
     scope.mode,
+    scope.semantic ?? false,
     sorted(scope.source_keys),
     sorted(scope.pinned_sources),
     sorted(scope.excluded_sources),

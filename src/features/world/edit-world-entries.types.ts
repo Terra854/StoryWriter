@@ -5,6 +5,13 @@
 import type { EvidenceAnchor } from '../search/story-memory.types';
 import type { ProjectWorkspace, WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
 
+/** Author-recorded knowledge, directed relationships and causes, scoped to a single fact. */
+export interface FactStoryContext {
+  known_by: { entry_id: string; learned_year: number }[];
+  relationships: { entry_id: string; label: string }[];
+  caused_by: { entry_id: string; fact_id: string }[];
+}
+
 /**
  * Describes the World Entry Fact Draft shape used by the Edit world entries workflow.
  */
@@ -14,6 +21,7 @@ export interface WorldEntryFactDraft {
   value: string;
   source?: string | null;
   provenance?: EvidenceAnchor | null;
+  story_context?: FactStoryContext | null;
   status?: string | null;
   valid_from?: number | null;
   valid_to?: number | null;

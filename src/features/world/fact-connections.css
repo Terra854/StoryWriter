@@ -1,0 +1,47 @@
+/* Keep the connection editor within the same narrow, scrollable world-fact sidebar. */
+.fact-links:empty {
+  display: none;
+}
+.fact-connections,
+.fact-links,
+.fact-connections fieldset,
+.fact-link-row {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.fact-connections h4 {
+  margin: 4px 0;
+  color: var(--text-hi);
+}
+.fact-connections fieldset {
+  padding: 8px;
+  margin: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+}
+.fact-connections legend {
+  color: var(--text-hi);
+}
+.fact-connections .field select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--chrome-1);
+  padding: 7px;
+  color: var(--text-hi);
+  font-size: 12px;
+}
+.fact-connections [role='alert'] {
+  color: var(--accent);
+}
+.fact-connections :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.fact-link-row + .fact-link-row {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 6px;
+}

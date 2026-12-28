@@ -5,7 +5,23 @@ import { recoverEditorDraft, type EditorDraft } from './edit-manuscript-text.api
 import type { OpenDocumentTab as Tab } from './multiple-document-tabs.types';
 import { DraftReviewDialog, type DraftReview } from './draft-review';
 import { readWorldEntry } from '../world/edit-world-entries.api';
-import { readProjectDocument } from '../workspace/projectWorkspace.api';
+import { getWorkspaceSummary, readProjectDocument } from '../workspace/projectWorkspace.api';
+import { previewConflictMerge } from './conflict-merge';
+
+/** Recheck the requested owner on both reads. Chapter IDs can recur in other stories. */
+async function readConflictChapter(project: Project, tab: Tab): Promise<EditorDraft> {
+  if (!tab.storyId || !tab.documentId) throw Error('The chapter is unavailable.');
+  const saved = await readProjectDocument(project.path, tab.storyId, tab.documentId);
+  if (saved.story_id !== tab.storyId || saved.document_id !== tab.documentId)
+    throw Error('The saved chapter belongs to a different document. Compare again.');
+  return {
+    id: tab.id,
+    title: saved.title,
+    content: saved.content,
+    entityLinks: saved.entity_links,
+    diskVersion: saved.disk_version ?? null,
+  };
+}
 
 /** Each project load owns a fresh queue. A delayed acknowledgement cannot mutate a replacement. */
 function createSession() {
@@ -44,7 +60,7 @@ export function useDraftProtection(
   tabs: Tab[],
   latest: RefObject<Tab[]>,
   activeId: string | null,
-  restore: (current: Tab, draft: EditorDraft, reload: boolean) => void,
+  restore: (current: Tab, draft: EditorDraft, reload: boolean, baseline?: EditorDraft) => void,
   report: (message: string) => void,
   failures: RefObject<Map<string, string>>,
 ) {
@@ -198,21 +214,15 @@ export function useDraftProtection(
             diskVersion: current.disk_version ?? null,
           };
         } else if (tab.storyId && tab.documentId) {
-          const current = await readProjectDocument(project.path, tab.storyId, tab.documentId);
-          saved = {
-            id: tab.id,
-            title: current.title,
-            content: current.content,
-            entityLinks: current.entity_links,
-            diskVersion: current.disk_version ?? null,
-          };
+          saved = await readConflictChapter(project, tab);
         }
       } catch (error) {
         readError = String(error);
       }
       const current = latest.current.find((t) => t.id === tab.id);
       if (useAppStore.getState().project !== project || !current?.dirty) return;
-      state.show({ draft: current, saved, conflict: true, readError });
+      const merged = current === tab && saved ? previewConflictMerge(current, saved) : null;
+      state.show({ draft: current, saved, conflict: true, readError, merged });
       refresh();
     },
     [project, state, latest, refresh],
@@ -241,6 +251,34 @@ export function useDraftProtection(
               throw Error('The document changed. Reopen recovery to compare again.');
             state.restored.set(current.id, review.draft);
             restore(current, review.draft, false);
+          } else if (action === 'merge' && review.saved && review.merged != null) {
+            if (current !== review.draft || current.saving || current.pendingClose)
+              throw Error('The draft changed. Compare again.');
+            // A different project can replace the folder while the original window is open.
+            // Chapter and story IDs alone cannot tell the two projects apart.
+            const workspace = await getWorkspaceSummary(project.path);
+            if (workspace.project_id !== project.id || useAppStore.getState().project !== project)
+              throw Error('The project changed. Reopen it before combining edits.');
+            const disk = await readConflictChapter(project, current);
+            // Never accept a stale preview, including during a slow reread or a project switch.
+            if (
+              useAppStore.getState().project !== project ||
+              state.active !== review ||
+              latest.current.find((tab) => tab.id === current.id) !== current ||
+              disk.diskVersion !== review.saved.diskVersion ||
+              disk.content !== review.saved.content ||
+              disk.title !== review.saved.title ||
+              disk.entityLinks?.length
+            )
+              throw Error('The document changed. Close this review and compare again.');
+            failures.current.delete(current.id);
+            // Leave the prior checkpoint intact until the merged generation can replace it.
+            restore(
+              current,
+              { ...current, content: review.merged, diskVersion: disk.diskVersion },
+              false,
+              disk,
+            );
           } else if (action === 'reload' && review.saved) {
             if (current.saving || current.generation !== review.draft.generation)
               throw Error('The draft changed. Compare again.');

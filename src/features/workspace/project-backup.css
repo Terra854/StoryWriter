@@ -30,6 +30,31 @@
   display: grid;
   gap: 6px;
 }
+.project-backup .daily-backup {
+  border-block: 1px solid var(--border);
+  padding-block: 10px;
+}
+.project-backup .daily-backup button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+}
+.project-backup .daily-backup button[aria-expanded]::before {
+  content: '▸';
+  margin-right: 6px;
+}
+.project-backup .daily-backup button[aria-expanded='true']::before {
+  content: '▾';
+}
+.project-backup .daily-backup p,
+.project-backup .daily-actions {
+  margin-top: 8px;
+}
+.project-backup .daily-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .project-backup input {
   width: 100%;
   min-width: 0;

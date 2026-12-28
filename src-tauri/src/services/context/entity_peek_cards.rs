@@ -18,7 +18,8 @@ pub fn read_entity_peek_card(
     })?;
     let categories = read_world_categories(&request.project_path)?;
     let category = categories.iter().find(|candidate| candidate.id == details.entry.category_id);
-    let facts = peek_facts(details.facts, request.view_year);
+    let facts =
+        peek_facts(std::path::Path::new(&request.project_path), details.facts, request.view_year);
     let active_fact_count = facts.iter().filter(|fact| fact.active).count();
     let current_state = if let Some(year) = request.view_year {
         if active_fact_count > 0 {
@@ -58,18 +59,33 @@ pub fn read_entity_peek_card(
 }
 
 /// Implements the peek facts operation for Entity peek cards.
-fn peek_facts(facts: Vec<WorldFact>, view_year: Option<i32>) -> Vec<EntityPeekFact> {
+fn peek_facts(
+    root: &std::path::Path,
+    facts: Vec<WorldFact>,
+    view_year: Option<i32>,
+) -> Vec<EntityPeekFact> {
     let scene = view_year.map(|year| crate::models::story_memory::ScenePolicy {
         mode: "scene".into(),
         cutoff: Some(year),
         viewpoint_id: None,
     });
-    let states = crate::services::world_store::fact_policy::classify_facts(&facts, scene.as_ref());
+    let states = crate::services::world_store::fact_policy::classify_project_facts(
+        root,
+        &facts,
+        scene.as_ref(),
+    );
     let mut shown: Vec<_> = facts
         .into_iter()
         .zip(states)
-        .filter(|(_, s)| {
-            !matches!(s.classification.as_str(), "invalid" | "deprecated" | "rejected")
+        .filter(|(fact, s)| {
+            // A dated peek has no viewpoint. Hide restricted records even when a
+            // dispute or a date rule has already marked the fact inactive.
+            !matches!(
+                s.classification.as_str(),
+                "invalid" | "deprecated" | "rejected" | "not_known"
+            ) && (view_year.is_none()
+                || crate::services::world_store::fact_policy::story_context(fact)
+                    .is_ok_and(|context| context.known_by.is_empty()))
         })
         .map(|(fact, s)| EntityPeekFact {
             active: s.eligible,

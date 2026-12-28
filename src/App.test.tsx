@@ -1171,6 +1171,81 @@ it('keeps a reviewed external reload clean when the previous edit history disapp
   expect(screen.getByText('Dirty tabs: 0')).toBeInTheDocument();
 });
 
+/** Enter conflict review from a failed save, with edits to opposite ends of the chapter. */
+async function openMergeReview() {
+  const original = { ...chapterOne, content: 'First\r\nLast', disk_version: 'base' };
+  const external = { ...original, content: 'External\r\nLast', disk_version: 'external' };
+  mocks.readActiveDocument.mockResolvedValueOnce(original);
+  mocks.readProjectDocument.mockResolvedValueOnce(external);
+  mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Save draft'));
+  fireEvent.click(await screen.findByText('Compare with disk'));
+  // Textareas normalize CRLF for display. The save below must still receive the exact bytes.
+  expect(await screen.findByLabelText('Merged preview')).toHaveValue('External\nLast changed');
+  return external;
+}
+
+/** Adopting a merge changes the next save guard without immediately writing to the project. */
+it('keeps the reviewed merge dirty and saves against the verified disk version', async () => {
+  const external = await openMergeReview();
+  mocks.readProjectDocument.mockResolvedValueOnce(external);
+  fireEvent.click(screen.getByText('Open merged draft'));
+  await screen.findByText('Draft: External Last changed');
+  fireEvent.click(screen.getByText('New history'));
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  await screen.findByText('Draft protected');
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+  expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+    '/tmp/project',
+    'write',
+    expect.objectContaining({ content: 'External\r\nLast changed', diskVersion: 'external' }),
+  );
+  fireEvent.click(screen.getByText('Save draft'));
+  await screen.findByText('Dirty tabs: 0');
+  expect(mocks.saveManuscriptText).toHaveBeenLastCalledWith(
+    '/tmp/project',
+    expect.objectContaining({ content: 'External\r\nLast changed', diskVersion: 'external' }),
+  );
+});
+
+/** Reusing a folder with the same starter chapter IDs does not authorize a cross-project merge. */
+it('rejects an external replacement of the project during conflict review', async () => {
+  await openMergeReview();
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({ ...workspace, project_id: 'replacement' });
+  fireEvent.click(screen.getByText('Open merged draft'));
+  expect(await screen.findByText(/The project changed. Reopen it/)).toBeVisible();
+  expect(screen.getByText('Draft: First Last changed')).toBeInTheDocument();
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+});
+
+/** External writes and changes to the live tab invalidate a preview, including during recheck. */
+it.each(['disk', 'draft'])(
+  'refuses to adopt an outdated merge after a %s change',
+  async (changed) => {
+    const external = await openMergeReview();
+    const pending = pendingSave();
+    mocks.readProjectDocument.mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByText('Open merged draft'));
+    await waitFor(() => expect(mocks.readProjectDocument).toHaveBeenCalledTimes(2));
+    if (changed === 'draft') fireEvent.click(screen.getByText('Dirty current'));
+    await act(async () =>
+      pending.finish(changed === 'disk' ? { ...external, disk_version: 'newer' } : external),
+    );
+    expect(await screen.findByText(/The document changed. Close this review/)).toBeVisible();
+    expect(
+      screen.getByText(
+        changed === 'disk' ? 'Draft: First Last changed' : 'Draft: First Last changed changed',
+      ),
+    ).toBeInTheDocument();
+    expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  },
+);
+
 /** Undoing to the persisted generation must retire a draft, including one whose write is pending. */
 it('clears the private snapshot after undo returns to the saved baseline', async () => {
   mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, disk_version: 'base' });

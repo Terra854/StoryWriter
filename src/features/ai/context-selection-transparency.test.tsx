@@ -690,6 +690,49 @@ it('projects only same-story buffers into a renewed story request', async () => 
   expect(JSON.stringify(sent)).not.toMatch(/private before|Hidden note/);
 });
 
+/** A local ranking change renews the preview without authorizing a send. */
+it('previews meaning matches separately and clears the option for active-only scope', async () => {
+  installBridge();
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Check',
+      aiOperation: session.bind('tab-a', 'local'),
+    }).catch((e) => e);
+  });
+  const mode = (value: string) =>
+    act(async () => {
+      fireEvent.change(screen.getByLabelText('Allowed context'), { target: { value } });
+    });
+  const label = /Include matches by meaning/;
+  expect(screen.queryByLabelText(label)).toBeNull();
+  await mode('story');
+  const previous = session.snapshot()!;
+  await act(async () => {
+    fireEvent.click(screen.getByLabelText(label));
+  });
+  expect(session.snapshot()?.scope).toMatchObject({
+    semantic: true,
+    mode: 'story',
+    revision: previous.scope.revision + 1,
+  });
+  expect(session.snapshot()?.id).not.toBe(previous.id);
+  await mode('active');
+  expect(session.snapshot()?.scope.semantic).toBe(false);
+  expect(
+    bridge.mock.calls.every(([cmd]) =>
+      ['prepare_ai_operation', 'manage_ai_capture', 'cancel_ai_operation'].includes(cmd),
+    ),
+  ).toBe(true);
+  await act(async () => {
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await pending;
+  });
+});
+
 /** Whole-chapter review must not silently apply a flashback cutoff to later scenes. */
 it('explains mixed dates in preview and allows an explicit scene choice without dispatch', async () => {
   installBridge();
@@ -716,6 +759,75 @@ it('explains mixed dates in preview and allows an explicit scene choice without 
   expect(session.snapshot()?.scope.temporal.cutoff).toBe(1205);
   await act(async () => {
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await pending;
+  });
+});
+
+/** A scene shortcut must drop prose, notes and omitted facts without dropping a conflicting pin. */
+it('narrows scene context to the current chapter and already included facts before approval', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  const fact = { project_id: 'p', kind: 'world_fact', story_id: null, document_id: 'harbor' };
+  const note = { ...fact, kind: 'world_entry' };
+  const later = { ...fact, kind: 'manuscript', story_id: 'story', document_id: 'later' };
+  const omitted = { ...fact, document_id: 'unavailable' };
+  bridge.mockImplementation(async (command, args) => {
+    const base = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return base;
+    const { scope } = args?.request as { scope: AiScope };
+    const included = scope.mode === 'selected' ? [fact] : [fact, note, later];
+    return {
+      ...(base as object),
+      included: included.map((source) => ({
+        source,
+        document_id: source.document_id,
+        title: source.kind,
+        reason: 'available',
+      })),
+      omitted: [
+        { source: omitted, document_id: 'unavailable', title: 'Other', reason: 'excluded' },
+      ],
+      blockers: scope.mode === 'selected' ? ['A required pin is outside the approved scope.'] : [],
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  const binding = session.bind('tab-a', 'local', {
+    policy: { mode: 'scene', cutoff: 1205, viewpoint_id: 'sailor' },
+    mixed: false,
+    label: 'Scene 1',
+  });
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Check',
+      aiOperation: binding,
+    }).catch((e) => e);
+  });
+  const initial = session.snapshot()!;
+  await act(async () => {
+    session.refresh(initial.id, {
+      ...initial.scope,
+      mode: 'project',
+      pinned_sources: [{ ...later, kind: 'manuscript' }],
+      excluded_sources: [{ ...omitted, kind: 'world_fact' }],
+    });
+  });
+  fireEvent.click(await screen.findByText('Keep current chapter and included facts only'));
+  await screen.findByText('A required pin is outside the approved scope.');
+  expect(session.snapshot()?.scope).toMatchObject({
+    mode: 'selected',
+    source_keys: [fact],
+    document_ids: [],
+    pinned_sources: [later],
+    excluded_sources: [omitted],
+    temporal: binding.scene!.policy,
+  });
+  expect(screen.getByRole('button', { name: 'Approve and send' })).toBeDisabled();
+  expect(bridge.mock.calls.some(([cmd]) => cmd === 'ask_assistant_chat_with_progress')).toBe(false);
+  await act(async () => {
+    session.dispose();
     await pending;
   });
 });

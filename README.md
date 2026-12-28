@@ -16,6 +16,8 @@ unexpectedly, or crash. Back up writing projects before using the app for
 important work, and treat AI-assisted edits as suggestions that require author
 review.
 
+See [current workflow limits](docs/functional-limitations.md) before choosing a backup, review or publishing workflow.
+
 ## Features
 
 - Local project folders using standard Markdown, JSON, and JSONL files.
@@ -23,11 +25,14 @@ review.
 - Formatted Markdown editing with source-mode escape hatch.
 - Multiple document tabs, dirty-state tracking, save prompts, and restore
   behavior.
+- [Verified daily and manual backups and reviewed merges](docs/author-workflows.md#saving-and-recovering-work).
 - [Offline passage search and source review](docs/author-workflows.md#find-evidence) across chapters, world entries, facts and timeline events.
-- Author-reviewed world facts, dated scene context and reversible world-entry history.
+- Author-reviewed world facts, character knowledge by year, relationships, causes and reversible world-entry history.
+- [Exact wording and optional offline meaning search](docs/author-workflows.md#find-evidence). Run `npm run model:semantic:install` once to install the pinned English search model outside the repository. Verify it offline with `npm run model:semantic:check`.
 - Reviewable inline diffs for AI-assisted edits.
 - Optional AI assistant, rewrite, continuity, and context workflows.
 - Model profile management for local or hosted OpenAI-compatible endpoints.
+- [Check or run a local llama.cpp server](docs/model-profiles.md#start-and-stop-from-the-repository) with separately installed weights.
 - [Compile a reading copy](docs/author-workflows.md#compile-a-manuscript) as Markdown, plain text, DOCX, EPUB or PDF.
 - [Review imports and export editable sources](docs/author-workflows.md#exchange-editable-files), with recovery for interrupted imports.
 - Desktop packaging through Tauri.

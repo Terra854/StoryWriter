@@ -36,6 +36,9 @@ pub struct Execution {
 /// Scope resets to the active target when a new session begins.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Scope {
+    /// Opt in per preview. This cannot broaden permissions or replace a required pin.
+    #[serde(default)]
+    pub semantic: bool,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
@@ -571,7 +574,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             "decomposition":profile.decomposition_enabled},
         "included":included,"omitted":omitted,"blockers":blockers,"routes":routes,
         "evidence":evidence.anchors.iter().zip(&evidence.candidates).map(|(anchor,c)|json!({"anchor":anchor,"reason":c.reason})).collect::<Vec<_>>(),
-        "temporal":request.scope.temporal,"viewpoint_known":false,
+        "temporal":request.scope.temporal,
         "budget":{"estimated":true,"input_tokens":total,"output_tokens":plan.minimum,
             "margin":plan.margin,"shortfall":plan.shortfall},
         "expires_in_ms":PREVIEW_MS

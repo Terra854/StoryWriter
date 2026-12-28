@@ -14,6 +14,14 @@ export default defineConfig({
     setupFiles: ['./src/setupTests.ts'],
     globals: true,
     // The harness selection guard runs under node:test in the release and harness scripts.
-    exclude: ['**/node_modules/**', '**/dist/**', '**/tests/e2e/**', 'scripts/test-harness.test.mjs'],
+    // The release harness runs these Node test modules with node --test.
+    exclude: [
+      '**/node_modules/**',
+      '**/dist/**',
+      '**/tests/e2e/**',
+      'scripts/test-harness.test.mjs',
+      'scripts/local-model.test.mjs',
+      'scripts/install-semantic-model.test.mjs',
+    ],
   },
 });

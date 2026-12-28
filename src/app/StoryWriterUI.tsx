@@ -133,6 +133,7 @@ import {
 } from '../features/import-export/project-content';
 import { CompileManuscriptDialog } from '../features/import-export/compile-manuscript';
 import { ProjectBackupDialog } from '../features/workspace/project-backup';
+import { useDailyBackup } from '../features/workspace/daily-backup';
 import { buildDestructiveActionConfirmation } from '../features/workspace/confirm-destructive-actions.store';
 import { formatRecoverableError } from '../features/workspace/error-recovery.store';
 import { workspaceEmptyState } from '../features/workspace/empty-states.store';
@@ -5732,6 +5733,8 @@ export function StoryWriterWorkspace({
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== feedback.id)), feedback.ttlMs);
   }, []);
 
+  const dailyBackup = useDailyBackup(workspace?.root_path, workspace?.project_id, toast);
+
   const clearInlineSuggestion = () => {
     inlineSuggestionStageTokenRef.current += 1;
     setInlineSuggestion(null);
@@ -8665,6 +8668,8 @@ export function StoryWriterWorkspace({
       )}
       {projectBackupOpen && (
         <ProjectBackupDialog
+          key={editorHistoryScopeKey}
+          daily={dailyBackup}
           projectPath={project?.path || workspace?.root_path}
           dirty={dirtyDocumentCount > 0 || !!documentDirty}
           onClose={() => setProjectBackupOpen(false)}

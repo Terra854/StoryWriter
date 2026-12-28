@@ -285,6 +285,33 @@ it('discards a reply if the project changes before matching finishes', async () 
   expect(screen.queryByText('Chapter 1')).not.toBeInTheDocument();
 });
 
+/** Unavailable weights must leave an explicit path back to the same literal query. */
+it('requires explicit meaning search, drops old hits and recovers without changing the query', async () => {
+  render(
+    <ProjectSearchPanel projectPath="/tmp/project" loadedDocuments={[]} onOpenResult={vi.fn()} />,
+  );
+  fireEvent.change(screen.getByLabelText('Search project'), { target: { value: 'glass bridge' } });
+  await screen.findByText('Chapter 1');
+  expect(searchProject).toHaveBeenLastCalledWith(
+    '/tmp/project',
+    expect.objectContaining({ semantic: false }),
+  );
+  vi.mocked(searchProject).mockRejectedValueOnce(new Error('Local model unavailable'));
+  fireEvent.click(screen.getByRole('button', { name: 'Similar meaning' }));
+  expect(screen.queryByText('Chapter 1')).toBeNull();
+  await screen.findByText(/Local model unavailable/i);
+  expect(searchProject).toHaveBeenLastCalledWith(
+    '/tmp/project',
+    expect.objectContaining({ semantic: true, page: 1 }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Exact wording' }));
+  await screen.findByText('Chapter 1');
+  expect(searchProject).toHaveBeenLastCalledWith(
+    '/tmp/project',
+    expect.objectContaining({ semantic: false, query: 'glass bridge' }),
+  );
+});
+
 /** Identical snippets still need a way to identify which original occurrence will open. */
 it('distinguishes the second occurrence and marks its actual context', async () => {
   const anchor = {

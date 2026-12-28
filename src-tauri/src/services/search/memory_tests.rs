@@ -1,6 +1,6 @@
 //! Offline retrieval and cache regressions use disposable projects and exact source identities.
 use super::{
-    memory::{search_story_memory, validate_story_evidence},
+    memory::{search_story_memory, semantic_search, validate_story_evidence},
     retrieval::{rank_passages, RankedSource},
 };
 use crate::{
@@ -15,6 +15,87 @@ use std::{fs, path::Path};
 /// Use the production default request shape, independent of Tauri and model profiles.
 fn query(project: &str, text: &str) -> StoryMemoryRequest {
     serde_json::from_value(serde_json::json!({"project_path":project,"query":text})).unwrap()
+}
+
+/// A fixed encoder makes the authorized corpus observable without requiring downloaded weights.
+/// Check paging, UTF-16 navigation, draft preference and cancellation during passage scoring.
+#[test]
+fn semantic_search_only_scores_current_permitted_passages() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Meaning").unwrap();
+    save_document(&project.path, "story-main", "chapter-1", "Saved private cargo.").unwrap();
+    let mut request = query(&project.path, "automobile");
+    assert!(!request.semantic);
+    request.semantic = true;
+    request.page_size = 1;
+    request.filters.story_ids = vec!["story-main".into()];
+    request.loaded_documents.push(SearchLoadedDocument {
+        story_id: "story-main".into(),
+        document_id: "chapter-1".into(),
+        title: "Dawn".into(),
+        content: "🌊 Waves.\r\nA blue car. A truck.".into(),
+        target_type: None,
+    });
+    let encode = |text: &str| {
+        assert!(!text.contains("private cargo"));
+        match text {
+            "automobile" | "A blue car." => vec![1.0, 0.0],
+            "A truck." => vec![0.8, 0.6],
+            _ => vec![0.0, 1.0],
+        }
+    };
+    let search =
+        |request: &StoryMemoryRequest| semantic_search(request, &|| Ok(()), &encode).unwrap();
+    let first = search(&request);
+    assert_eq!((first.total, first.returned, first.page), (2, 1, 1));
+    let item = &first.results[0];
+    assert_eq!(item.anchor.quote, "A blue car.");
+    assert_eq!(item.anchor.start, "🌊 Waves.\r\n".encode_utf16().count());
+    assert!(item.reason.contains("Semantic match"));
+    assert_eq!(item.anchor.source.story_id.as_deref(), Some("story-main"));
+    assert_eq!((first.coverage.reindexed, first.coverage.reused), (0, 0));
+    let validation = ValidateStoryEvidenceRequest {
+        project_path: project.path.clone(),
+        loaded_documents: request.loaded_documents.clone(),
+        anchors: vec![item.anchor.clone()],
+        ..Default::default()
+    };
+    assert_eq!(validate_story_evidence(validation).unwrap().results[0].status, "current");
+    request.page = 2;
+    let second = search(&request);
+    assert_eq!(second.results[0].anchor.quote, "A truck.");
+    assert!(second.results[0].score < item.score);
+    let stopped = std::cell::Cell::new(false);
+    let result = semantic_search(
+        &request,
+        &|| if stopped.get() { Err("search_cancelled".into()) } else { Ok(()) },
+        &|text| {
+            if text == "A blue car." {
+                stopped.set(true);
+            }
+            assert_ne!(text, "A truck.");
+            encode(text)
+        },
+    );
+    assert_eq!(result.unwrap_err(), "search_cancelled");
+    let mut literal = request.clone();
+    literal.semantic = false;
+    assert_eq!(search_story_memory(literal).unwrap().total, 0);
+    request.page = 1;
+    request.allowed_sources = Some(vec![]);
+    let forbidden = semantic_search(&request, &|| Ok(()), &|text| {
+        assert_eq!(text, "automobile");
+        encode(text)
+    })
+    .unwrap();
+    assert_eq!((forbidden.total, forbidden.coverage.searched), (0, 0));
+    request.allowed_sources = None;
+    request.filters.story_ids = vec!["not-selected".into()];
+    assert_eq!(search(&request).total, 0);
+    request.filters.story_ids.clear();
+    request.loaded_documents[0].content.clear();
+    assert_eq!(search(&request).total, 0);
+    assert!(semantic_search(&request, &|| Ok(()), &|_| vec![]).unwrap_err().contains("query"));
 }
 
 /// Unicode expansions, overlapping hits, and pagination must still refer to the original bytes.
@@ -341,6 +422,31 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
         }];
         assert_eq!(search_story_memory(search).unwrap().total, 0);
     }
+    // Explicit viewpoint restrictions must run before both literal and semantic matching.
+    // A fact can be true for years before a character learns it.
+    let mut restricted = fact.clone();
+    restricted["story_context"] = serde_json::json!({
+        "known_by": [{"entry_id": entry.id, "learned_year": 20}],
+        "relationships": [], "caused_by": []
+    });
+    fs::write(&fact_path, restricted.to_string()).unwrap();
+    for (year, viewpoint, expected) in
+        [(19, Some(entry.id.clone()), 0), (21, None, 0), (20, Some(entry.id.clone()), 1)]
+    {
+        let mut search = query(&project.path, "moonstone");
+        search.filters.content_types = vec!["world_fact".into()];
+        search.temporal =
+            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(year), viewpoint_id: viewpoint });
+        assert_eq!(search_story_memory(search.clone()).unwrap().total, expected);
+        search.semantic = true;
+        search.query = "jewel".into();
+        let result = semantic_search(&search, &|| Ok(()), &|text| {
+            assert!(text == "jewel" || (expected == 1 && text.contains("moonstone")));
+            vec![1.0]
+        })
+        .unwrap();
+        assert_eq!(result.total, expected);
+    }
     fs::write(&fact_path, format!("{fact}\n{fact}\n")).unwrap();
     assert_eq!(validate_story_evidence(validate.clone()).unwrap().results[0].status, "ambiguous");
     fs::remove_file(&fact_path).unwrap();
@@ -386,6 +492,80 @@ fn bounded_complete_passages_keep_alias_ambiguity_and_story_priority() {
     let ranked = rank_passages(&[entry, other], "relic", Some("z"), 5, 24);
     assert_eq!(ranked.len(), 1);
     assert_eq!(ranked[0].anchor.source.story_id.as_deref(), Some("z"));
+}
+
+/// A writer can ask using a world title while an authorized passage uses only a nickname.
+/// The quote must remain the real source text, including its original editor offsets.
+#[test]
+fn ranked_passages_bridge_authorized_aliases_without_rewriting_evidence() {
+    let entry = RankedSource {
+        source: SourceKey {
+            project_id: "book".into(),
+            kind: "world_entry".into(),
+            document_id: "courier".into(),
+            ..Default::default()
+        },
+        field: "body".into(),
+        title: "Mira Sol".into(),
+        aliases: vec!["Silver Finch".into(), "Kestrel".into()],
+        story_name: None,
+        text: "A messenger.".into(),
+    };
+    let mut chapter = RankedSource {
+        source: SourceKey {
+            project_id: "book".into(),
+            kind: "manuscript".into(),
+            story_id: Some("west".into()),
+            document_id: "opening".into(),
+        },
+        field: "body".into(),
+        title: "Opening".into(),
+        aliases: vec![],
+        story_name: Some("West".into()),
+        text: "🌊 Dawn. The Silver Finch escaped.".into(),
+    };
+    let rank = |sources: &[RankedSource], q: &str, budget| {
+        rank_passages(sources, q, Some("west"), 5, budget)
+            .into_iter()
+            .filter(|p| p.anchor.source.kind == "manuscript")
+            .collect::<Vec<_>>()
+    };
+    for query in ["Who is Mira Sol?", "Where was Kestrel?"] {
+        let sources = [entry.clone(), chapter.clone()];
+        let results = rank(&sources, query, 128);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].reason.contains("alternate"));
+        assert_eq!(results[0].anchor.quote, "The Silver Finch escaped.");
+        assert_eq!(results[0].anchor.start, "🌊 Dawn. ".encode_utf16().count());
+        assert!(rank(&sources, query, 24).is_empty());
+        assert!(rank(std::slice::from_ref(&chapter), query, 128).is_empty());
+    }
+    // A separately approved fact without the note does not authorize private aliases.
+    let mut fact_only = entry.clone();
+    fact_only.source.kind = "world_fact".into();
+    fact_only.aliases.clear();
+    assert!(rank(&[fact_only, chapter.clone()], "Mira Sol", 128).is_empty());
+    let mut foreign = chapter.clone();
+    foreign.source.project_id = "other book".into();
+    assert!(rank(&[entry.clone(), foreign], "Mira Sol", 128).is_empty());
+    // Large alias sets must not choose an arbitrary subset based on the input order.
+    let mut broad = entry.clone();
+    broad.aliases.extend((0..25).map(|i| format!("Messenger {i}")));
+    assert!(rank(&[broad, chapter.clone()], "Mira Sol", 128).is_empty());
+    let mut other = entry.clone();
+    other.source.document_id = "ship".into();
+    other.title = "Vessel".into();
+    for collision in ["Silver Finch", "The Silver Finch", "Kestrel"] {
+        other.aliases = vec![collision.into()];
+        let sources = [other.clone(), entry.clone(), chapter.clone()];
+        assert!(rank(&sources, "Kestrel", 128).is_empty(), "{collision}");
+    }
+    chapter.text = "Silver Finches nest here.".into();
+    assert!(rank(&[entry.clone(), chapter.clone()], "Kestrel", 128).is_empty());
+    chapter.text = "Silver Finch escaped. Mira Sol stayed.".into();
+    let hits = rank(&[entry, chapter], "Mira Sol", 128);
+    assert_eq!(hits[0].anchor.quote, "Mira Sol stayed.");
+    assert_eq!(hits[0].reason, "exact phrase");
 }
 
 /// Altered local metadata cannot turn a permitted chapter into a path to an excluded story.

@@ -3,6 +3,16 @@
 mod discovery;
 mod save;
 mod split;
+pub(super) use discovery::{MAX_FILE, MAX_FILES, MAX_TOTAL};
+
+/// A multipart root gives guidance only. Never open a path supplied by an outer inventory.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PartsIndex {
+    pub format: String,
+    pub version: u32,
+    pub parts: usize,
+}
 use super::Job;
 use crate::models::{
     import_export::{

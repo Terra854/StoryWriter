@@ -1,13 +1,16 @@
-/** Manual offline backups and independent restores share a native modal and a verified result. */
+/** Manual and daily backups and independent restores share a native modal. */
 import { open } from '@tauri-apps/plugin-dialog';
 import { type ComponentRef, useEffect, useRef, useState } from 'react';
 import { invokeCommand } from '../../shared/api/tauriClient';
+import type { DailyBackup } from './daily-backup';
+import { DailyBackupControls } from './daily-backup-controls';
 import './project-backup.css';
 
 /** Home offers restore even when the original project is no longer available. */
 interface BackupProps {
   projectPath?: string;
   dirty?: boolean;
+  daily?: DailyBackup;
   onClose: () => void;
 }
 
@@ -28,15 +31,19 @@ function defaultFolder(restore: boolean) {
 }
 
 /** Keep the original workspace open throughout both operations, including after a failure. */
-export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps) {
+export function ProjectBackupDialog({ projectPath, dirty, daily, onClose }: BackupProps) {
   const dialog = useRef<ComponentRef<'dialog'>>(null);
   const [restore, setRestore] = useState(!projectPath);
   const [backup, setBackup] = useState('');
   const [parent, setParent] = useState('');
   const [name, setName] = useState(() => defaultFolder(!projectPath));
-  const [busy, setBusy] = useState(false);
+  const [manualBusy, setBusy] = useState(false);
+  const busy = manualBusy || !!daily?.current?.busy;
+  const [dailyExpanded, setDailyExpanded] = useState<boolean>();
   const [message, setMessage] = useState('');
   const [result, setResult] = useState<CopySummary>();
+  // Only one copy action is available while configuring a daily destination.
+  const showingDaily = !!daily && !restore && (dailyExpanded ?? !!daily.current?.status.error);
   const source = restore ? backup : projectPath;
   const validName =
     !!name && name.trim() === name && !name.endsWith('.') && !/[\\/:*?"<>|]/.test(name);
@@ -64,7 +71,10 @@ export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps
         multiple: false,
         title: sourcePicker ? 'Choose backup folder' : 'Choose destination folder',
       });
-      if (path) (sourcePicker ? setBackup : setParent)(path);
+      if (path) {
+        if (showingDaily) setDailyExpanded(true);
+        (sourcePicker ? setBackup : setParent)(path);
+      }
     } catch {
       setMessage('Could not open the local folder picker. Try again in the desktop app.');
     } finally {
@@ -82,7 +92,11 @@ export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps
         await invokeCommand<CopySummary>(
           restore ? 'restore_project_backup' : 'create_project_backup',
           {
-            request: { source, destination_parent: parent, folder_name: name },
+            request: {
+              source,
+              destination_parent: parent,
+              folder_name: name,
+            },
           },
         ),
       );
@@ -131,6 +145,7 @@ export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps
                 disabled={busy}
                 onClick={() => {
                   setRestore(!restore);
+                  setDailyExpanded(false);
                   setName(defaultFolder(!restore));
                   setMessage('');
                   setParent('');
@@ -145,7 +160,7 @@ export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps
             </p>
             <p>
               Private drafts, app settings, credentials, caches, diagnostic captures and exports are
-              excluded.
+              excluded. Anyone with access to the backup folder can read the saved files.
             </p>
             {!restore && dirty && (
               <p className="project-backup-warning">
@@ -180,17 +195,34 @@ export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps
               </button>
               {parent && <p>{parent}</p>}
             </div>
-            <label>
-              New folder name
-              <input
+            {!restore && daily && (
+              <DailyBackupControls
+                daily={daily}
+                parent={parent}
                 disabled={busy}
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                aria-invalid={!validName}
+                expanded={showingDaily}
+                onToggle={() => {
+                  setDailyExpanded(!showingDaily);
+                  setMessage('');
+                  if (showingDaily) setParent('');
+                }}
               />
-            </label>
-            {!validName && (
-              <p>Enter one folder name without path separators or a trailing period.</p>
+            )}
+            {!showingDaily && (
+              <>
+                <label>
+                  New folder name
+                  <input
+                    disabled={busy}
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    aria-invalid={!validName}
+                  />
+                </label>
+                {!validName && (
+                  <p>Enter one folder name without path separators or a trailing period.</p>
+                )}
+              </>
             )}
             {busy && <p role="status">Waiting for the desktop operation to finish…</p>}
             {message && <p role="alert">{message}</p>}
@@ -201,7 +233,7 @@ export function ProjectBackupDialog({ projectPath, dirty, onClose }: BackupProps
         <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>
           Close
         </button>
-        {!result && (
+        {!result && !showingDaily && (
           <button
             type="button"
             className="btn-primary"

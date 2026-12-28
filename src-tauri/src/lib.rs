@@ -40,6 +40,7 @@ pub fn run() {
             cmd::project::remove_recent_project,
             cmd::project::workspace_summary_async,
             cmd::project_backup::create_project_backup,
+            cmd::project_backup::project_backup_schedule,
             cmd::project_backup::restore_project_backup,
             cmd::project::dispatch_active_document,
             cmd::project::read_project_document,

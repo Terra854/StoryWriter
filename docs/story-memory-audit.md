@@ -10,6 +10,36 @@ On a fresh Windows debug desktop run, two stories with identical chapter IDs and
 
 The [fixed retrieval test](../src-tauri/src/services/search/memory_tests.rs) used five labeled passages, a consistent control and a second, excluded story containing all five markers. All five literal targets were reachable. All five ranked searches returned the intended passage within the first five results under a 2,048-byte budget. There were zero missed targets, wrong-story matches, stale citations or false citations on this small lexical corpus. These checks measure retrieval and evidence handling. They do not establish literary judgment, paraphrase recall or live model quality.
 
+### Alternate names in ranked evidence
+
+When a question names a world entry unambiguously, the offline ranker can now return a manuscript passage that uses another name supplied by the author. For example, asking about a character by name can find a chapter that uses only their nickname. The preview identifies this as an **alternate world name or alias** and quotes the manuscript verbatim. A direct phrase match takes priority. Literal Find continues to use the exact wording entered.
+
+The ranker uses only the catalog already approved for that request. It checks ownership in both the question and the passage, so a shared nickname or a different, longer name cannot supply the match by itself. A separately approved fact with no access to its entry’s aliases supplies no private nickname. Expansion considers labels with at least three alphanumeric characters and at most 128 UTF-8 bytes. More than 24 distinct alternatives disables expansion for that query. The existing passage and byte budgets still apply.
+
+This lexical mode helps with names the author has recorded. It cannot infer unrelated paraphrases, a speaker’s identity, or what a character knows. A matched name is a retrieval clue and requires review.
+
+### Offline semantic evidence
+
+Optional semantic search compares the query and each permitted passage with a locally installed English embedding model. It reuses the source filters, draft overlays and scene rules from literal Find. With either mode, a dated fact restricted to specific viewpoints is omitted until the chosen viewpoint has learned it. Free-form writing can still disclose events that have no structured knowledge record.
+
+The [passage ranker](../src-tauri/src/services/search/retrieval/related.rs) retains cosine similarities of at least 0.30 and breaks ties by current story, source and location. A high similarity can still refer to an unrelated person or an opposite claim. Check the exact quote before drawing conclusions. An unavailable model or unusable query produces an explicit error. Passage vectors are discarded after scoring. Reopening another page repeats the scan, which can cost time on large projects.
+
+The ordinary tests use a deterministic encoder and never depend on installed weights. In a separate manual check with the installed model and a disposable project, the query “automobile” ranked “The car sped down the highway.” first at cosine 0.49. Its UTF-16 position after an emoji and a CRLF line break passed source revalidation. A literal search for the same query returned zero occurrences. This small example demonstrates navigation and wording variation. It cannot establish general retrieval quality.
+
+### Character knowledge and AI disclosure
+
+A scene with a viewpoint can use a restricted fact from its recorded learning year onward, subject to validity and authority. Disputes are resolved before applying the knowledge filter. A hidden competitor cannot make a visible claim conclusive. A missing viewpoint cannot supply a restricted fact. The author can still inspect and correct the original records. [Connection checks](../src-tauri/src/services/world_store/fact_context_tests.rs) exercise invalid targets, cause cycles, dates, version checks and history restore.
+
+The AI preview combines ordinary ranking and optional meaning matches within one byte budget after resolving required pins, exclusions and scene restrictions. Changing a learning year invalidated an earlier approval even when the cited words stayed the same. In a separate [disclosure check](../src-tauri/tests/ai_disclosure_tests.rs), the local model found “car” in an allowed draft while an excluded draft contained “automobile” verbatim. A test provider captured the permitted quotation and no excluded text. The ordinary test substitutes an absent model and verifies that dispatch is blocked.
+
+To repeat the optional local checks after installing the search model, use a fresh PowerShell session. These commands use synthetic material without a live chat server.
+
+```powershell
+$env:STORYWRITER_TEST_SEMANTIC_MODEL = '1'
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib installed_ -- --ignored --nocapture
+cargo test --locked --manifest-path src-tauri/Cargo.toml --test ai_disclosure_tests explicit_profile
+```
+
 ### Desktop timings after implementation
 
 Times are in milliseconds, using the same synthetic bodies and desktop commands as the [original measurements](#local-measurements). The cold column records one first query per size with no reusable index records. Other columns report the median of five warm trials. No inference was involved.

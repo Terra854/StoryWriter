@@ -178,11 +178,82 @@ fn import_reports_unsupported_material_without_inserting_private_text() {
     );
     let mut warnings = vec![];
     let result = read_docx(&bytes, &mut warnings).unwrap();
-    assert_eq!(result, "# A\n\nPresent*link*");
+    assert_eq!(result, "# A\n\nPresent*link*\n\n| Table |");
     let messages = warnings.join(" ").to_lowercase();
     for loss in ["comment", "footnote", "hidden", "tracked", "table", "image", "link"] {
         assert!(messages.contains(loss), "{loss} missing in {messages}");
     }
+}
+
+/// Keep cell boundaries, literal separators and Unicode without synthesizing headings that
+/// would split the manuscript. Statements on either side keep their original order.
+#[test]
+fn tables_preserve_rows_blank_cells_and_emphasis_without_chapter_markers() {
+    let bytes = foreign(
+        r#"<m:p><m:r><m:t>Before</m:t></m:r></m:p>
+        <m:tbl><m:tblPr/><m:tblGrid/><m:tr>
+          <m:tc><m:p><m:pPr><m:pStyle m:val="Heading1"/></m:pPr>
+            <m:r><m:t>Chapter 7</m:t><m:br/><m:t># Date</m:t></m:r></m:p></m:tc>
+          <m:tc><m:p/></m:tc>
+          <m:tc><m:p><m:r><m:rPr><m:b/></m:rPr><m:t>Été</m:t></m:r></m:p>
+            <m:p><m:r><m:t>A|B</m:t></m:r></m:p></m:tc>
+        </m:tr><m:tr>
+          <m:tc><m:p><m:r><m:t>Next</m:t></m:r></m:p></m:tc>
+          <m:tc><m:p><m:r><m:t>船</m:t></m:r></m:p></m:tc>
+          <m:tc><m:p/></m:tc>
+        </m:tr></m:tbl>
+        <m:p><m:r><m:t>After</m:t></m:r></m:p>"#,
+        &[],
+    );
+    let mut warnings = vec![];
+    assert_eq!(
+        read_docx(&bytes, &mut warnings).unwrap(),
+        "Before\n\n| Chapter 7 # Date |  | **Été** / A\\|B |\n| Next | 船 |  |\n\nAfter"
+    );
+    assert!(warnings.iter().any(|w| w.contains("Table headings")));
+}
+
+/// A row deletion is stored in row properties, outside its paragraphs. Similarly,
+/// a merged continuation or nested drawing must not leak older text into a visible row.
+#[test]
+fn table_only_documents_exclude_private_and_superseded_cells() {
+    let bytes = foreign(
+        r#"<m:tbl>
+          <m:tr><m:trPr><m:del/></m:trPr><m:tc><m:p><m:r><m:t>Deleted row</m:t></m:r></m:p></m:tc></m:tr>
+          <m:tr>
+            <m:tc><m:tcPr><m:cellDel/></m:tcPr><m:p><m:r><m:t>Removed</m:t></m:r></m:p></m:tc>
+            <m:tc><m:tcPr><m:gridSpan m:val="999999999"/></m:tcPr>
+              <m:p><m:ins><m:r><m:t>Visible</m:t></m:r></m:ins>
+                <m:moveFrom><m:r><m:t>Moved</m:t></m:r></m:moveFrom>
+                <m:del><m:r><m:t>Deleted</m:t></m:r></m:del>
+                <m:r><m:rPr><m:vanish/></m:rPr><m:t>Hidden</m:t></m:r>
+                <m:r><m:drawing><m:t>Object</m:t></m:drawing></m:r>
+                <m:r><m:instrText>Private field</m:instrText></m:r>
+              </m:p>
+              <m:tbl><m:tr><m:tc><m:p><m:r><m:t>Nested</m:t></m:r></m:p></m:tc></m:tr></m:tbl>
+            </m:tc>
+            <m:tc><m:tcPr><m:vMerge/></m:tcPr><m:p><m:r><m:t>Old</m:t></m:r></m:p></m:tc>
+          </m:tr>
+        </m:tbl>"#,
+        &[("word/comments.xml", "<comments>Private note</comments>")],
+    );
+    let mut warnings = vec![];
+    assert_eq!(read_docx(&bytes, &mut warnings).unwrap(), "| Visible |  |");
+    let messages = warnings.join(" ").to_lowercase();
+    for loss in ["tracked", "hidden", "merged", "nested", "images", "comments", "fields"] {
+        assert!(messages.contains(loss), "{loss} missing in {messages}");
+    }
+}
+
+/// A hidden-only table must still fail the visible-text check, even with multiple cells.
+#[test]
+fn blank_table_delimiters_cannot_be_imported_as_writing() {
+    let bytes = foreign(
+        r#"<m:tbl><m:tr><m:tc><m:p><m:r><m:rPr><m:webHidden/></m:rPr>
+        <m:t>Private</m:t></m:r></m:p></m:tc><m:tc><m:p/></m:tc></m:tr></m:tbl>"#,
+        &[],
+    );
+    assert!(read_docx(&bytes, &mut vec![]).unwrap_err().contains("no supported"));
 }
 
 /// Word can split a single emphasized word into several runs at a bookmark or proofing mark.

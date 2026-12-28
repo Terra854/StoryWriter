@@ -4,6 +4,16 @@ Reviewed commit `3bbdfdb` on Windows, 2026-12-27. All projects, world records an
 
 ## Implementation follow-up
 
+### Bounded chapter and world-entry metadata reads
+
+Workspace loading now enumerates and sorts JSON sidecar paths before reading them. Folders with fewer than 32 sidecars stay serial. Larger scans use up to four readers, each at most one result ahead of the caller. The caller drains results in path order, checks cancellation between files and waits for outstanding reads before returning. Existing chapter display order and world category/name sorting still apply. Matching world labels use the sorted file paths to break ties. Invalid chapter metadata still fails the read, while an unreadable world entry is skipped as before.
+
+A Windows debug probe used six fresh directories, each containing 1,000 JSON entries and 1,000 Markdown notes. The serial and bounded readers each ran on three directories, with three repeat scans per directory. Median time for enumeration and JSON decoding on the first scan was 63.1 ms serial and 33.5 ms bounded. The nine repeat scans per reader had medians of 46.3 ms and 32.0 ms respectively. Each trial checked the complete sequence of IDs after sorting. The timing probe ran alongside other builds and used freshly written files that could be in the OS cache. It excludes prose, link resolution, final display sorting and UI work. The earlier whole-workspace figures below measure a different operation.
+
+A second run using the same method measured first-scan medians of 41.0 ms serial and 31.5 ms bounded, with repeat medians of 29.6 ms and 24.4 ms. Run `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib metadata_read_tests -- --include-ignored --nocapture --test-threads=1` to repeat the probe and the cancellation and ordering checks. Timing has no pass threshold. Ordinary test runs skip the timing probe.
+
+### Editor measurements
+
 The production benchmark (`npm run bench:editor`) measured 100 keys in each of three runs per case immediately before and after the editor optimizations. Each number below is the median of the three p95 intervals from keydown to the second animation frame, in milliseconds. The baseline used the same fixtures and build mode. The smaller exploratory samples later in the report use a different statistic.
 
 | Approximate words | Entries | Apostrophe | Before | After |

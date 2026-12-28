@@ -111,6 +111,7 @@ pub(crate) fn read_workspace_with_check(
 
     if stories_root.exists() {
         for entry in fs::read_dir(&stories_root).map_err(|error| error.to_string())? {
+            check()?;
             let entry = entry.map_err(|error| error.to_string())?;
             if !entry.path().is_dir() {
                 continue;
@@ -147,6 +148,7 @@ pub(crate) fn read_workspace_with_check(
         crate::services::world_store::create_world_entries::read_entries_with_check(root, check)?;
     // Projecting links is read-only. Never rewrite author files during a refresh.
     for document in documents.iter_mut().filter(|doc| !doc.entity_links.is_empty()) {
+        check()?;
         let body =
             manuscript_metadata_path(root, &document.story_id, &document.id)?.with_extension("md");
         if let Ok(content) = fs::read_to_string(body) {
@@ -758,31 +760,20 @@ fn write_initial_story(
     Ok(())
 }
 
-/// Implements the read story documents operation for Project lifecycle.
+/// Read chapter sidecars without loading prose. A malformed chapter must fail the workspace
+/// read so a structural change cannot accidentally omit that chapter from its inventory.
 fn read_story_documents(
     root: &Path,
     story_id: &str,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<Vec<ManuscriptDocument>, String> {
-    let mut documents = Vec::new();
     let manuscript_root = root.join("stories").join(story_id).join("manuscript");
     if !manuscript_root.exists() {
-        return Ok(documents);
+        return Ok(Vec::new());
     }
-
-    for entry in fs::read_dir(manuscript_root).map_err(|error| error.to_string())? {
-        check()?;
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let content = fs::read_to_string(entry.path()).map_err(|error| error.to_string())?;
-        let document: ManuscriptDocument =
-            serde_json::from_str(&content).map_err(|error| error.to_string())?;
-        documents.push(document);
-    }
-
-    Ok(documents)
+    super::json_store::read_metadata_folder(&manuscript_root, check, |path| {
+        read_json::<ManuscriptDocument>(path).map(Some)
+    })
 }
 
 /// Implements the read document metadata operation for Project lifecycle.

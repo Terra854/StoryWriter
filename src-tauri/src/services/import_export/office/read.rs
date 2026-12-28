@@ -245,6 +245,131 @@ fn inline(
     Ok(())
 }
 
+/// Use the same visibility, revision and emphasis rules inside a cell and in ordinary prose.
+fn paragraph(node: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, String> {
+    let mut runs = Vec::new();
+    inline(node, &mut runs, warnings, 0)?;
+    let mut text = String::new();
+    for span in runs {
+        append_span(&mut text, span);
+    }
+    Ok(text)
+}
+
+/// A cell can contain several paragraphs. Keep them on one line so a cell that looks
+/// like a chapter heading or scene break cannot split the surrounding manuscript.
+fn cell_text(cell: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, String> {
+    let mut cell_text = String::new();
+    for block in cell.children().filter(Node::is_element) {
+        match word_name(block) {
+            "p" => {
+                // List numbers and heading levels belong to the cell's presentation only.
+                if heading(block, warnings) > 0 {
+                    warn(warnings, "Table headings are converted to ordinary cell text.");
+                }
+                let text = paragraph(block, warnings)?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if !cell_text.is_empty() {
+                    cell_text.push_str(" / ");
+                }
+                for character in text.chars() {
+                    match character {
+                        '\r' | '\n' | '\t' => cell_text.push(' '),
+                        '|' | '\\' => {
+                            cell_text.push('\\');
+                            cell_text.push(character);
+                        }
+                        _ => cell_text.push(character),
+                    }
+                }
+            }
+            "tcPr" | "bookmarkStart" | "bookmarkEnd" => {}
+            "tbl" => warn(warnings, "Nested tables are omitted."),
+            _ => warn(warnings, "Unsupported table cell content is omitted."),
+        }
+    }
+    Ok(cell_text)
+}
+
+/// Import only direct, visible rows and cells. Never enumerate descendants of a deleted
+/// row or a drawing. Merged regions contribute no synthetic cells based on untrusted spans.
+fn table_text(table: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, String> {
+    warn(warnings, "Tables become text rows with cells separated by | and paragraphs by /. Table layout is omitted.");
+    let mut text = String::new();
+    for row in table.children().filter(Node::is_element) {
+        match word_name(row) {
+            "tblPr" | "tblGrid" | "bookmarkStart" | "bookmarkEnd" => continue,
+            "tr" => {}
+            _ => {
+                warn(warnings, "Unsupported table sections are omitted.");
+                continue;
+            }
+        }
+        if let Some(props) = child(row, "trPr") {
+            if child(props, "del").is_some() {
+                warn(warnings, "Tracked changes are flattened. Deleted table rows are omitted.");
+                continue;
+            }
+            if child(props, "ins").is_some() {
+                warn(warnings, "Tracked table insertions use their final text.");
+            }
+        }
+        let mut cells = Vec::new();
+        for cell in row.children().filter(Node::is_element) {
+            match word_name(cell) {
+                "trPr" | "tblPrEx" | "bookmarkStart" | "bookmarkEnd" => continue,
+                "tc" => {}
+                _ => {
+                    warn(warnings, "Unsupported table row content is omitted.");
+                    continue;
+                }
+            }
+            if let Some(props) = child(cell, "tcPr") {
+                if child(props, "cellDel").is_some() {
+                    warn(
+                        warnings,
+                        "Tracked changes are flattened. Deleted table cells are omitted.",
+                    );
+                    continue;
+                }
+                if child(props, "cellIns").is_some() {
+                    warn(warnings, "Tracked table insertions use their final text.");
+                }
+                if ["gridSpan", "vMerge", "hMerge", "cellMerge"]
+                    .iter()
+                    .any(|name| child(props, name).is_some())
+                {
+                    warn(warnings, "Merged table layout is omitted. Check cell alignment.");
+                }
+                if ["vMerge", "hMerge"]
+                    .iter()
+                    .any(|name| child(props, name).is_some_and(|merge| value(merge) != "restart"))
+                {
+                    // Continuation cells can contain superseded, non-displayed text.
+                    cells.push(String::new());
+                    continue;
+                }
+            }
+            cells.push(cell_text(cell, warnings)?);
+        }
+        // Separators alone must never turn a blank or fully hidden document into prose.
+        if cells.iter().any(|cell| !cell.is_empty()) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("| ");
+            text.push_str(&cells.join(" | "));
+            text.push_str(" |");
+            if text.len() as u64 > BODY_LIMIT {
+                return Err(LIMIT.into());
+            }
+        }
+    }
+    Ok(text)
+}
+
 /// Read only the main Word part after checking both the content type and primary relationship.
 pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, String> {
     if bytes.len() > 32 * 1024 * 1024 {
@@ -287,28 +412,25 @@ pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, Str
         match word_name(node) {
             "p" => {
                 let level = heading(node, warnings);
-                let mut runs = Vec::new();
-                inline(node, &mut runs, warnings, 0)?;
-                let mut text = String::new();
-                for span in runs {
-                    append_span(&mut text, span);
-                }
+                let mut text = paragraph(node, warnings)?;
                 if level > 0 && !text.trim().is_empty() {
                     text = format!("{} {text}", "#".repeat(level));
                 }
                 paragraphs.push(text);
             }
-            "tbl" => warn(
-                warnings,
-                "Tables are omitted. Copy any required cells into paragraphs before importing.",
-            ),
+            "tbl" => {
+                let text = table_text(node, warnings)?;
+                if !text.is_empty() {
+                    paragraphs.push(text);
+                }
+            }
             "sectPr" | "bookmarkStart" | "bookmarkEnd" => {}
             _ => warn(warnings, "Unsupported Word sections and embedded content are omitted."),
         }
     }
     let text = paragraphs.join("\n\n");
     if text.trim().is_empty() {
-        return Err("The Word document has no supported, visible paragraph text.".into());
+        return Err("The Word document has no supported, visible paragraph or table text.".into());
     }
     warn(
         warnings,

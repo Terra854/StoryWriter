@@ -13,10 +13,10 @@ pub fn time_aware_world_state(
     request: TimeAwareWorldStateRequest,
 ) -> Result<TimeAwareWorldStateResponse, String> {
     let details = read_world_entry(ReadWorldEntryRequest {
-        project_path: request.project_path,
+        project_path: request.project_path.clone(),
         entry_id: request.entry_id,
     })?;
-    let research = super::fact_policy::classify_facts(&details.facts, None);
+    let research = details.assessments;
     // Retain the historical author-research list separately from current scene evidence.
     let context_facts = details
         .facts
@@ -29,7 +29,11 @@ pub fn time_aware_world_state(
         cutoff: Some(request.year),
         viewpoint_id: None,
     };
-    let states = super::fact_policy::classify_facts(&details.facts, Some(&scene));
+    let states = super::fact_policy::classify_project_facts(
+        std::path::Path::new(&request.project_path),
+        &details.facts,
+        Some(&scene),
+    );
     let (mut active_facts, mut inactive_facts) = (vec![], vec![]);
     for (fact, state) in details.facts.into_iter().zip(states) {
         if state.eligible {

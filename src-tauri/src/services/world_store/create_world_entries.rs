@@ -1,6 +1,5 @@
 // Implements worldbuilding persistence and projections for Create world entries. World
 // documents remain editable project files while derived views are rebuilt from them.
-use std::fs;
 use std::path::Path;
 
 use crate::models::world_entry::WorldEntry;
@@ -11,7 +10,7 @@ use crate::services::document_store::{
     retired::is_retired,
     structural::{ensure_folder, occupied, pretty},
 };
-use crate::services::project_store::json_store::read_json;
+use crate::services::project_store::json_store::{read_json, read_metadata_folder};
 use crate::services::project_store::manifest_repository::read_manifest;
 use crate::services::project_store::project_lifecycle;
 
@@ -106,17 +105,9 @@ pub(crate) fn read_entries_with_check(
         return Ok(Vec::new());
     }
 
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(entries_root).map_err(|error| error.to_string())? {
-        check()?;
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(world_entry) = read_json::<WorldEntry>(entry.path()) {
-            entries.push(world_entry);
-        }
-    }
+    // Preserve the existing projection rule: one unreadable record does not hide its peers.
+    let mut entries =
+        read_metadata_folder(&entries_root, check, |path| Ok(read_json::<WorldEntry>(path).ok()))?;
 
     entries.sort_by_cached_key(|entry| (slugify(&entry.category_id), slugify(&entry.name)));
     Ok(entries)

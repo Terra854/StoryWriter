@@ -20,9 +20,11 @@ pub fn read_world_entry_checked(
     request: ReadWorldEntryRequest,
     temporal: Option<crate::models::story_memory::ScenePolicy>,
 ) -> Result<WorldEntryDetailsResponse, String> {
+    let path = request.project_path.clone();
     let mut details = read_world_entry(request)?;
     if temporal.is_some() {
-        details.assessments = crate::services::world_store::fact_policy::classify_facts(
+        details.assessments = crate::services::world_store::fact_policy::classify_project_facts(
+            std::path::Path::new(&path),
             &details.facts,
             temporal.as_ref(),
         );
@@ -64,7 +66,7 @@ pub fn reject_world_entry_edit_proposal(
     crate::services::world_store::edit_world_entries::reject_world_entry_edit_proposal(request)
 }
 
-/// Change exactly one provisional claim after author review and a complete version check.
+/// Change one proposal or set the context of an author-approved fact under a version check.
 #[tauri::command]
 pub fn review_world_fact(
     request: crate::models::world_store_edit_world_entries::ReviewWorldFactRequest,

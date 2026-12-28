@@ -21,8 +21,112 @@ const chapters = [
   { id: 'three', title: 'Three', error: 'Unavailable', records: [] },
 ];
 
+/** jsdom lacks pointer capture and layout. Provide only those two boundaries for hit testing. */
+function drop(grip: HTMLElement, target: HTMLElement, after = false) {
+  const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => target });
+  const box = vi.spyOn(target, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 100, 40));
+  const pointer = { button: 0, isPrimary: true, pointerId: 1, clientY: after ? 35 : 5 };
+  grip.setPointerCapture = vi.fn();
+  try {
+    fireEvent.pointerDown(grip, pointer);
+    fireEvent.pointerUp(grip, pointer);
+  } finally {
+    box.mockRestore();
+    if (hit) Object.defineProperty(document, 'elementFromPoint', hit);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
+  }
+}
+
+/** A lower-half drop uses the post-removal index. Dropping in place must do nothing. */
+it('requests a forward reorder only when the final position changes', async () => {
+  const invoke = vi
+    .mocked(invokeCommand)
+    .mockReset()
+    .mockResolvedValueOnce({ chapters, history: [] })
+    .mockResolvedValue({ token: 'checked', changes: [] });
+  const publish = vi.fn();
+  const { container } = render(
+    <StoryOutline
+      workspace={workspace}
+      storyId="s"
+      tabs={[]}
+      onJump={vi.fn()}
+      onClose={vi.fn()}
+      onPublish={publish}
+    />,
+  );
+  await screen.findByText(/3 words · 3 scenes/);
+  const grip = container.querySelector<HTMLElement>('.scene-grip')!;
+  const next = container.querySelectorAll<HTMLElement>('.scene-row')[1];
+  drop(grip, next);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  drop(grip, next, true);
+  await screen.findByText('Review scene change');
+  expect(invoke).toHaveBeenLastCalledWith('review_scene_change', {
+    path: 'local',
+    token: null,
+    request: {
+      project: 'p',
+      story: 's',
+      guards: [{ id: 'one', version: 'v' }],
+      action: { kind: 'move', index: 0, to: 1 },
+    },
+  });
+  expect(publish).not.toHaveBeenCalled();
+});
+
+/** An empty destination still needs its own version and cannot become dirty during review. */
+it('checks both versions for a dropped transfer and blocks a newly dirty destination', async () => {
+  const invoke = vi
+    .mocked(invokeCommand)
+    .mockReset()
+    .mockResolvedValueOnce({
+      chapters: [chapters[0], { ...chapters[1], body: '', version: 'empty' }, chapters[2]],
+    })
+    .mockResolvedValue({ token: 'checked', changes: [] });
+  const publish = vi.fn();
+  const tab = createOpenDocumentTab({
+    title: 'Two',
+    storyId: 's',
+    documentId: 'two',
+    content: '',
+    diskVersion: 'empty',
+  });
+  const props = { workspace, storyId: 's', onPublish: publish, onJump: vi.fn(), onClose: vi.fn() };
+  const { container, rerender } = render(<StoryOutline {...props} tabs={[tab]} />);
+  const empty = await screen.findByText('Empty chapter');
+  const grip = container.querySelectorAll<HTMLElement>('.scene-grip')[1];
+  drop(grip, screen.getByText('Unavailable'));
+  expect(invoke).toHaveBeenCalledTimes(1);
+  drop(grip, empty);
+  await screen.findByText('Review scene change');
+  expect(invoke).toHaveBeenLastCalledWith('review_scene_change', {
+    path: 'local',
+    token: null,
+    request: {
+      project: 'p',
+      story: 's',
+      guards: [
+        { id: 'one', version: 'v' },
+        { id: 'two', version: 'empty' },
+      ],
+      action: { kind: 'move', index: 1, to: 0 },
+    },
+  });
+  rerender(
+    <StoryOutline
+      {...props}
+      tabs={updateOpenDocumentTab([tab], tab.id, { content: 'New work' })}
+    />,
+  );
+  fireEvent.click(screen.getByText('Apply change'));
+  expect(await screen.findByText(/Save or resolve changes in Two/)).toBeVisible();
+  expect(publish).not.toHaveBeenCalled();
+});
+
 it('uses qualified drafts, counts empty edits once and opens the exact raw range', async () => {
-  vi.mocked(invokeCommand).mockResolvedValue({ chapters, history: [] });
+  vi.mocked(invokeCommand).mockReset().mockResolvedValue({ chapters, history: [] });
   const tab = createOpenDocumentTab({
     title: 'Two',
     storyId: 's',

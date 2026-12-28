@@ -73,7 +73,10 @@ export function ScenePolicyFields({
               ))}
             </select>
           </label>
-          <p>Character knowledge is unknown. A date alone cannot establish what someone knows.</p>
+          <p>
+            Restricted facts require a matching viewpoint and a year on or after the character
+            learned them. Unrestricted facts may still be unknown to the character.
+          </p>
           {!validScene(value) && <p role="status">Enter a whole year for this scene.</p>}
         </>
       )}

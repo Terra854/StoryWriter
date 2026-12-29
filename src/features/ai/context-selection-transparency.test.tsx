@@ -733,6 +733,111 @@ it('previews meaning matches separately and clears the option for active-only sc
   });
 });
 
+/** The surrounding text comes from the native snapshot, including the choice to cross scenes. */
+it('shows the exact selection excerpt and requires a new preview to expand it', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  bridge.mockImplementation(async (command, args) => {
+    const response = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return response;
+    const { scope } = args?.request as { scope: AiScope };
+    const expanded = scope.selection_context === 'nearby';
+    return {
+      ...(response as object),
+      evidence: [],
+      blockers: [],
+      selection: {
+        selected: 'Needle',
+        excerpt: '🌊 [selected text] starts here.' + (expanded ? '\r\n***\r\nLater secret.' : ''),
+        before_bytes: 5,
+        after_bytes: expanded ? 33 : 13,
+        needs_choice: false,
+      },
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  const binding = session.bind('tab-a', 'local', {
+    policy: { mode: 'scene', cutoff: 5 },
+    mixed: true,
+    selectionInside: true,
+    label: 'Scene 1',
+  });
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = rewriteSelection('project', {
+      ...doc,
+      loadedDocument: { ...doc, content: '🌊 Needle starts here.\r\n***\r\nLater secret.' },
+      selection: { start: 3, end: 9, text: 'Needle' },
+      aiOperation: binding,
+    }).catch((e) => e);
+  });
+  const first = session.snapshot()!;
+  expect(first.scope.strict_scene).toBe(true);
+  expect(screen.getByText('Needle')).toBeVisible();
+  expect(screen.getByText(/5 bytes before/)).toBeVisible();
+  expect(screen.getByText('🌊 [selected text] starts here.')).toBeVisible();
+  expect(screen.queryByText(/Later secret/)).toBeNull();
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText('Surrounding text'), { target: { value: 'nearby' } });
+  });
+  expect(session.snapshot()?.id).not.toBe(first.id);
+  expect(screen.getByText(/Later secret/).textContent).toContain('\r\n***\r\nLater secret.');
+  expect(bridge.mock.calls.some(([command]) => command === 'rewrite_selection')).toBe(false);
+  await act(async () => {
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await pending;
+  });
+});
+
+/** A whole-target exception belongs to the current scene decision only. */
+it('asks for full-target consent again when the cutoff changes', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  bridge.mockImplementation(async (command, args) => {
+    const response = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return response;
+    const { scope } = args?.request as { scope: AiScope };
+    return {
+      ...(response as object),
+      active_text: 'An uncertain chapter.',
+      target_warning: 'Missing scene dates',
+      blockers: scope.allow_full_target ? [] : ['Review the current document.'],
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  const binding = session.bind('tab-a', 'local', {
+    policy: { mode: 'scene', cutoff: 5 },
+    mixed: false,
+    label: 'Scene 1',
+  });
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Check',
+      aiOperation: binding,
+    }).catch((e) => e);
+  });
+  const approve = () => screen.getByRole('button', { name: 'Approve and send' });
+  expect(approve()).toBeDisabled();
+  await act(async () => {
+    fireEvent.click(screen.getByLabelText(/Allow the full current document/));
+  });
+  expect(approve()).toBeEnabled();
+  fireEvent.change(screen.getByLabelText('Scene year'), { target: { value: '4' } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Apply scene' }));
+  });
+  expect(approve()).toBeDisabled();
+  expect(screen.getByLabelText(/Allow the full current document/)).not.toBeChecked();
+  await act(async () => {
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await pending;
+  });
+});
+
 /** Whole-chapter review must not silently apply a flashback cutoff to later scenes. */
 it('explains mixed dates in preview and allows an explicit scene choice without dispatch', async () => {
   installBridge();

@@ -61,3 +61,32 @@ it('keeps the correct year and selection boundaries across Windows line endings'
   ).toMatchObject({ mixed: true, selectionInside: false });
   expect(suggestScene(choices, body, { offset: 9 }, workspace)?.policy).toBeNull();
 });
+
+/** A viewpoint from an unrelated folder or a repeated identity cannot supply a scene policy. */
+it('withholds foreign and ambiguous viewpoints and offers existing references for repair', () => {
+  const workspace = {
+    project_id: 'owner',
+    world_entries: [
+      { id: 'actor', name: 'Foreign', project_id: 'other' },
+      { id: 'twin', name: 'Twin 1', project_id: 'owner' },
+      { id: 'twin', name: 'Twin 2', project_id: 'owner' },
+    ],
+  } as ProjectWorkspace;
+  for (const pov of ['actor', 'twin']) {
+    expect(
+      suggestScene([{ index: 0, year: 1400, pov }], 'First', { offset: 1 }, workspace)?.policy,
+    ).toBeNull();
+  }
+  render(
+    <ScenePlanForm
+      workspace={workspace}
+      plan={{ pov: 'actor' }}
+      busy={false}
+      onReview={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+  expect(screen.getByLabelText('Viewpoint')).toHaveDisplayValue('Missing entry (actor)');
+  expect(screen.queryByText('Foreign · actor')).toBeNull();
+  expect(screen.queryByText('Twin 1 · twin')).toBeNull();
+});

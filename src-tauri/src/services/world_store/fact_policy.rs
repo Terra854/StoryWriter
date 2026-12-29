@@ -82,6 +82,10 @@ fn assess(f: &WorldFact, policy: Option<&ScenePolicy>) -> FactAssessment {
             return result("expired", false, "Ended before the scene.");
         }
     }
+    // The end of a reign, relationship or lifetime can itself be a future spoiler.
+    if policy.is_some_and(|p| p.mode == "scene") {
+        return result("accepted", true, "Author-approved and valid at the scene cutoff.");
+    }
     let from = f.valid_from.map_or("unknown".into(), |year| year.to_string());
     let to = f.valid_to.map_or("unknown".into(), |year| year.to_string());
     result("accepted", true, &format!("Author-approved. Valid from {from} to {to}."))

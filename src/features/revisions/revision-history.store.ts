@@ -11,6 +11,14 @@ import type {
   RevisionTarget,
 } from './revision-history.types';
 
+/** This local marker survives spreading during staging but cannot come from provider JSON. */
+export const revisionSplice = Symbol('reviewed revision');
+
+/** Only a local history preview may stage blank replacements or zero-width insertions. */
+export type ReviewedSplice = SelectionAiSuggestion & {
+  [revisionSplice]?: { before: string; after: string };
+};
+
 /**
  * Performs the revision Target From Document operation used by the Revision history workflow.
  */
@@ -131,7 +139,7 @@ export function revisionPreviewInlineSuggestion(
   currentContent: string,
   revisionContent: string,
   revision: RevisionRecord,
-): SelectionAiSuggestion | null {
+): ReviewedSplice | null {
   if (currentContent === revisionContent) return null;
 
   const range = changedRange(currentContent, revisionContent);
@@ -140,6 +148,7 @@ export function revisionPreviewInlineSuggestion(
 
   return {
     id: `revision_preview_${revision.id}`,
+    [revisionSplice]: { before: currentContent, after: revisionContent },
     workflow: 'revision_history',
     title: 'Revision preview ready',
     explanation: `Previewing ${revision.summary || 'saved revision'} inline.`,
@@ -173,6 +182,12 @@ function changedRange(currentContent: string, revisionContent: string) {
     prefixLength += 1;
   }
 
+  // Keep emoji and each CRLF intact in both the old and the new suggestion range.
+  const splits = (text: string, at: number) =>
+    (text[at - 1] === '\r' && text[at] === '\n') ||
+    (/[\uD800-\uDBFF]/.test(text.charAt(at - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(at)));
+  if (splits(currentContent, prefixLength) || splits(revisionContent, prefixLength)) prefixLength--;
+
   let suffixLength = 0;
   while (
     suffixLength < minLength - prefixLength &&
@@ -181,6 +196,11 @@ function changedRange(currentContent: string, revisionContent: string) {
   ) {
     suffixLength += 1;
   }
+  if (
+    splits(currentContent, currentContent.length - suffixLength) ||
+    splits(revisionContent, revisionContent.length - suffixLength)
+  )
+    suffixLength--;
 
   return {
     currentStart: prefixLength,

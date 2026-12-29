@@ -7,11 +7,12 @@ import type {
 } from '../workspace/projectWorkspace.types';
 import { bindEntityLink } from './inline-entity-links.api';
 import { resolveEntityMentions, type EntityMention } from './inline-entity-links.store';
-import type { BoundEntityLinks } from './inline-entity-links.types';
+import type { BoundEntityLinks, LinkReviewOwner } from './inline-entity-links.types';
 
 /** The shell owns open documents. Only a refreshed link list and disk version flow back. */
 interface EntityMentionChoicesProps {
   projectPath: string;
+  owner: LinkReviewOwner;
   document: ProjectDocumentContent;
   text: string;
   dirty?: boolean;
@@ -25,7 +26,13 @@ export function EntityMentionChoices(props: EntityMentionChoicesProps) {
   if (!document || document.story_id === 'world-entry') return null;
   return (
     <Choices
-      key={JSON.stringify([projectPath, document.story_id, document.document_id])}
+      key={JSON.stringify([
+        projectPath,
+        props.owner.project_id,
+        props.owner.resolved_root,
+        document.story_id,
+        document.document_id,
+      ])}
       {...props}
     />
   );
@@ -34,6 +41,7 @@ export function EntityMentionChoices(props: EntityMentionChoicesProps) {
 /** Show the actual surrounding prose so repeated names can be disambiguated by occurrence. */
 function Choices({
   projectPath,
+  owner,
   document,
   text,
   entries,
@@ -53,7 +61,12 @@ function Choices({
         !mentions.some((m) => m.text === link.text && m.candidates.length)),
   );
   if (!ambiguous.length && !missing.length) return null;
-  const unsaved = dirty || !document.disk_version || text !== document.content;
+  const unsaved =
+    dirty ||
+    !document.disk_version ||
+    text !== document.content ||
+    !owner.resolved_root ||
+    !owner.project_id;
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
 
   /** The desktop rechecks both quote and version inside the editor save lock. */
@@ -63,6 +76,7 @@ function Choices({
     setError('');
     try {
       const response = await bindEntityLink(projectPath, {
+        owner,
         storyId: document.story_id,
         documentId: document.document_id,
         entryId,
@@ -98,9 +112,14 @@ function Choices({
         <div key={`${m.start}:${m.end}`}>
           <p>
             {m.unresolved && <span>Check previous link · </span>}
-            {Array.from(text.slice(0, m.start)).slice(-22).join('')}
+            {/* Two UTF-16 units per scalar are enough to retain the 22 nearest characters. */}
+            {Array.from(text.slice(Math.max(0, m.start - 44), m.start))
+              .slice(-22)
+              .join('')}
             <strong>{m.text}</strong>
-            {Array.from(text.slice(m.end)).slice(0, 22).join('')}
+            {Array.from(text.slice(m.end, m.end + 44))
+              .slice(0, 22)
+              .join('')}
           </p>
           <div role="group" aria-label={`Link ${m.text} at position ${m.start + 1}`}>
             {m.candidates.map((id) => {

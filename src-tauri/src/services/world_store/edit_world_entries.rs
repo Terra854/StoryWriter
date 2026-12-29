@@ -199,8 +199,17 @@ pub fn update_world_entry_bound(
         .ok_or("Invalid world entry.")?
         .extend(values.as_object().ok_or("Invalid world entry.")?.clone());
     let metadata = serde_json::to_string_pretty(&metadata).map_err(|e| e.to_string())?;
-    publish_entry(tx, root, current, metadata, notes, raw_facts, revision_source, revision_summary)
-        .map(|(saved, _)| saved)
+    publish_entry(
+        tx,
+        root,
+        current,
+        metadata,
+        notes,
+        Some(raw_facts),
+        revision_source,
+        revision_summary,
+    )
+    .map(|(saved, _)| saved)
 }
 
 /// Reuse one publication path for prose saves, single-fact decisions and restoration.
@@ -210,7 +219,7 @@ fn publish_entry(
     current: EntrySnapshot,
     metadata: String,
     notes: String,
-    raw_facts: String,
+    raw_facts: Option<String>,
     source: &str,
     summary: &str,
 ) -> Result<(WorldEntryDetailsResponse, Option<Revision>), String> {
@@ -221,10 +230,10 @@ fn publish_entry(
     {
         return Err("World revision belongs to a different entry.".into());
     }
-    let facts = parse_world_facts(&raw_facts, &entry.id)?;
-    let version = disk_version(&[Some(&metadata), Some(&notes), Some(&raw_facts)]);
+    let facts = parse_world_facts(raw_facts.as_deref().unwrap_or_default(), &entry.id)?;
+    let version = disk_version(&[Some(&metadata), Some(&notes), raw_facts.as_deref()]);
     let metadata_version = disk_version(&[Some(&metadata)]);
-    let facts_version = disk_version(&[Some(&raw_facts)]);
+    let facts_version = disk_version(&[raw_facts.as_deref()]);
     // These older full-form APIs promise a workspace. Finish fallible reads before publication
     // so a broken unrelated descriptor can never turn a committed write into an error.
     let mut workspace = project_lifecycle::read_workspace(root)?;
@@ -244,7 +253,12 @@ fn publish_entry(
             notes.clone(),
         )?;
         tx.stage(&entry_path(root, &entry.id), Some(current.metadata.clone()), metadata)?;
-        tx.stage(&facts_path(root, &entry.id), current.raw_facts.clone(), raw_facts)?;
+        let path = facts_path(root, &entry.id);
+        match (current.raw_facts.clone(), raw_facts) {
+            (prior, Some(after)) => tx.stage(&path, prior, after)?,
+            (Some(prior), None) => tx.remove_facts(&path, prior)?,
+            (None, None) => tx.expect_absent_facts(&path)?,
+        }
         let target = world_entry_target(&entry.id, &current.entry.name);
         let revision = if crate::services::revisions::revision_history::milestone_due(
             root, &target, source,
@@ -441,8 +455,17 @@ pub fn review_world_fact_with_drafts(
     };
     let metadata = current.metadata.clone();
     let notes = current.notes.clone();
-    publish_entry(tx, root, current, metadata, notes, serialize_facts(&facts)?, "manual", summary)
-        .map(|(saved, _)| saved)
+    publish_entry(
+        tx,
+        root,
+        current,
+        metadata,
+        notes,
+        Some(serialize_facts(&facts)?),
+        "manual",
+        summary,
+    )
+    .map(|(saved, _)| saved)
 }
 
 /// Implements the propose world entry edit operation for Edit world entries.
@@ -562,8 +585,25 @@ pub(crate) fn restore_world_entry_checked(
     summary: &str,
 ) -> Result<(WorldEntryDetailsResponse, Option<Revision>), String> {
     let tx = SaveTransaction::begin(root)?;
+    restore_world_locked(tx, root, entry_id, notes, companion, expected, None, summary)
+}
+
+/// The desktop caller has already verified the historical snapshot under this same lock.
+pub(crate) fn restore_world_locked(
+    tx: SaveTransaction<'_>,
+    root: &Path,
+    entry_id: &str,
+    notes: &str,
+    companion: Option<WorldRevisionSnapshot>,
+    expected: Option<&str>,
+    expected_notes: Option<&str>,
+    summary: &str,
+) -> Result<(WorldEntryDetailsResponse, Option<Revision>), String> {
     let current = snapshot(root, entry_id)?;
     check_version(expected, &current.version)?;
+    if expected_notes.is_some_and(|text| text != current.notes) {
+        return Err("Current notes changed. Review the entry again.".into());
+    }
     // Only historical notes-only revisions inherit today's metadata and facts.
     let data = companion.unwrap_or_else(|| WorldRevisionSnapshot {
         metadata: current.metadata.clone(),
@@ -575,7 +615,7 @@ pub(crate) fn restore_world_entry_checked(
         current,
         data.metadata,
         notes.to_owned(),
-        data.raw_facts.unwrap_or_default(),
+        data.raw_facts,
         "restored",
         summary,
     )
@@ -678,7 +718,7 @@ pub fn append_extracted_world_facts(
             current,
             metadata,
             notes,
-            serialize_facts(&facts)?,
+            Some(serialize_facts(&facts)?),
             "ai_assisted",
             "Proposed extracted facts",
         )?;

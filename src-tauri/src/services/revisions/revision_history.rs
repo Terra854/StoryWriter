@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use crate::models::revision::{
     ListRevisionsRequest, ListRevisionsResponse, PreviewRevisionRequest, PreviewRevisionResponse,
-    RestoreRevisionRequest, RestoreRevisionResponse, Revision, WorldRevisionSnapshot,
+    RestoreRevisionRequest, RestoreRevisionResponse, Revision, RevisionOwner,
+    WorldRevisionSnapshot,
 };
 use crate::services::project_store::atomic_write::{read_optional, SaveTransaction};
 use crate::services::project_store::project_lifecycle;
@@ -211,7 +212,61 @@ pub fn preview_revision(
     let revision = find_revision(root, &request.revision_id)?;
     let content = read_revision_snapshot(root, &revision)?;
     let world_snapshot = read_companion(root, &revision, &content)?;
-    Ok(PreviewRevisionResponse { revision, content, world_snapshot })
+    let project = crate::services::project_store::manifest_repository::read_manifest(root)?;
+    let resolved = root.canonicalize().map_err(|e| e.to_string())?;
+    // Include the serialized row and the distinction between no companion, no facts file
+    // and an empty file. Legacy snapshots have no intrinsic integrity value.
+    let row = serde_json::to_string(&revision).map_err(|e| e.to_string())?;
+    let preview_token = crate::services::project_store::atomic_write::disk_version(&[
+        Some(&project.id),
+        Some(&resolved.to_string_lossy()),
+        Some(&row),
+        Some(&content),
+        world_snapshot.as_ref().map(|s| s.metadata.as_str()),
+        world_snapshot.as_ref().and_then(|s| s.raw_facts.as_deref()),
+    ]);
+    Ok(PreviewRevisionResponse { revision, content, world_snapshot, preview_token })
+}
+
+/// The renderer restores chapters in the editor. Only a reviewed world entry can be written
+/// directly here. Hold the same owner-checked lock from rereading history through publication.
+pub fn restore_reviewed_world(
+    request: RestoreRevisionRequest,
+    expected: &str,
+    token: &str,
+    owner: &RevisionOwner,
+) -> Result<RestoreRevisionResponse, String> {
+    let root = Path::new(&request.project_path);
+    let tx =
+        SaveTransaction::begin_review(root, &owner.project_id, Path::new(&owner.resolved_root))?;
+    let preview = preview_revision(PreviewRevisionRequest {
+        project_path: request.project_path.clone(),
+        revision_id: request.revision_id,
+    })?;
+    if preview.preview_token != token || preview.revision.target_type != "world_entry" {
+        return Err(
+            "History changed or requires inline review. Preview this revision again.".into()
+        );
+    }
+    let entry = preview.revision.entry_id.as_deref().ok_or("Missing world entry.")?;
+    let expected_notes =
+        request.expected_current_content.as_deref().ok_or("Review the current notes first.")?;
+    let (saved, created_revision) = edit_world_entries::restore_world_locked(
+        tx,
+        root,
+        entry,
+        &preview.content,
+        preview.world_snapshot,
+        Some(expected),
+        Some(expected_notes),
+        &format!("Before restoring {}", preview.revision.id),
+    )?;
+    Ok(RestoreRevisionResponse {
+        revision: preview.revision,
+        created_revision,
+        restored_document: None,
+        restored_world_entry: Some(saved),
+    })
 }
 
 /// Implements the restore revision operation for Revision history.
@@ -414,7 +469,26 @@ fn read_history(root: &Path) -> Result<History, String> {
 /// Keep an immutable copy before publication. Non-UTF-8 originals cannot be put in the text
 /// journal, so preserve those with an exclusive, synced binary copy before atomic replacement.
 pub fn repair_revision_history(root: &Path, expected: &str) -> Result<String, String> {
-    let mut tx = SaveTransaction::begin(root)?;
+    repair_locked(SaveTransaction::begin(root)?, root, expected)
+}
+
+/// A replacement project cannot inherit the previous workspace's repair permission.
+pub fn repair_reviewed_history(
+    root: &Path,
+    expected: &str,
+    owner: &RevisionOwner,
+) -> Result<String, String> {
+    let tx =
+        SaveTransaction::begin_review(root, &owner.project_id, Path::new(&owner.resolved_root))?;
+    repair_locked(tx, root, expected)
+}
+
+/// Keep the same lock while checking the reviewed index and archiving its original bytes.
+fn repair_locked(
+    mut tx: SaveTransaction<'_>,
+    root: &Path,
+    expected: &str,
+) -> Result<String, String> {
     let history = read_history(root)?;
     crate::services::project_store::atomic_write::check_version(Some(expected), &history.version)?;
     if history.damaged_lines.is_empty() {

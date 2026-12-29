@@ -1,6 +1,8 @@
 //! Exercise consent boundaries with a monotonic test clock and artificial sources.
 #[path = "command_contracts/continuity_scope_contract.rs"]
 mod continuity_scope_contract;
+#[path = "command_contracts/scene_scope_contract.rs"]
+mod scene_scope_contract;
 #[path = "support/trace_cases.rs"]
 mod trace_cases;
 use serde_json::json;
@@ -173,6 +175,7 @@ async fn explicit_profile_stays_pinned_and_no_follow_up_can_widen_scope() {
     );
     qualified_disclosure_checks(std::path::Path::new(&project.path)).await;
     scene_disclosure_checks(std::path::Path::new(&project.path)).await;
+    scene_scope_contract::check().await;
     continuity_scope_contract::check().await;
     if let Some(path) = previous {
         std::env::set_var("STORYWRITER_APP_DATA_DIR", path)

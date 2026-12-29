@@ -6,7 +6,18 @@ import {
   buildOutlineNavigationModel,
 } from './outline-navigation.store';
 import { calculateManuscriptMetrics } from './word-and-scene-counts.store';
-import { editorOffset, sourceOffset } from './scene-boundaries';
+import { editorOffset, sceneRanges, sourceOffset } from './scene-boundaries';
+
+/** Publication uses these same ordinal positions when the author chooses individual scenes. */
+it('skips private opening mappings after comments but retains a first scene containing a clock time', () => {
+  for (const text of [
+    '\uFEFF <!-- note -->\r\n---\n# metadata\rsecret: hidden\r\n...\nFirst\n***\rLast',
+    '---\nAt 8:30, they met.\n---\nLast',
+  ]) {
+    const scenes = sceneRanges(text).map(({ start, end }) => text.slice(start, end));
+    expect(scenes).toEqual([text.includes('hidden') ? 'First' : 'At 8:30, they met.', 'Last']);
+  }
+});
 
 /** Check both sides of every CRLF, lone CR and astral scalar, including cache invalidation. */
 it('maps mixed raw line endings to CodeMirror positions and back', () => {

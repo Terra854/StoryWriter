@@ -107,6 +107,10 @@ pub struct StoryMemoryRequest {
     pub query: String,
     /// Only an explicit opt-in loads the device-local encoder. Legacy requests stay literal.
     pub semantic: bool,
+    /// Explicitly omit uncertain prose when the author selects scene-aware search.
+    pub strict_scene: bool,
+    /// Semantic Find may reuse saved bytes after comparing the full open chapter to disk.
+    pub verify_open_chapters: bool,
     pub filters: SearchFilters,
     pub loaded_documents: Vec<SearchLoadedDocument>,
     pub page: usize,

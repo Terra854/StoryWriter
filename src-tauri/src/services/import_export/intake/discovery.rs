@@ -1,6 +1,9 @@
 //! Enumerate regular local sources in stable order. Package inventories are untrusted and
 //! may only identify Markdown files below their own folder, with no traversal or links.
-use super::super::{editable::Manifest, office::read_docx};
+use super::super::{
+    editable::{Entry, Manifest},
+    office::read_docx_with_headings,
+};
 use super::{key, notice, split, Job, Proposal, Request, Review};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,8 +28,11 @@ pub(super) fn recheck(
     groups: &[super::Group],
     job: &Job,
 ) -> Result<(), String> {
-    let paths: HashSet<_> =
-        groups.iter().flat_map(|g| g.members.iter().map(|(_, _, p)| p.as_str())).collect();
+    let paths: HashSet<_> = groups
+        .iter()
+        .flat_map(|g| &g.members)
+        .flat_map(|member| member.paths.iter().map(String::as_str))
+        .collect();
     for (path, expected) in inventory {
         let source = Path::new(path);
         if !paths.contains(path.as_str())
@@ -56,6 +62,7 @@ struct Discovery<'a> {
     review: &'a mut Review,
     target: &'a str,
     visited: usize,
+    proposed: usize,
     remaining: usize,
     output_budget: usize,
     inventory: Inventory,
@@ -74,6 +81,7 @@ pub(super) fn collect(
         review,
         target,
         visited: 0,
+        proposed: 0,
         remaining: MAX_TOTAL,
         output_budget: MAX_TOTAL,
         inventory: Inventory::new(),
@@ -102,15 +110,23 @@ fn metadata(path: &Path) -> Result<fs::Metadata, String> {
 }
 
 /// Reject traversal, absolute names, device streams and redirects before opening a member.
-fn member(parent: &Path, relative: &str) -> Result<PathBuf, String> {
+fn validate_path(relative: &str) -> Result<(), String> {
     if relative.contains(['\\', ':', '\0']) || !relative.to_ascii_lowercase().ends_with(".md") {
         return Err("Invalid editable package path.".into());
     }
-    let mut path = parent.to_path_buf();
     for name in relative.split('/') {
         if matches!(name, "" | "." | "..") || name.ends_with(['.', ' ']) {
             return Err("Editable package paths must stay inside their folder.".into());
         }
+    }
+    Ok(())
+}
+
+/// Only the selected import mode requires its members to be physically available.
+fn member(parent: &Path, relative: &str) -> Result<PathBuf, String> {
+    validate_path(relative)?;
+    let mut path = parent.to_path_buf();
+    for name in relative.split('/') {
         path.push(name);
         metadata(&path)?;
     }
@@ -227,21 +243,23 @@ impl Discovery<'_> {
         if serde_json::from_slice::<super::PartsIndex>(&raw)
             .is_ok_and(|index| index.format == "storywriter-editable-parts")
         {
-            return Err("Choose one numbered Part folder at a time, in order, to import this large export.".into());
+            return Err(
+                "Choose one numbered Part folder at a time, in order, to import this large export."
+                    .into(),
+            );
         }
         let data: Manifest = serde_json::from_slice(&raw).map_err(|_| {
             "Unrecognized package inventory. Choose the Markdown files individually."
         })?;
         if data.format != "storywriter-editable"
-            || data.version != 1
+            || !matches!(data.version, 1 | 2)
             || data.files.is_empty()
             || data.files.len() > MAX_FILES
         {
             return Err("Unsupported, empty or oversized editable package.".into());
         }
         let mut paths = HashSet::new();
-        let mut members = vec![];
-        for (i, entry) in data.files.into_iter().enumerate() {
+        for (i, entry) in data.files.iter().enumerate() {
             self.job.check()?;
             if entry.order != i + 1
                 || !paths.insert(entry.path.to_lowercase())
@@ -253,39 +271,98 @@ impl Discovery<'_> {
             {
                 return Err("Invalid package order, owner, title or repeated path.".into());
             }
-            let file = member(parent, &entry.path)?;
-            members.push((file, entry));
-        }
-        for (file, entry) in members {
-            self.job.check()?;
-            self.visited += 1;
-            if self.visited > MAX_FILES {
-                return Err("Choose a smaller package.".into());
+            validate_path(&entry.path)?;
+            if let Some(chunks) = &entry.chunks {
+                if data.version != 2
+                    || !(2..=4).contains(&chunks.files.len())
+                    || chunks.files[0].path != entry.path
+                {
+                    return Err("Invalid editable chunk inventory.".into());
+                }
+                for (index, chunk) in chunks.files.iter().enumerate() {
+                    validate_path(&chunk.path)?;
+                    if !(1..=MAX_FILE).contains(&chunk.bytes)
+                        || (index > 0 && !paths.insert(chunk.path.to_lowercase()))
+                    {
+                        return Err("Invalid chunk length or repeated path.".into());
+                    }
+                }
+            } else if data.version == 2 {
+                return Err("A chunked item has lost its inventory.".into());
             }
+        }
+        self.visited += paths.len();
+        if self.visited > MAX_FILES {
+            return Err("Choose a smaller package.".into());
+        }
+        for entry in data.files {
+            self.job.check()?;
             if entry.kind != self.req.import_as {
-                self.review.skipped.push(notice(
-                    &file.to_string_lossy(),
-                    "This package item belongs to the other import mode.",
-                ));
+                self.review.other_mode += 1;
                 continue;
             }
-            let loaded = self.read(&file).and_then(|(raw, digest)| {
-                let body = std::str::from_utf8(&raw).map_err(|_| "Package text must be UTF-8.")?;
-                let mut warnings = vec![];
-                if self.req.split != "file" {
-                    warnings.push(
-                        "Package boundaries are preserved. Choose a loose file for custom splits."
-                            .into(),
-                    );
-                }
-                let summary = entry.summary.unwrap_or_default();
-                let version = key(&[&digest, &entry.title, &summary]);
-                self.push(&file, &version, 0, entry.title, body, summary, warnings)
-            });
-            if let Err(reason) = loaded {
-                self.review.skipped.push(notice(&file.to_string_lossy(), reason));
+            let label = parent.join(&entry.path);
+            if let Err(reason) = self.package_item(parent, entry) {
+                self.job.check()?;
+                self.review.skipped.push(notice(&label.to_string_lossy(), reason));
             }
         }
+        Ok(())
+    }
+
+    /// Assemble verified chunks into exactly one proposal. Every physical source also
+    /// remains in the pre-commit hash check, including after a previous batch completed.
+    fn package_item(&mut self, parent: &Path, entry: Entry) -> Result<(), String> {
+        let file = member(parent, &entry.path)?;
+        let mut sources = vec![];
+        let mut warnings = vec![];
+        let (raw, digest) = if let Some(chunks) = entry.chunks {
+            let mut body = Vec::new();
+            let mut complete = Sha256::new();
+            for chunk in chunks.files {
+                self.job.check()?;
+                let path = member(parent, &chunk.path)
+                    .map_err(|e| format!("Missing or unsafe chunk {}. {e}", chunk.path))?;
+                let (bytes, hash) = self.read(&path)?;
+                if hash != chunk.sha256
+                    || bytes.len() != chunk.bytes
+                    || std::str::from_utf8(&bytes).is_err()
+                {
+                    return Err(format!(
+                        "Chunk {} has changed. Restore the complete export before importing.",
+                        chunk.path
+                    ));
+                }
+                complete.update(&bytes);
+                body.extend_from_slice(&bytes);
+                sources.push(path.to_string_lossy().into_owned());
+            }
+            let hash = format!("{:x}", complete.finalize());
+            if hash != chunks.sha256 {
+                return Err(
+                    "Incomplete or reordered chunks. Restore the complete export before importing."
+                        .into(),
+                );
+            }
+            warnings.push(format!(
+                "Reassembled {} verified Markdown chunks as one item.",
+                sources.len()
+            ));
+            (body, hash)
+        } else {
+            sources.push(file.to_string_lossy().into_owned());
+            self.read(&file)?
+        };
+        let body = std::str::from_utf8(&raw).map_err(|_| "Package text must be UTF-8.")?;
+        if self.req.split != "file" {
+            warnings.push(
+                "Package boundaries are preserved. Choose a loose file for custom splits.".into(),
+            );
+        }
+        let summary = entry.summary.unwrap_or_default();
+        let version = key(&[&digest, &entry.title, &summary]);
+        self.push(&file, &version, 0, entry.title, body, summary, warnings)?;
+        self.review.items.last_mut().expect("pushed item").contributors = sources;
         Ok(())
     }
 
@@ -297,8 +374,11 @@ impl Discovery<'_> {
         }
         let (raw, digest) = self.read(path)?;
         let mut warnings = vec![];
+        let mut word_headings = None;
         let text = if ext == "docx" {
-            read_docx(&raw, &mut warnings)?
+            let (text, headings) = read_docx_with_headings(&raw, &mut warnings)?;
+            word_headings = Some(headings);
+            text
         } else {
             if raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]) {
                 return Err("UTF-16 text must be converted to UTF-8 before import.".into());
@@ -318,12 +398,28 @@ impl Discovery<'_> {
             .and_then(|p| p.to_str())
             .unwrap_or("Untitled")
             .replace(['_', '-'], " ");
-        let parts = split::parts(self.req, &text, &base, ext != "txt", &mut warnings)?;
+        let parts = split::parts(
+            self.req,
+            &text,
+            &base,
+            ext != "txt",
+            word_headings.as_ref(),
+            &mut warnings,
+        )?;
+        if self.proposed + parts.len() > MAX_FILES {
+            return Err(format!("All {} sections in this source were skipped. Select at most 2,000 items in one review.", parts.len()));
+        }
         for (i, (title, body)) in parts.into_iter().enumerate() {
             self.job.check()?;
             let summary =
                 if self.req.import_as == "world_entry" { summary(body) } else { String::new() };
-            self.push(path, &digest, i, title, body, summary, warnings.clone())?;
+            // An invalid section cannot silently suppress every later, valid chapter.
+            if let Err(reason) = self.push(path, &digest, i, title, body, summary, warnings.clone())
+            {
+                self.review
+                    .skipped
+                    .push(notice(&path.to_string_lossy(), format!("Section {}. {reason}", i + 1)));
+            }
         }
         Ok(())
     }
@@ -341,6 +437,10 @@ impl Discovery<'_> {
         summary: String,
         mut warnings: Vec<String>,
     ) -> Result<(), String> {
+        self.proposed += 1;
+        if self.proposed > MAX_FILES {
+            return Err("Review supports at most 2,000 items.".into());
+        }
         if body.contains('\0')
             || title.contains(['\0', '\n', '\r'])
             || title.len() > 16_384
@@ -366,9 +466,7 @@ impl Discovery<'_> {
             .output_budget
             .checked_sub(cost)
             .ok_or("Review text exceeds 48 MiB. Import fewer files.")?;
-        if self.review.items.len() >= MAX_FILES {
-            return Err("Review supports at most 2,000 items.".into());
-        }
+
         let canonical = path.canonicalize().map_err(|_| "Source no longer available.")?;
         let equivalent = key(&[
             &self.req.project_id,
@@ -380,7 +478,17 @@ impl Discovery<'_> {
         ]);
         let receipt = key(&[&canonical.to_string_lossy(), &equivalent]);
         let id = key(&[&receipt, &self.review.items.len().to_string()]);
+        let identity = super::recovery::Identity::new(
+            &[&self.req.project_id, &self.req.import_as, self.target],
+            &canonical.to_string_lossy(),
+            &title,
+            body,
+            &summary,
+        );
         self.review.items.push(Proposal {
+            identity,
+            changed: false,
+            contributors: vec![path_text.into()],
             id,
             source_path: path_text.into(),
             title,

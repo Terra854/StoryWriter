@@ -1,7 +1,7 @@
 //! Read versioned chapter pairs without opening tabs or changing the author's workspace.
 use crate::models::manuscript_document::ManuscriptDocument;
 use crate::services::project_store::{
-    atomic_write::disk_version,
+    atomic_write::{disk_version, read_consistent_bound},
     path_safety::join_project_path,
     project_lifecycle::{manuscript_metadata_path, read_workspace},
 };
@@ -23,6 +23,9 @@ impl Chapter {
     /// Reject identity and path mismatches even when both files exist.
     pub fn load(root: &Path, story: &str, id: &str) -> Result<Self, String> {
         let path = manuscript_metadata_path(root, story, id)?;
+        if path.is_symlink() || path.with_extension("md").is_symlink() {
+            return Err("Unsafe chapter path.".into());
+        }
         let raw = fs::read_to_string(&path).map_err(|_| "Unavailable chapter metadata.")?;
         let meta: ManuscriptDocument =
             serde_json::from_str(&raw).map_err(|_| "Invalid chapter metadata.")?;
@@ -70,6 +73,20 @@ pub(crate) fn verify_story(root: &Path, project: &str, story: &str) -> Result<()
 /// Read a small ordered group. Enumerate filenames once for fresh membership without
 /// parsing the rest of the project or touching history on the first navigation.
 pub fn read_batch(
+    root: &Path,
+    project: &str,
+    story: &str,
+    ids: &[String],
+    catalog: bool,
+) -> Result<serde_json::Value, String> {
+    let resolved = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    read_consistent_bound(root, project, &resolved, || {
+        read_batch_locked(root, project, story, ids, catalog)
+    })
+}
+
+/// Use an existing read guard for the exact folder supplied by the desktop.
+pub(crate) fn read_batch_locked(
     root: &Path,
     project: &str,
     story: &str,
@@ -127,6 +144,17 @@ pub fn read_batch(
 
 /// One unavailable chapter must not prevent navigation through healthy passages.
 pub fn read_story(root: &Path, project: &str, story: &str) -> Result<serde_json::Value, String> {
+    let resolved = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    read_consistent_bound(root, project, &resolved, || read_story_locked(root, project, story))
+}
+
+/// Read a complete story inside a caller's shared lock, including its history.
+pub(crate) fn read_story_locked(
+    root: &Path,
+    project: &str,
+    story: &str,
+) -> Result<serde_json::Value, String> {
+    verify_story(root, project, story)?;
     let workspace = read_workspace(root)?;
     if workspace.project_id != project
         || !workspace.stories.iter().any(|s| s.id == story && s.project_id == project)
@@ -171,8 +199,17 @@ pub(crate) fn structure_context(
 ) -> Result<String, String> {
     let raw = fs::read_to_string(manuscript_metadata_path(root, &doc.story_id, &doc.id)?)
         .map_err(|_| "Missing chapter metadata.")?;
+    structure_context_from_raw(&raw, doc, workspace)
+}
+
+/// Use the exact metadata paired with a reviewed chapter rather than reopening its file.
+pub(crate) fn structure_context_from_raw(
+    raw: &str,
+    doc: &ManuscriptDocument,
+    workspace: &crate::models::project_workspace::ProjectWorkspace,
+) -> Result<String, String> {
     let data: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|_| "Invalid chapter metadata.")?;
+        serde_json::from_str(raw).map_err(|_| "Invalid chapter metadata.")?;
     if data["story_id"] != doc.story_id || data["id"] != doc.id {
         return Err("Invalid chapter owner.".into());
     }
@@ -199,15 +236,32 @@ pub fn scene_defaults(
     id: &str,
     version: &str,
 ) -> Result<serde_json::Value, String> {
-    if crate::services::project_store::manifest_repository::read_manifest(root)?.id != project {
-        return Err("Project changed.".into());
-    }
+    let resolved = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    read_consistent_bound(root, project, &resolved, || {
+        scene_defaults_locked(root, project, story, id, version)
+    })
+}
+
+/// Only a chapter matching the editor's paired metadata and body can supply defaults.
+pub(crate) fn scene_defaults_locked(
+    root: &Path,
+    project: &str,
+    story: &str,
+    id: &str,
+    version: &str,
+) -> Result<serde_json::Value, String> {
+    verify_story(root, project, story)?;
     let c = Chapter::load(root, story, id)?;
     if c.version() != version {
         return Err("The scene changed on disk. Reload before using scene dates.".into());
     }
+    verified_scene_plans(&c)
+}
+
+/// A caller already holding a consistent snapshot may safely project dates without relocking.
+pub(crate) fn verified_scene_plans(c: &Chapter) -> Result<serde_json::Value, String> {
     let records =
-        super::scene_records::Collection::read(&super::scene_records::metadata(&c)?, &c.body)?
+        super::scene_records::Collection::read(&super::scene_records::metadata(c)?, &c.body)?
             .records;
     let values=records.iter().filter(|r|r.index.is_some()).map(|r|serde_json::json!({"index":r.index,"year":r.plan["year"],"event":r.plan["event"],"offset":r.plan["offset"],"pov":r.plan["pov"]})).collect::<Vec<_>>();
     Ok(serde_json::json!(values))

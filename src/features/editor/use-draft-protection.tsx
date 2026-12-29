@@ -205,6 +205,8 @@ export function useDraftProtection(
           await recoverEditorDraft(project.path, action, {
             ...tab,
             baselineVersion: tab.baselineVersion === null ? null : tab.diskVersion,
+            savedContent: tab.mergeAncestor?.content ?? tab.savedContent,
+            savedTitle: tab.mergeAncestor?.title ?? tab.savedTitle,
             projectId: project.id,
             session,
           });

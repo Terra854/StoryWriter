@@ -24,6 +24,7 @@ import type {
   PreviewRevisionResult,
   RevisionAttributionResult,
   RevisionRecord,
+  RevisionOwner,
   RevisionTarget,
 } from './revision-history.types';
 
@@ -31,6 +32,7 @@ import type {
  * Describes the Revision History View Props shape used by the Revision history workflow.
  */
 interface RevisionHistoryViewProps {
+  owner: RevisionOwner;
   diskVersion?: string | null;
   onWorldRestored?: (
     details: import('../world/edit-world-entries.types').WorldEntryDetails,
@@ -49,6 +51,7 @@ interface RevisionHistoryViewProps {
  * Renders or coordinates Revision History View for the Revision history UI flow.
  */
 export function RevisionHistoryView({
+  owner,
   projectPath,
   target,
   dirty,
@@ -131,14 +134,14 @@ export function RevisionHistoryView({
       cancelled = true;
       generation.value++;
     };
-  }, [projectPath, target, targetKey, diskVersion, refresh]);
+  }, [projectPath, owner.project_id, owner.resolved_root, target, targetKey, diskVersion, refresh]);
 
   // Keep the original manifest independently readable, even when the malformed row is last.
   const repairHistory = async () => {
     if (!damaged || repairing) return;
     setRepairing(true);
     try {
-      const path = await repairRevisionHistory(projectPath, damaged.version);
+      const path = await repairRevisionHistory(projectPath, damaged.version, owner);
       setArchive({ projectPath, path });
       setRefresh((r) => r + 1);
     } catch (err: unknown) {
@@ -154,12 +157,18 @@ export function RevisionHistoryView({
     try {
       setError(null);
       setWorldPreview(null);
-      const result = await previewRevision(projectPath, revision.id);
+      const result = await previewRevision(projectPath, revision.id, owner);
       if (generation.value !== request) return;
       if (
         result.revision.id !== revision.id ||
         result.revision.target_id !== revision.target_id ||
-        result.revision.integrity !== revision.integrity
+        result.revision.integrity !== revision.integrity ||
+        !result.preview_token ||
+        result.revision.target_type !== target?.targetType ||
+        (target.targetType === 'manuscript'
+          ? result.revision.document_id !== target.documentId ||
+            result.revision.story_id !== target.storyId
+          : result.revision.entry_id !== target.entryId)
       ) {
         throw new Error('History changed. Refresh revisions before previewing.');
       }
@@ -196,6 +205,8 @@ export function RevisionHistoryView({
     setRestoring(true);
     try {
       const result = await restoreRevision(projectPath, {
+        owner,
+        previewToken: worldPreview.preview_token,
         revisionId: worldPreview.revision.id,
         expectedCurrentContent: currentContent,
         expectedDiskVersion: diskVersion,

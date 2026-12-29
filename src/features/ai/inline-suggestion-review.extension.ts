@@ -3,6 +3,9 @@
  * keeps document editing rules reusable across views.
  */
 import { editorText } from '../../shared/components/editor-text';
+import { manuscriptSource } from '../../shared/components/manuscript-source';
+import { editorOffset } from '../editor/scene-boundaries';
+import { revisionSplice } from '../revisions/revision-history.store';
 import type { Extension } from '@codemirror/state';
 import {
   Decoration,
@@ -37,7 +40,11 @@ export function inlineSuggestionReviewExtension(
       }
 
       update(update: ViewUpdate) {
-        if (update.docChanged) {
+        if (
+          update.docChanged ||
+          (suggestion?.[revisionSplice] &&
+            manuscriptSource(update.startState) !== manuscriptSource(update.state))
+        ) {
           this.decorations = buildSuggestionDecorations(
             update.view,
             suggestion,
@@ -67,7 +74,10 @@ function buildSuggestionDecorations(
 ): DecorationSet {
   if (!suggestion) return Decoration.none;
 
-  const resolvedSuggestion = resolveInlineSuggestionReview(editorText(view.state.doc), suggestion);
+  const source = suggestion[revisionSplice]
+    ? manuscriptSource(view.state)
+    : editorText(view.state.doc);
+  const resolvedSuggestion = resolveInlineSuggestionReview(source, suggestion);
   if (!resolvedSuggestion) return Decoration.none;
 
   const decorations = [];
@@ -86,8 +96,8 @@ function buildSuggestionDecorations(
       ];
 
   for (const hunk of hunks) {
-    const rangeStart = clamp(hunk.rangeStart, 0, length);
-    const rangeEnd = clamp(hunk.rangeEnd, rangeStart, length);
+    const rangeStart = clamp(editorOffset(source, hunk.rangeStart), 0, length);
+    const rangeEnd = clamp(editorOffset(source, hunk.rangeEnd), rangeStart, length);
 
     if (rangeStart < rangeEnd) {
       decorations.push(
@@ -144,7 +154,11 @@ class InlineSuggestionWidget extends WidgetType {
 
     const inserted = document.createElement('span');
     inserted.className = 'cm-ai-diff-insert';
-    appendDiffPreviewText(inserted, this.hunk.replacementText, this.sourceMode);
+    if (this.suggestion[revisionSplice] && !this.hunk.replacementText.trim()) {
+      inserted.textContent = this.hunk.replacementText.length
+        ? JSON.stringify(this.hunk.replacementText)
+        : 'Delete selection';
+    } else appendDiffPreviewText(inserted, this.hunk.replacementText, this.sourceMode);
     wrapper.appendChild(inserted);
 
     const actions = document.createElement('span');

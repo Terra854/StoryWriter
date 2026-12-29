@@ -233,26 +233,8 @@ pub(super) fn bind(
     }
     anchors.sort();
     anchors.dedup();
-    // A model may copy the full catalog label into related_entry_ids. Strip its
-    // namespace only when a verified quote from this exact owner was supplied.
-    for id in &mut issue.related_entry_ids {
-        if let Some(bare) = id.strip_prefix("world-entry:") {
-            if anchors
-                .iter()
-                .any(|a| a.source.kind == "world_entry" && a.source.document_id == bare)
-            {
-                *id = bare.to_owned();
-            }
-        }
-    }
-    // A named record that was never cited cannot authorize a manuscript correction.
-    supported &= issue.related_entry_ids.iter().all(|id| {
-        anchors.iter().any(|a| a.source.kind.starts_with("world_") && a.source.document_id == *id)
-    });
-    supported &= issue
-        .related_fact_ids
-        .iter()
-        .all(|id| anchors.iter().any(|a| a.source.kind == "world_fact" && a.field == *id));
+    supported &=
+        resolve_records(&mut issue.related_entry_ids, &mut issue.related_fact_ids, &anchors);
     let mut dependencies = anchors
         .iter()
         .map(|a| SourceDependency {
@@ -264,7 +246,9 @@ pub(super) fn bind(
         .collect::<Vec<_>>();
     let approved = disclosure::approved_dependencies();
     // The active structure matters even for edits that cite no secondary passage.
-    dependencies.extend(approved.iter().filter(|d| d.field == "scene_structure").cloned());
+    dependencies.extend(
+        approved.iter().filter(|d| d.field == "scene_structure" && d.authority.is_none()).cloned(),
+    );
     for anchor in &anchors {
         if anchor.source.kind == "world_fact" {
             // A note alias can make an accepted fact relevant to a particular name.
@@ -302,7 +286,7 @@ pub(super) fn bind(
                 .iter()
                 .filter(|d| {
                     d.source == anchor.source
-                        && (d.field == "metadata"
+                        && (matches!(d.field.as_str(), "metadata" | "scene_structure")
                             || d.field == anchor.field
                             || d.field == format!("metadata:{}", anchor.field))
                 })
@@ -330,5 +314,87 @@ pub(super) fn bind(
         })
     {
         issue.suggested_edit = None;
+    }
+}
+
+/// Resolve only labels reproduced from a verified quote. Never split a model ID
+/// into guessed owner and field parts. Several quotes can refer to the same field.
+fn resolve_records(
+    entries: &mut [String],
+    facts: &mut [String],
+    anchors: &[EvidenceAnchor],
+) -> bool {
+    let mut quoted = std::collections::BTreeSet::new();
+    for anchor in anchors {
+        if anchor.source.kind == "world_fact" {
+            quoted.insert((&anchor.source, &anchor.field));
+        }
+    }
+    let resolve_fact = |id: &str, allow_bare: bool| {
+        let mut matches = quoted.iter().filter(|(source, field)| {
+            (allow_bare && id == field.as_str())
+                || id == format!("world_fact/{}:{field}", source.document_id)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    };
+    for entry in entries {
+        if let Some((owner, _)) = resolve_fact(entry, false) {
+            *entry = owner.document_id.clone();
+        } else if let Some(anchor) = anchors.iter().find(|a| {
+            let owner = &a.source.document_id;
+            (a.source.kind.starts_with("world_") && entry == owner)
+                || (a.source.kind == "world_entry"
+                    && entry.strip_prefix("world-entry:") == Some(owner))
+        }) {
+            *entry = anchor.source.document_id.clone();
+        } else {
+            return false;
+        }
+    }
+    for fact in facts {
+        let Some((_, field)) = resolve_fact(fact, true) else { return false };
+        *fact = field.to_string();
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mirror the two equally named fields that can occur in different character records.
+    fn lamp(owner: &str) -> EvidenceAnchor {
+        let source = SourceKey {
+            project_id: "estuary".into(),
+            kind: "world_fact".into(),
+            story_id: None,
+            document_id: owner.into(),
+        };
+        make_anchor(source, "lamp", "World fact", None, "lantern color: blue, never green.", 0, 33)
+            .unwrap()
+    }
+
+    /// The quoted field must identify the full label, even if only the entry list is populated.
+    #[test]
+    fn gemma_fact_labels_require_the_quoted_owner_and_field() {
+        let mara = lamp("entry_mara");
+        let other = lamp("entry_lee");
+        let label = "world_fact/entry_mara:lamp";
+        let mut entry = [label.to_owned()];
+        assert!(resolve_records(&mut entry, &mut [], std::slice::from_ref(&mara)));
+        assert_eq!(entry, ["entry_mara"]);
+        assert!(!resolve_records(&mut [label.into()], &mut [], &[]));
+        assert!(!resolve_records(&mut [label.into()], &mut [], std::slice::from_ref(&other)));
+        assert!(!resolve_records(
+            &mut ["world_fact/entry_mara:signal".into()],
+            &mut [],
+            std::slice::from_ref(&mara)
+        ));
+        let both = [mara, other];
+        assert!(!resolve_records(&mut [], &mut ["lamp".into()], &both));
+        let mut fact = [label.to_owned()];
+        assert!(resolve_records(&mut [], &mut fact, &both));
+        assert_eq!(fact, ["lamp"]);
     }
 }

@@ -10,6 +10,7 @@ async function memoryWorkspace(
     entries: number;
     crlf?: boolean;
     dense?: boolean;
+    variant?: 'verified' | 'multiline' | 'choices' | 'single-line';
     session?: boolean;
   },
 ) {
@@ -42,7 +43,10 @@ async function memoryWorkspace(
               sample.mark +
               ('A small brown dog ran past the open door today.\n\n'.repeat(10) + '---\n\n')
                 .repeat(sample.blocks)
-                .replaceAll('\n', sample.crlf ? '\r\n' : '\n')
+                .replaceAll(
+                  '\n',
+                  sample.variant === 'single-line' ? ' ' : sample.crlf ? '\r\n' : '\n',
+                )
             : 'The winter ferry.\r\n\r\n---\r\n\r\nThe crossing.'
           : '😀 İ e\u0301 The quartz compass was lost.',
       kind: 'chapter',
@@ -53,6 +57,44 @@ async function memoryWorkspace(
       last_saved_at: null,
       disk_version: 'draft',
     }));
+    // Supply an exact saved occurrence, including its original raw neighborhood. The
+    // repeated body stays identical to the unlinked control in both density cases.
+    if (sample?.variant === 'verified') {
+      const raw = drafts[0].content;
+      const quote = 'winter ferry';
+      const start = raw.indexOf(quote);
+      const end = start + quote.length;
+      Object.assign(drafts[0], {
+        entity_links: [
+          {
+            id: 'binding',
+            entry_id: 'entry1',
+            document_id: 'opening',
+            range_start: start,
+            range_end: end,
+            text: quote,
+            status: 'verified',
+            anchor: {
+              source: {
+                project_id: project.id,
+                story_id: 'First',
+                document_id: 'opening',
+                kind: 'manuscript',
+              },
+              version: 'draft',
+              field: 'body',
+              start,
+              end,
+              quote,
+              before: raw.slice(0, start),
+              after: raw.slice(end, end + 24),
+              title: 'Opening',
+              story_name: 'First',
+            },
+          },
+        ],
+      });
+    }
     const category = {
       id: 'places',
       name: 'Place',
@@ -95,7 +137,14 @@ async function memoryWorkspace(
             ...entry,
             id: 'entry' + i,
             name: 'FictionalPlace' + i,
-            aliases: sample.dense && i === 0 ? ['brown dog'] : [],
+            aliases:
+              sample.variant === 'choices' && i < 2
+                ? ['brown dog']
+                : sample.variant === 'multiline' && i === 1
+                  ? ['Unused\nAlias']
+                  : sample.dense && i === 0
+                    ? ['brown dog']
+                    : [],
           }))
         : [entry],
       world_categories: [category],
@@ -587,9 +636,36 @@ test('scroll past a long code fence, paste its closing line and undo', async ({ 
   await expect(editor).toContainText('winter ferry');
 });
 
+/** A single native text insertion can otherwise expand into thousands of browser DOM
+ * mutations before the editor sees the change. Catch a regression before it hangs the runner. */
+test('bulk text input replaces the selection in one undoable transaction', async ({ page }) => {
+  await memoryWorkspace(page, { blocks: 1, mark: '’', entries: 1, crlf: true });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  const editor = page.locator('.cm-content').first();
+  await expect(editor).toContainText('winter ferry');
+  await editor.focus();
+  await page.keyboard.press('Control+a');
+  await page.evaluate(() => {
+    document.addEventListener('beforeinput', (event) => {
+      if (
+        event.inputType === 'insertText' &&
+        (event.data?.length ?? 0) > 10000 &&
+        !event.defaultPrevented
+      ) {
+        event.preventDefault();
+      }
+    });
+  });
+  await page.keyboard.insertText('Across the inlet.\n'.repeat(12000) + 'Lantern 🌊');
+  await expect(editor).toContainText('Lantern 🌊');
+  await editor.press('Control+z');
+  await expect(editor).toContainText('winter ferry');
+});
+
 /** Keep machine timing out of the smoke suite. Duplicate the audit's frame proxy with
  * independent pages and a verified edit. The config repeats each case three times. */
-for (const [blocks, mark, entries, position, endings, dense] of [
+for (const [blocks, mark, entries, position, endings, dense, variant] of [
   [500, "'", 1],
   [500, '’', 1],
   [2000, "'", 1],
@@ -602,6 +678,12 @@ for (const [blocks, mark, entries, position, endings, dense] of [
   [2000, '’', 1, 'end', 'CRLF'],
   [2000, '’', 500, 'end', 'CRLF'],
   [2000, '’', 500, 'end', 'CRLF', true],
+  [2000, '’', 500, 'end', 'CRLF', false, 'verified'],
+  [2000, '’', 500, 'end', 'CRLF', true, 'verified'],
+  [2000, '’', 500, 'end', 'CRLF', false, 'multiline'],
+  [2000, '’', 500, 'end', 'CRLF', true, 'multiline'],
+  [2000, '’', 500, 'end', 'CRLF', false, 'choices'],
+  [2000, '’', 500, 'end', 'LF', false, 'single-line'],
 ] as const) {
   test(
     'editor benchmark ' +
@@ -611,18 +693,36 @@ for (const [blocks, mark, entries, position, endings, dense] of [
       ' ' +
       entries +
       ' entries' +
-      (position ? ' ' + position + ' ' + endings + (dense ? ' dense' : '') : ''),
+      (position ? ' ' + position + ' ' + endings + (dense ? ' dense' : '') : '') +
+      (variant ? ' ' + variant : ''),
     async ({ page }, info) => {
       test.skip(!info.config.metadata.editorBenchmark, 'Use npm run bench:editor');
-      await memoryWorkspace(page, { blocks, mark, entries, crlf: endings === 'CRLF', dense });
+      await memoryWorkspace(page, {
+        blocks,
+        mark,
+        entries,
+        crlf: endings === 'CRLF',
+        dense,
+        variant,
+      });
       await page.goto('/');
       await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
       const editor = page.locator('.cm-content').first();
       await expect(editor).toContainText('winter ferry');
-      if (dense) await expect(editor.locator('.cm-entity-link').first()).toHaveText('brown dog');
+      if (dense)
+        await expect(editor.locator('.cm-entity-link[data-entry-id="entry0"]').first()).toHaveText(
+          'brown dog',
+        );
+      if (variant === 'verified')
+        await expect(editor.locator('.cm-entity-link[data-entry-id="entry1"]')).toHaveText(
+          'winter ferry',
+        );
+      if (variant === 'choices')
+        await expect(page.getByRole('region', { name: 'Unresolved mentions' })).toBeVisible();
       await editor.focus();
       await page.keyboard.press(position === 'end' ? 'Control+End' : 'Control+Home');
-      if (position === 'end') await expect(editor).not.toContainText('winter ferry');
+      if (position === 'end' && variant !== 'single-line')
+        await expect(editor).not.toContainText('winter ferry');
       const count = position ? 30 : 100;
       // Measure the response and the second frame separately. Delayed frames alone cannot
       // distinguish expensive input handlers from a stalled compositor or a throttled browser.
@@ -670,7 +770,11 @@ for (const [blocks, mark, entries, position, endings, dense] of [
         (t) => t.start < worst.start + worst.total && t.start + t.duration > worst.start,
       );
       await expect(editor).toContainText('a'.repeat(count + 5));
-      if (position === 'end')
+      if (variant === 'single-line')
+        await expect(editor.locator('.cm-line').last()).toHaveText(
+          new RegExp('a{' + (count + 5) + '}$'),
+        );
+      else if (position === 'end')
         await expect(editor.locator('.cm-line').last()).toHaveText('a'.repeat(count + 5));
       samples.sort((a, b) => a - b);
       console.log(
@@ -682,6 +786,7 @@ for (const [blocks, mark, entries, position, endings, dense] of [
           position: position ?? 'start',
           endings: endings ?? 'LF',
           dense: !!dense,
+          variant: variant ?? 'standard',
           run: info.repeatEachIndex + 1,
           n: samples.length,
           p50: samples[Math.ceil(samples.length * 0.5) - 1],

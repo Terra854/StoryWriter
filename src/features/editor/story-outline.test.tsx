@@ -11,6 +11,7 @@ vi.mock('../../shared/api/tauriClient', () => ({ invokeCommand: vi.fn() }));
 const workspace = {
   project_id: 'p',
   root_path: 'local',
+  resolved_root: '/physical',
   stories: [{ id: 's', name: 'Book' }],
   world_entries: [],
   timeline_events: [],
@@ -68,6 +69,7 @@ it('requests a forward reorder only when the final position changes', async () =
     token: null,
     request: {
       project: 'p',
+      resolvedRoot: '/physical',
       story: 's',
       guards: [{ id: 'one', version: 'v' }],
       action: { kind: 'move', index: 0, to: 1 },
@@ -106,6 +108,7 @@ it('checks both versions for a dropped transfer and blocks a newly dirty destina
     token: null,
     request: {
       project: 'p',
+      resolvedRoot: '/physical',
       story: 's',
       guards: [
         { id: 'one', version: 'v' },
@@ -236,4 +239,85 @@ it('bounds rows, reaches the final passage and loads history only on expansion',
     'read_scene_history',
     expect.objectContaining({ offset: 0 }),
   );
+});
+
+/** Identical projected IDs across chapters require a reviewed repair before another edit. */
+it('offers independent identities for copied scenes before allowing a move', async () => {
+  const copied = { id: 'copied', plan: { title: 'Original' }, index: 0, prefix: 'First' };
+  const invoke = vi
+    .mocked(invokeCommand)
+    .mockReset()
+    .mockResolvedValueOnce({
+      chapters: chapters.slice(0, 2).map((c) => ({ ...c, records: [copied] })),
+    })
+    .mockResolvedValue({ token: 'repair', changes: [] });
+  render(
+    <StoryOutline
+      workspace={workspace}
+      storyId="s"
+      tabs={[]}
+      onJump={vi.fn()}
+      onClose={vi.fn()}
+      onPublish={vi.fn()}
+    />,
+  );
+  const repairs = await screen.findAllByRole('button', { name: 'Make scenes independent' });
+  expect(repairs).toHaveLength(2);
+  expect(screen.getAllByRole('button', { name: 'Organize' })[0]).toBeDisabled();
+  fireEvent.click(repairs[1]);
+  await screen.findByText('Review scene change');
+  expect(invoke).toHaveBeenLastCalledWith(
+    'review_scene_change',
+    expect.objectContaining({
+      request: expect.objectContaining({
+        resolvedRoot: '/physical',
+        action: { kind: 'separate' },
+        guards: [{ id: 'two', version: 'v' }],
+      }),
+    }),
+  );
+});
+
+/** A later edit blocks reversal but does not lock the author out of the archived plan. */
+it('inspects verified history and stages an unassigned plan without reversing the chapter', async () => {
+  const invoke = vi
+    .mocked(invokeCommand)
+    .mockReset()
+    .mockResolvedValueOnce({ chapters })
+    .mockResolvedValueOnce({
+      history: [
+        { id: 'group', kind: 'merge', created: 'Yesterday', owners: ['one'], versions: ['stale'] },
+      ],
+    })
+    .mockResolvedValueOnce({
+      plans: [{ owner: 'one', id: 'saved', plan: { title: 'Old synopsis' } }],
+    })
+    .mockResolvedValueOnce({ token: 'check', changes: [] });
+  const publish = vi.fn();
+  render(
+    <StoryOutline
+      workspace={workspace}
+      storyId="s"
+      tabs={[]}
+      onJump={vi.fn()}
+      onClose={vi.fn()}
+      onPublish={publish}
+    />,
+  );
+  fireEvent.click(await screen.findByText('Scene history'));
+  fireEvent.click(await screen.findByRole('button', { name: 'Inspect plans' }));
+  expect(await screen.findByText(/Old synopsis/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Review reversal' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Recover as unassigned' }));
+  await screen.findByText('Review scene change');
+  expect(invoke).toHaveBeenLastCalledWith(
+    'review_scene_change',
+    expect.objectContaining({
+      request: expect.objectContaining({
+        action: { kind: 'recover_plan', group: 'group', record: 'saved' },
+        guards: [{ id: 'one', version: 'v' }],
+      }),
+    }),
+  );
+  expect(publish).not.toHaveBeenCalled();
 });

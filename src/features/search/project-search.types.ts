@@ -42,6 +42,7 @@ export interface ProjectSearchRequest {
   page?: number;
   currentStoryId?: string | null;
   temporal?: ScenePolicy;
+  strictScene?: boolean;
   loadedDocuments?: SearchLoadedDocument[];
 }
 

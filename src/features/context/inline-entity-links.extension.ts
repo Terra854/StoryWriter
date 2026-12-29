@@ -2,7 +2,8 @@
  * Builds the editor extension for Inline entity links. Isolating CodeMirror behavior here
  * keeps document editing rules reusable across views.
  */
-import { editorText } from '../../shared/components/editor-text';
+import { manuscriptSource } from '../../shared/components/manuscript-source';
+import { editorOffset, sourceOffset } from '../editor/scene-boundaries';
 import type { Extension } from '@codemirror/state';
 import {
   Decoration,
@@ -40,7 +41,11 @@ export function inlineEntityLinksExtension(
       }
 
       update(update: ViewUpdate) {
-        if (update.docChanged || update.viewportChanged) {
+        if (
+          update.docChanged ||
+          update.viewportChanged ||
+          manuscriptSource(update.startState) !== manuscriptSource(update.state)
+        ) {
           this.decorations = buildDecorations(update.view, entries, documentId, links);
         }
       }
@@ -88,22 +93,26 @@ function buildDecorations(
 ): DecorationSet {
   if (!entries.length && !links.length) return Decoration.none;
   const { doc } = view.state;
-  const from = doc.lineAt(view.viewport.from).from;
-  const to = doc.lineAt(view.viewport.to).to;
+  const raw = manuscriptSource(view.state);
+  const from = sourceOffset(raw, doc.lineAt(view.viewport.from).from);
+  const to = sourceOffset(raw, doc.lineAt(view.viewport.to).to);
   const active = links.filter((link) => link.document_id === documentId);
-  const local = lineLocalMentions(entries, active);
+  const local = to - from < 16384 && lineLocalMentions(entries, active);
   // Do not truncate a boundary word or alias at the viewport. For explicit links keep
   // the global uniqueness decision, but create CodeMirror marks only for nearby hits.
   const base = local ? from : 0;
   const mentions = local
-    ? scanMentions(doc.sliceString(from, to), entries, [])
-    : resolveEntityMentions(editorText(doc), entries, active);
+    ? scanMentions(raw.slice(from, to), entries, [])
+    : resolveEntityMentions(raw, entries, active);
   const decorations = [];
   for (const link of mentions) {
     const start = base + link.start;
     const end = base + link.end;
     if (start >= to) break;
-    if (!link.entryId || end <= from || end > doc.length) continue;
+    if (!link.entryId || end <= from || end > raw.length) continue;
+    const left = editorOffset(raw, start);
+    const right = editorOffset(raw, end);
+    if (left >= right) continue;
     decorations.push(
       Decoration.mark({
         class: 'cm-entity-link',
@@ -115,7 +124,7 @@ function buildDecorations(
           'aria-label': `Preview ${link.text}`,
           title: `Preview ${link.text}`,
         },
-      }).range(start, end),
+      }).range(left, right),
     );
   }
 

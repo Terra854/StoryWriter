@@ -21,6 +21,7 @@ const entries: WorkspaceWorldEntry[] = ['Bela', 'Ari'].map((name) => ({
   status: 'draft',
   summary: '',
 }));
+const owner = { project_id: 'p', resolved_root: '/opened/p' };
 const text = 'İ 🌊 é Nara.';
 const document = {
   story_id: 's',
@@ -75,7 +76,7 @@ it('uses original UTF-16 positions and never decides a tie by order, pin or dism
 /** A stale write leaves the choice visible, with a safe recovery message. */
 it('binds only a saved quote and preserves a dirty editor or conflict', async () => {
   const onSaved = vi.fn();
-  const props = { projectPath: '/p', document, text, entries, onSaved };
+  const props = { owner, projectPath: '/p', document, text, entries, onSaved };
   const view = render(<EntityMentionChoices {...props} dirty />);
   const choose = () => screen.getByRole('button', { name: /Ari/ });
   expect(choose()).toBeDisabled();
@@ -86,6 +87,7 @@ it('binds only a saved quote and preserves a dirty editor or conflict', async ()
   expect(bindEntityLink).toHaveBeenCalledWith(
     '/p',
     expect.objectContaining({
+      owner,
       entryId: 'Ari',
       rangeStart: 8,
       rangeEnd: 12,
@@ -123,6 +125,7 @@ it('distinguishes repeated names by neighborhood and reports lost anchors', () =
   const { rerender } = render(
     <EntityMentionChoices
       projectPath="/p"
+      owner={owner}
       document={{ ...document, entity_links: [link] }}
       text={''}
       entries={entries}
@@ -133,6 +136,7 @@ it('distinguishes repeated names by neighborhood and reports lost anchors', () =
   rerender(
     <EntityMentionChoices
       projectPath="/p"
+      owner={owner}
       document={{ ...document, entity_links: [link] }}
       text={text}
       entries={[]}
@@ -150,12 +154,7 @@ it('returns the chosen owner and resulting guarded version after a successful bi
     links: [chosen],
     workspace: {
       project_id: 'p',
-      project_name: 'One',
       root_path: '/p',
-      active_story_id: 's',
-      active_document_id: 'd',
-      stories: [],
-      documents: [],
     },
     story_id: 's',
     document_id: 'd',
@@ -164,6 +163,7 @@ it('returns the chosen owner and resulting guarded version after a successful bi
   render(
     <EntityMentionChoices
       projectPath="/p"
+      owner={owner}
       document={document}
       text={text}
       entries={entries}

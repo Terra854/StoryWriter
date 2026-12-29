@@ -166,3 +166,126 @@ fn merge_rechecks_provenance_in_saved_and_open_chapters() {
     assert!(read_world_tab(read.clone(), &guard, Some(&[])).unwrap_err().contains("quotation"));
     assert!(read_world_tab(read, &guard, None).is_ok());
 }
+
+/// Preview is a decision about exact historical bytes, including older snapshots without a seal.
+#[test]
+fn desktop_restore_checks_legacy_bytes_owner_and_pending_save_before_writing() {
+    use crate::cmd::revisions::{preview_revision_checked, restore_revision_checked};
+    use crate::models::revision::{PreviewRevisionRequest, RestoreRevisionRequest, RevisionOwner};
+    let (_tmp, request, id) = fixture();
+    let root = Path::new(&request.project_path);
+    let before = snapshot(root, &id).unwrap();
+    let owner = RevisionOwner {
+        project_id: before.entry.project_id.clone(),
+        resolved_root: root.canonicalize().unwrap().to_string_lossy().into_owned(),
+    };
+    let legacy = serde_json::json!({"id":"old","target_type":"world_entry","target_id":id,"entry_id":id,
+        "title":"Nara","source":"manual","summary":"Earlier","snapshot_path":"revisions/patches/legacy.md",
+        "word_count":1,"created_at":"2020-01-01T00:00:00Z"});
+    let history = root.join("revisions/manifest.jsonl");
+    let index = format!("{legacy}\n");
+    fs::write(&history, &index).unwrap();
+    let file = root.join("revisions/patches/legacy.md");
+    fs::write(&file, "Reviewed").unwrap();
+    let preview = || {
+        preview_revision_checked(
+            PreviewRevisionRequest {
+                project_path: request.project_path.clone(),
+                revision_id: "old".into(),
+            },
+            owner.clone(),
+        )
+        .unwrap()
+    };
+    let token = preview().preview_token;
+    let restore = |token: String, owner: RevisionOwner| {
+        restore_revision_checked(
+            RestoreRevisionRequest {
+                project_path: request.project_path.clone(),
+                revision_id: "old".into(),
+                expected_current_content: Some(before.notes.clone()),
+            },
+            before.version.clone(),
+            token,
+            owner,
+        )
+    };
+    fs::write(&file, "Changed").unwrap();
+    assert!(restore(token, owner.clone()).is_err());
+    let fresh = preview().preview_token;
+    let mut wrong = owner.clone();
+    wrong.project_id = "other".into();
+    assert!(restore(fresh.clone(), wrong).is_err());
+    let mut wrong = owner.clone();
+    wrong.resolved_root = root.parent().unwrap().to_string_lossy().into_owned();
+    assert!(restore(fresh.clone(), wrong).is_err());
+    let pending = root.join("revisions/.pending-editor-save");
+    fs::write(&pending, "pending").unwrap();
+    assert!(restore(fresh.clone(), owner.clone()).is_err());
+    assert_eq!(fs::read_to_string(&pending).unwrap(), "pending");
+    fs::remove_file(pending).unwrap();
+    assert_eq!(snapshot(root, &id).unwrap().version, before.version);
+    assert_eq!(fs::read_to_string(history).unwrap(), index);
+    assert_eq!(
+        restore(fresh, owner.clone()).unwrap().restored_world_entry.unwrap().notes,
+        "Changed"
+    );
+}
+
+/// Reversing a restore must distinguish an absent file from an existing, empty one.
+#[test]
+fn restoring_missing_facts_removes_only_the_reviewed_sidecar_and_undo_restores_it() {
+    use crate::models::revision::{PreviewRevisionRequest, RestoreRevisionRequest, RevisionOwner};
+    use crate::services::revisions::revision_history::{preview_revision, restore_reviewed_world};
+    let (_tmp, request, id) = fixture();
+    let root = Path::new(&request.project_path);
+    let facts = facts_path(root, &id);
+    if facts.exists() {
+        fs::remove_file(&facts).unwrap();
+    }
+    let first = snapshot(root, &id).unwrap();
+    let owner = RevisionOwner {
+        project_id: first.entry.project_id,
+        resolved_root: root.canonicalize().unwrap().to_string_lossy().into_owned(),
+    };
+    let mut tx = SaveTransaction::begin(root).unwrap();
+    let old = stage_world_revision(
+        &mut tx,
+        root,
+        world_entry_target(&id, "Nara"),
+        "manual",
+        "Earlier",
+        "Before",
+        WorldRevisionSnapshot { metadata: first.metadata, raw_facts: None },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    fs::write(&facts, " \r\n").unwrap();
+    let restore = |revision_id: String| {
+        let current = snapshot(root, &id).unwrap();
+        let reviewed = preview_revision(PreviewRevisionRequest {
+            project_path: request.project_path.clone(),
+            revision_id: revision_id.clone(),
+        })
+        .unwrap();
+        restore_reviewed_world(
+            RestoreRevisionRequest {
+                project_path: request.project_path.clone(),
+                revision_id,
+                expected_current_content: Some(current.notes),
+            },
+            &current.version,
+            &reviewed.preview_token,
+            &owner,
+        )
+        .unwrap()
+    };
+    let restored = restore(old.id);
+    assert!(!facts.exists());
+    assert_eq!(
+        snapshot(root, &id).unwrap().version,
+        restored.restored_world_entry.unwrap().disk_version
+    );
+    restore(restored.created_revision.unwrap().id);
+    assert_eq!(fs::read_to_string(facts).unwrap(), " \r\n");
+}

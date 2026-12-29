@@ -26,11 +26,13 @@ it.each([true, false])('makes the restoration scope explicit (complete = %s)', a
     .mockRejectedValueOnce('unavailable')
     .mockResolvedValueOnce({
       revision,
+      preview_token: 'reviewed',
       content: 'Older notes',
       world_snapshot: complete ? { metadata: '{"name":"Nara"}', raw_facts: '{"id":"old"}' } : null,
     })
     .mockResolvedValueOnce({ restored_world_entry: details });
   const props = {
+    owner: { project_id: 'uuid', resolved_root: '/resolved' },
     projectPath: 'project',
     target,
     diskVersion: 'v',
@@ -50,6 +52,8 @@ it.each([true, false])('makes the restoration scope explicit (complete = %s)', a
   fireEvent.click(action);
   await waitFor(() => expect(saved).toHaveBeenCalledWith(details));
   expect(invokeCommand).toHaveBeenLastCalledWith('restore_revision', {
+    owner: props.owner,
+    previewToken: 'reviewed',
     expectedDiskVersion: 'v',
     request: {
       revision_id: 'rev',

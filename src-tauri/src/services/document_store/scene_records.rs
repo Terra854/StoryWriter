@@ -14,6 +14,12 @@ pub(super) struct Record {
     digest: String,
     prefix: String,
     suffix: String,
+    /// An old record without multiplicity can be trusted only on its original source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    occurrences: Option<usize>,
+    /// Two nonoverlapping, distinct quotations were unique together on the original source.
+    #[serde(default)]
+    unique_edges: bool,
     pub plan: Value,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -56,6 +62,8 @@ impl Record {
             digest: String::new(),
             prefix: String::new(),
             suffix: String::new(),
+            occurrences: None,
+            unique_edges: false,
             plan,
             extra: BTreeMap::new(),
         }
@@ -67,6 +75,15 @@ impl Record {
         self.prefix = text.chars().take(48).collect();
         self.suffix = text.chars().rev().take(48).collect::<Vec<_>>().into_iter().rev().collect();
     }
+}
+
+/// Two disjoint quotations attest to the actual scene boundaries, not an embedded quotation.
+/// Matching these keys once per passage avoids looking up every plan in every scene.
+fn edges(text: &str) -> Option<(String, String)> {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(48).collect();
+    let suffix: String = chars.rev().take(48).collect::<Vec<_>>().into_iter().rev().collect();
+    (suffix.chars().count() == 48 && prefix != suffix).then_some((prefix, suffix))
 }
 
 impl Collection {
@@ -96,9 +113,14 @@ impl Collection {
         let unchanged = collection.source == source_version(body);
         // A short quote inside another passage is insufficient to establish ownership.
         let mut hashes = BTreeMap::<String, Vec<usize>>::new();
+        let mut quotations = BTreeMap::<_, Vec<usize>>::new();
         if !unchanged {
             for (i, span) in spans.iter().enumerate() {
-                hashes.entry(source_version(&body[span.clone()])).or_default().push(i);
+                let text = &body[span.clone()];
+                hashes.entry(source_version(text)).or_default().push(i);
+                if let Some(key) = edges(text) {
+                    quotations.entry(key).or_default().push(i);
+                }
             }
         }
         let mut seen = HashSet::new();
@@ -113,19 +135,17 @@ impl Collection {
             } else if r.index.is_none() {
                 // Never silently assign a planned or disputed scene on a subsequent save.
                 continue;
+            } else if r.occurrences != Some(1) {
+                r.index = None;
             } else if let Some(matches) = hashes.get(&r.digest) {
                 r.index = (matches.len() == 1).then_some(matches[0]);
+            } else if r.unique_edges {
+                r.index = quotations
+                    .get(&(r.prefix.clone(), r.suffix.clone()))
+                    .filter(|matches| matches.len() == 1)
+                    .map(|matches| matches[0]);
             } else {
-                let mut candidates = spans.iter().enumerate().filter(|(_, s)| {
-                    let text = &body[(*s).clone()];
-                    r.prefix.chars().count() >= 12
-                        && r.suffix.chars().count() >= 12
-                        && text
-                            .find(&r.prefix)
-                            .zip(text.rfind(&r.suffix))
-                            .is_some_and(|(a, b)| a <= b)
-                });
-                r.index = candidates.next().map(|(i, _)| i).filter(|_| candidates.next().is_none());
+                r.index = None;
             }
             if let Some(i) = r.index {
                 if !seen.insert(i) {
@@ -145,6 +165,16 @@ impl Collection {
     pub fn store(&mut self, raw: &mut Value, body: &str) -> Result<(), String> {
         let spans = ranges(body);
         self.source = source_version(body);
+        // Include even unplanned twins. A sole planned record does not prove unique prose.
+        let mut counts = BTreeMap::<_, usize>::new();
+        let mut pairs = BTreeMap::<_, usize>::new();
+        for range in &spans {
+            let text = &body[range.clone()];
+            *counts.entry(source_version(text)).or_default() += 1;
+            if let Some(key) = edges(text) {
+                *pairs.entry(key).or_default() += 1;
+            }
+        }
         let mut seen = HashSet::new();
         for r in &mut self.records {
             if let Some(i) = r.index {
@@ -152,6 +182,8 @@ impl Collection {
                     return Err("Two plans would occupy one scene.".into());
                 }
                 r.bind(&body[spans.get(i).ok_or(INVALID)?.clone()]);
+                r.occurrences = counts.get(&r.digest).copied();
+                r.unique_edges = pairs.get(&(r.prefix.clone(), r.suffix.clone())) == Some(&1);
             }
         }
         raw["scene_structure"] = serde_json::to_value(self).map_err(|_| INVALID)?;
@@ -159,11 +191,40 @@ impl Collection {
     }
 }
 
+/// Preserve small edits to otherwise unchanged prose. A generic heading or shared
+/// opening words are insufficient when the rest of the scene has been replaced.
+fn minor_edit(a: &str, b: &str) -> bool {
+    let shorter = a.chars().count().min(b.chars().count());
+    let longer = a.chars().count().max(b.chars().count());
+    let prefix = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let suffix = a
+        .chars()
+        .rev()
+        .zip(b.chars().rev())
+        .take(shorter - prefix)
+        .take_while(|(x, y)| x == y)
+        .count();
+    shorter >= 4
+        && (prefix + suffix) * 4 >= longer * 3
+        && (prefix == shorter || suffix == shorter || (prefix > 0 && suffix > 0))
+}
+
 /// Reconcile ordinary prose edits only when there is evidence for a unique owner.
 /// A plain replacement with no overlap remains unresolved rather than adopting unrelated text.
 pub(crate) fn reconcile(raw: &mut Value, previous: &str, body: &str) {
     if raw.get("scene_structure").is_none() || previous == body {
         return;
+    }
+    // A legacy record lacks a count of unplanned twins. Reconstruct it only from a
+    // verified original source. An already rewritten file cannot supply that evidence.
+    if raw["scene_structure"]["records"].as_array().is_some_and(|records| {
+        records.iter().any(|r| r["index"].is_number() && r["occurrences"].is_null())
+    }) && raw["scene_structure"]["source"] == source_version(previous)
+    {
+        let Ok(mut verified) = Collection::read(raw, previous) else { return };
+        if verified.store(raw, previous).is_err() {
+            return;
+        }
     }
     let Ok(mut next) = Collection::read(raw, body) else { return };
     let old = ranges(previous);
@@ -184,13 +245,8 @@ pub(crate) fn reconcile(raw: &mut Value, previous: &str, body: &str) {
                 let b = &body[new[*i].clone()];
                 let distinct = new.iter().filter(|r| &body[(*r).clone()] == b).count() == 1;
                 if distinct
-                    && a.chars().count().min(b.chars().count()) >= 4
                     && old.iter().filter(|r| &previous[(*r).clone()] == a).count() == 1
-                    && (a.starts_with(b)
-                        || b.starts_with(a)
-                        || a.ends_with(b)
-                        || b.ends_with(a)
-                        || a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count() >= 8)
+                    && minor_edit(a, b)
                 {
                     for (r, prior) in next.records.iter_mut().zip(before.records) {
                         if r.index.is_none() && prior.index == Some(*i) {
@@ -218,6 +274,16 @@ fn checked_plan(
 ) -> Result<Value, String> {
     let fields = plan.as_object().ok_or("Missing scene details.")?;
     let mut merged = previous.clone();
+    let unique_world = |id: &str| {
+        let mut found = workspace.world_entries.iter().filter(|entry| entry.id == id);
+        found.next().is_some_and(|entry| entry.project_id == workspace.project_id)
+            && found.next().is_none()
+    };
+    let unique_event = |id: &str| {
+        let mut found = workspace.timeline_events.iter().filter(|event| event.id == id);
+        found.next().is_some_and(|event| event.project_id == workspace.project_id)
+            && found.next().is_none()
+    };
     for (key, v) in fields {
         let valid = match key.as_str() {
             "title" | "notes" | "status" => v.is_string(),
@@ -225,22 +291,16 @@ fn checked_plan(
                 v.is_null() || v.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
             }
             "pov" | "location" => {
-                v.is_null()
-                    || v.as_str()
-                        .is_some_and(|id| workspace.world_entries.iter().any(|e| e.id == id))
-                    || previous[key] == *v
+                v.is_null() || v.as_str().is_some_and(unique_world) || previous[key] == *v
             }
-            "event" => {
-                v.is_null()
-                    || v.as_str()
-                        .is_some_and(|id| workspace.timeline_events.iter().any(|e| e.id == id))
-                    || previous[key] == *v
-            }
+            "event" => v.is_null() || v.as_str().is_some_and(unique_event) || previous[key] == *v,
             "participants" => v.as_array().is_some_and(|ids| {
+                let mut seen = HashSet::new();
                 ids.iter().all(|val| {
                     val.as_str().is_some_and(|id| {
-                        workspace.world_entries.iter().any(|e| e.id == id)
-                            || previous[key].as_array().is_some_and(|a| a.contains(val))
+                        seen.insert(id)
+                            && (unique_world(id)
+                                || previous[key].as_array().is_some_and(|a| a.contains(val)))
                     })
                 })
             }),

@@ -76,6 +76,12 @@ it('advances a world metadata baseline without losing a concurrent submission or
   expect(acknowledgeWorldMemory(original, world, 'v1')).toMatchObject({
     dirty: false,
     content: 'Restored',
+    reloadEpoch: 1,
+    historyUndoDepth: 0,
+    savedUndoDepth: 0,
   });
+  expect(
+    acknowledgeWorldMemory(original, { ...input, diskVersion: 'v2' }, 'v1').reloadEpoch,
+  ).toBeUndefined();
   expect(acknowledgeWorldMemory(original, world, 'outdated')).toBe(original);
 });

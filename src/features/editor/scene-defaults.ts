@@ -5,7 +5,7 @@ import type { OpenDocumentTab } from './multiple-document-tabs.types';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ScenePolicy } from '../search/story-memory.types';
 import { sceneRanges, sourceOffset, type SceneRange } from './scene-boundaries';
-import { sceneYear, type SceneDate } from './scene-time';
+import { ownedSceneReferences, sceneYear, type SceneDate } from './scene-time';
 
 /** Local aid for the review and search controls. Only the approved policy goes over the wire. */
 export interface SceneSuggestion {
@@ -31,16 +31,20 @@ export function suggestScene(
   const to = sourceOffset(text, cursor.selectionEnd ?? cursor.offset ?? 0);
   const index = spans.findIndex((s) => from >= s.start && from <= s.end);
   const selected = choices.find((c) => c.index === index);
-  const cutoff = selected ? sceneYear(selected, workspace.timeline_events) : null;
-  const viewpoint = workspace.world_entries?.find((e) => e.id === selected?.pov);
+  const events = ownedSceneReferences(workspace.timeline_events, workspace.project_id);
+  const cutoff = selected ? sceneYear(selected, events) : null;
+  const viewpoint = ownedSceneReferences(workspace.world_entries, workspace.project_id).find(
+    (e) => e.id === selected?.pov,
+  );
   const pov = viewpoint?.id ?? null;
   const mixed =
     choices.length !== spans.length ||
-    choices.some(
-      (c) => sceneYear(c, workspace.timeline_events) !== cutoff || (c.pov ?? null) !== pov,
-    );
+    choices.some((c) => sceneYear(c, events) !== cutoff || (c.pov ?? null) !== pov);
   return {
-    policy: cutoff === null ? null : { mode: 'scene', cutoff, viewpoint_id: pov },
+    policy:
+      cutoff === null || (selected?.pov && !viewpoint)
+        ? null
+        : { mode: 'scene', cutoff, viewpoint_id: pov },
     label: index < 0 ? 'Between scenes' : 'Scene ' + (index + 1),
     mixed,
     viewpoint: viewpoint?.name,
@@ -57,15 +61,23 @@ export function useSceneDefaults(
 ) {
   const path = workspace?.root_path,
     project = workspace?.project_id,
+    resolvedRoot = workspace?.resolved_root,
     story = tab?.storyId,
     id = tab?.documentId,
     version = tab?.diskVersion;
-  const key = JSON.stringify([path, project, story, id, version]);
+  const key = JSON.stringify([path, project, resolvedRoot, story, id, version]);
   const [state, set] = useState<{ key: string; choices: Choice[] }>();
   useEffect(() => {
     if (story === 'world-entry' || !path || !project || !story || !id || !version) return;
     let live = true;
-    void invokeCommand<Choice[]>('read_scene_defaults', { path, project, story, id, version })
+    void invokeCommand<Choice[]>('read_scene_defaults', {
+      path,
+      project,
+      resolvedRoot,
+      story,
+      id,
+      version,
+    })
       .then((choices) => {
         if (live && Array.isArray(choices)) set({ key, choices });
       })
@@ -75,7 +87,7 @@ export function useSceneDefaults(
     return () => {
       live = false;
     };
-  }, [key, path, project, story, id, version]);
+  }, [key, path, project, resolvedRoot, story, id, version]);
   return useMemo(() => {
     if (!workspace || !tab || state?.key !== key || !state.choices.length) return;
     if (tab.dirty) return { policy: null, label: 'Unsaved chapter', mixed: true };

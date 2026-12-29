@@ -1,11 +1,11 @@
 //! Structural changes have one verified history group across all affected chapters.
 //! Ordinary manuscript history cannot restore one half of a transfer independently.
 use super::{
-    scene_records::{edit_plan, metadata, Collection},
+    scene_records::{edit_plan, metadata, Collection, Record},
     scenes::Chapter,
 };
 use crate::services::project_store::{
-    atomic_write::{check_version, disk_version, SaveTransaction},
+    atomic_write::{check_version, disk_version, read_consistent_bound, SaveTransaction},
     project_lifecycle::{manuscript_metadata_path, now_rfc3339, read_document, read_workspace},
 };
 use serde::{Deserialize, Serialize};
@@ -62,9 +62,70 @@ fn load_group(root: &Path, id: &str) -> Result<Group, String> {
     Ok(row)
 }
 
+/// Load only plans from the selected immutable before-images. Even after prose changes
+/// the old plans can be inspected without restoring any chapter or returning manuscript text.
+fn archived_plans(
+    root: &Path,
+    project: &str,
+    story: &str,
+    id: &str,
+) -> Result<Vec<(String, Record)>, String> {
+    let group = load_group(root, id)?;
+    if group.project != project || group.story != story {
+        return Err(DAMAGED.into());
+    }
+    let mut plans = Vec::new();
+    let mut owners = HashSet::new();
+    for image in group.before {
+        let raw: Value = serde_json::from_str(&image.raw).map_err(|_| DAMAGED)?;
+        if raw["story_id"] != story || raw["id"] != image.id || !owners.insert(image.id.clone()) {
+            return Err(DAMAGED.into());
+        }
+        // Metadata-only groups omit the body. We recover an unassigned plan, never its index.
+        let data = Collection::read(&raw, image.body.as_deref().unwrap_or_default())?;
+        for record in data.records {
+            if record.plan != json!({}) {
+                plans.push((image.id.clone(), record));
+            }
+        }
+    }
+    Ok(plans)
+}
+
+/// Read an explicitly selected group under the identity and journal guard used by the outline.
+pub fn inspect(
+    root: &Path,
+    project: &str,
+    resolved: &Path,
+    story: &str,
+    id: &str,
+) -> Result<Value, String> {
+    read_consistent_bound(root, project, resolved, || {
+        super::scenes::verify_story(root, project, story)?;
+        let plans = archived_plans(root, project, story, id)?
+            .into_iter()
+            .map(|(owner, record)| json!({"owner":owner,"id":record.id,"plan":record.plan}))
+            .collect::<Vec<_>>();
+        Ok(json!({"plans":plans}))
+    })
+}
+
 /// Read at most 20 immutable records per page. File time is only a navigation
 /// hint. The digest and the qualified owners still gate every displayed action.
 pub fn history_page(
+    root: &Path,
+    project: &str,
+    story: &str,
+    offset: usize,
+) -> Result<Value, String> {
+    let resolved = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    read_consistent_bound(root, project, &resolved, || {
+        history_page_locked(root, project, story, offset)
+    })
+}
+
+/// Read summaries under an existing guard without acquiring a second lock.
+pub(crate) fn history_page_locked(
     root: &Path,
     project: &str,
     story: &str,
@@ -172,18 +233,120 @@ fn publish(
     Ok(())
 }
 
+/// Inspect sibling identities as well as the selected chapters. The batched outline can
+/// detect copies after its final page, but a concurrent filesystem copy can race that UI.
+fn sibling_identities(
+    root: &Path,
+    story: &str,
+    owners: &HashSet<&str>,
+    workspace: &crate::models::project_workspace::ProjectWorkspace,
+) -> Result<HashSet<String>, String> {
+    let mut identities = HashSet::new();
+    for doc in workspace
+        .documents
+        .iter()
+        .filter(|doc| doc.story_id == story && !owners.contains(doc.id.as_str()))
+    {
+        let path = manuscript_metadata_path(root, story, &doc.id)?;
+        if path.is_symlink() {
+            return Err("Unsafe chapter path.".into());
+        }
+        let raw: Value = serde_json::from_slice(
+            &fs::read(path).map_err(|_| "Unable to verify sibling scene identities.")?,
+        )
+        .map_err(|_| "Unable to verify sibling scene identities.")?;
+        for record in raw["scene_structure"]["records"].as_array().into_iter().flatten() {
+            if let Some(id) = record["id"].as_str() {
+                identities.insert(id.to_owned());
+            }
+        }
+    }
+    Ok(identities)
+}
+
+/// Replace the identity of each copied scene while retaining its location and private fields.
+fn separate(chapter: &mut Chapter, siblings: &HashSet<String>, seed: &str) -> Result<(), String> {
+    let mut raw = metadata(chapter)?;
+    let mut data = Collection::read(&raw, &chapter.body)?;
+    let mut copied = false;
+    for record in &mut data.records {
+        if siblings.contains(&record.id) {
+            record.id = disk_version(&[Some(seed), Some(&record.id)]);
+            copied = true;
+        }
+    }
+    if !copied {
+        return Err("These scenes are already independent. Refresh the outline.".into());
+    }
+    data.store(&mut raw, &chapter.body)?;
+    chapter.raw = super::structural::pretty(&raw)?;
+    Ok(())
+}
+
+/// Recover only the selected historical plan. Keep its extensions and quotation evidence,
+/// but never give it the original ID or let it take ownership of current prose automatically.
+fn recover_plan(
+    root: &Path,
+    project: &str,
+    story: &str,
+    chapter: &mut Chapter,
+    action: &Value,
+    seed: &str,
+) -> Result<(), String> {
+    let group = action["group"].as_str().ok_or(DAMAGED)?;
+    let selected = action["record"].as_str().ok_or(DAMAGED)?;
+    let (_, mut record) = archived_plans(root, project, story, group)?
+        .into_iter()
+        .find(|(owner, r)| owner == &chapter.id && r.id == selected)
+        .ok_or(DAMAGED)?;
+    let mut raw = metadata(chapter)?;
+    let mut data = Collection::read(&raw, &chapter.body)?;
+    record.id = disk_version(&[Some(seed), Some(&record.id)]);
+    record.index = None;
+    data.records.push(record);
+    data.store(&mut raw, &chapter.body)?;
+    chapter.raw = super::structural::pretty(&raw)?;
+    Ok(())
+}
+
 /// Build the same change for preview and application. A token binds intent and exact rendered
 /// versions. The renderer never supplies replacement files or a trusted history path.
 pub fn review(root: &Path, request: &Value, approval: Option<&str>) -> Result<Value, String> {
     let project = request["project"].as_str().ok_or("Missing project.")?;
+    // Native callers may work directly with a physical root. Desktop requests must
+    // always supply the actual root captured on open, including on the first preview.
+    let resolved = match request.get("resolvedRoot") {
+        Some(value) => std::path::PathBuf::from(value.as_str().ok_or("Missing project location.")?),
+        None => fs::canonicalize(root).map_err(|e| e.to_string())?,
+    };
+    if let Some(token) = approval {
+        // Approval is never authority to replay another write. A fresh read must first
+        // reconcile any pending journal and produce a new preview of the resulting bytes.
+        let tx = SaveTransaction::begin_review(root, project, &resolved)?;
+        review_locked(root, request, project, &resolved, Some((tx, token)))
+    } else {
+        read_consistent_bound(root, project, &resolved, || {
+            review_locked(root, request, project, &resolved, None)
+        })
+    }
+}
+
+/// Both sides of the review resolve under a single shared or exclusive project snapshot.
+fn review_locked(
+    root: &Path,
+    request: &Value,
+    project: &str,
+    resolved: &Path,
+    approval: Option<(SaveTransaction<'_>, &str)>,
+) -> Result<Value, String> {
     let story = request["story"].as_str().ok_or("Missing story.")?;
+    super::scenes::verify_story(root, project, story)?;
     let action = &request["action"];
     let kind = action["kind"].as_str().ok_or("Choose an operation.")?;
     let guards = request["guards"]
         .as_array()
         .filter(|v| (1..=2).contains(&v.len()))
         .ok_or("Review the affected chapters.")?;
-    let tx = if approval.is_some() { Some(SaveTransaction::begin(root)?) } else { None };
     let workspace = read_workspace(root)?;
     if project != workspace.project_id
         || !workspace.stories.iter().any(|s| s.id == story && s.project_id == project)
@@ -206,10 +369,26 @@ pub fn review(root: &Path, request: &Value, approval: Option<&str>) -> Result<Va
         )?;
         before.push(c);
     }
+    let mut ids = sibling_identities(root, story, &owners, &workspace)?;
+    if kind != "separate" {
+        let mut reviewed = HashSet::new();
+        for c in &before {
+            let data = Collection::read(&metadata(c)?, &c.body)?;
+            if data.records.iter().any(|r| ids.contains(&r.id) || !reviewed.insert(r.id.clone())) {
+                return Err(
+                    "Duplicate scene identities. Make the copied scenes independent first.".into(),
+                );
+            }
+        }
+    }
     let mut after = before.clone();
     let intent = request.to_string();
     let seed = disk_version(&[Some(&intent)]);
     match kind {
+        "separate" if after.len() == 1 => separate(&mut after[0], &ids, &seed)?,
+        "recover_plan" if after.len() == 1 => {
+            recover_plan(root, project, story, &mut after[0], action, &seed)?
+        }
         "plan" if after.len() == 1 => edit_plan(&mut after[0], action, &seed, &workspace)?,
         "undo" => {
             let group = load_group(root, action["group"].as_str().ok_or(DAMAGED)?)?;
@@ -246,7 +425,6 @@ pub fn review(root: &Path, request: &Value, approval: Option<&str>) -> Result<Va
         }
         _ => super::scene_edits::transform(&mut after, action, &seed, &workspace, story)?,
     }
-    let mut ids = HashSet::new();
     let mut changes = Vec::new();
     for (c, old) in after.iter().zip(&before) {
         let raw = metadata(c)?;
@@ -254,17 +432,21 @@ pub fn review(root: &Path, request: &Value, approval: Option<&str>) -> Result<Va
         if data.records.iter().any(|r| !ids.insert(r.id.clone())) {
             return Err("Duplicate scene identities. Resolve the conflicting records first.".into());
         }
-        changes.push(json!({"id":c.id,"title":raw["title"],"before":old.body,"after":c.body,"previous":metadata(old)?["scene_structure"]["records"],"records":data.records,"version":c.version()}));
+        let previous = Collection::read(&metadata(old)?, &old.body)?;
+        changes.push(json!({"id":c.id,"title":raw["title"],"before":old.body,"after":c.body,"previous":previous.records,"records":data.records,"version":c.version()}));
     }
     let context = serde_json::to_string(&(&workspace.timeline_events, &workspace.world_entries))
         .map_err(|e| e.to_string())?;
     let token = disk_version(&[
+        Some(&resolved.to_string_lossy()),
         Some(&intent),
         Some(&serde_json::to_string(&changes).unwrap()),
         Some(&context),
     ]);
-    let Some(mut tx) = tx else { return Ok(json!({"token":token,"changes":changes})) };
-    if approval != Some(&token) {
+    let Some((mut tx, accepted)) = approval else {
+        return Ok(json!({"token":token,"changes":changes}));
+    };
+    if accepted != token {
         return Err("The preview changed. Review it again.".into());
     }
     publish(root, &mut tx, project, story, kind, &before, &after)?;

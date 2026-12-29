@@ -9,6 +9,7 @@ import type {
   EntityLinkChoice,
   EntityLinksResult,
   InlineEntityLinkDraft,
+  LinkReviewOwner,
 } from './inline-entity-links.types';
 
 /**
@@ -34,8 +35,10 @@ export function listEntityLinks(
 export function createEntityLink(
   projectPath: string,
   draft: InlineEntityLinkDraft,
-): Promise<EntityLinksResult> {
-  return invokeCommand<EntityLinksResult>('create_entity_link', {
+  owner: LinkReviewOwner,
+): Promise<BoundEntityLinks> {
+  return invokeCommand<BoundEntityLinks>('create_entity_link', {
+    owner,
     request: {
       project_path: projectPath,
       story_id: draft.storyId,
@@ -56,8 +59,10 @@ export function removeEntityLink(
   storyId: string,
   documentId: string,
   linkId: string,
-): Promise<EntityLinksResult> {
-  return invokeCommand<EntityLinksResult>('remove_entity_link', {
+  owner: LinkReviewOwner,
+): Promise<BoundEntityLinks> {
+  return invokeCommand<BoundEntityLinks>('remove_entity_link', {
+    owner,
     request: {
       project_path: projectPath,
       story_id: storyId,
@@ -73,6 +78,7 @@ export function bindEntityLink(
   draft: EntityLinkChoice,
 ): Promise<BoundEntityLinks> {
   return invokeCommand<BoundEntityLinks>('bind_entity_link', {
+    owner: draft.owner,
     request: {
       project_path: projectPath,
       story_id: draft.storyId,

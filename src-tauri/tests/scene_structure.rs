@@ -1,4 +1,7 @@
 //! Isolated author workflows across chapter ownership, project files and structural history.
+#[path = "scene_structure/ownership.rs"]
+mod ownership;
+
 use std::path::Path;
 use storytelling_ai_canvas_lib::{
     models::{

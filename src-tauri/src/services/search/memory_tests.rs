@@ -158,6 +158,21 @@ fn semantic_pages_reuse_only_saved_bytes_and_rebuild_coordinates() {
     assert_eq!(fresh.results[0].anchor, *anchor);
     assert_eq!((fresh.coverage.reused, fresh.coverage.reindexed), (0, 0));
     assert_eq!(calls.borrow().len(), 6);
+    // Desktop semantic search opts into a complete on-disk comparison. A clean tab
+    // is as reusable as the closed chapter. An equal-length edit must break that proof.
+    request.semantic = true;
+    request.verify_open_chapters = true;
+    let verified = search(&request);
+    assert_eq!(verified.results[0].anchor, *anchor);
+    assert_eq!(*calls.borrow(), ["vehicle"]);
+    let disk = request.loaded_documents[0].content.clone();
+    fs::write(&body, disk.replace("red", "tan")).unwrap();
+    let changed = search(&request);
+    assert_eq!((changed.coverage.reused, changed.coverage.reindexed), (0, 0));
+    assert_eq!(changed.results[0].anchor, *anchor);
+    fs::write(&body, &disk).unwrap();
+    request.loaded_documents[0].title.push('!');
+    assert_eq!(search(&request).coverage.reused, 0);
     request.loaded_documents[0].content = "A private draft.".into();
     for _ in 0..2 {
         assert_eq!(search(&request).total, 0);
@@ -531,6 +546,22 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
             Some(ScenePolicy { mode: "scene".into(), cutoff: Some(5), viewpoint_id: None });
         assert_eq!(search_story_memory(search).unwrap().total, 0);
     }
+    // Strict searches must exclude every unverified field, even when that field was
+    // already indexed by a broad search. A dated fact does not authorize its owner's title.
+    let strict = |term: &str| {
+        let mut request = query(&project.path, term);
+        request.strict_scene = true;
+        request.temporal =
+            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(19), viewpoint_id: None });
+        search_story_memory(request).unwrap()
+    };
+    for term in ["Tidemark", "HiddenNote", "secretSummary", "Bay", "Chapter"] {
+        assert_eq!(strict(term).total, 0, "{term}");
+    }
+    let allowed = strict("moonstone");
+    assert_eq!(allowed.results[0].anchor.source.kind, "world_fact");
+    assert!(!serde_json::to_string(&allowed).unwrap().contains("Bay"));
+    assert_eq!(strict("Goldrush").total, 1);
     for term in ["HiddenNote", "secretSummary"] {
         let mut search = query(&project.path, term);
         search.loaded_documents = vec![SearchLoadedDocument {
@@ -918,6 +949,36 @@ fn plan_changes_invalidate_identical_prose_without_indexing_private_notes() {
     review(root, &req, preview["token"].as_str()).unwrap();
     assert!(!validate_story_evidence(check).unwrap().dependencies_current);
     assert!(search_story_memory(query(&p, "UnpublishedTwist")).unwrap().results.is_empty());
+
+    // Literal and semantic search must agree on scene eligibility. An older full-text
+    // cache cannot supply a later passage or a title from an unreviewed overlay.
+    let mut scene = query(&p, "Passage");
+    scene.strict_scene = true;
+    scene.temporal = Some(crate::models::story_memory::ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(1233),
+        viewpoint_id: None,
+    });
+    assert_eq!(search_story_memory(scene.clone()).unwrap().total, 0);
+    let hidden = semantic_search(&scene, &|| Ok(()), &|text| {
+        assert_eq!(text, "Passage", "an excluded title reached the encoder");
+        vec![1.0]
+    })
+    .unwrap();
+    assert_eq!(hidden.total, 0);
+    scene.temporal.as_mut().unwrap().cutoff = Some(1234);
+    assert_eq!(search_story_memory(scene.clone()).unwrap().total, 1);
+    scene.loaded_documents.push(SearchLoadedDocument {
+        story_id: doc.story_id.clone(),
+        document_id: doc.id.clone(),
+        title: "Unverified title".into(),
+        content: "Passage".into(),
+        target_type: None,
+    });
+    assert_eq!(search_story_memory(scene.clone()).unwrap().total, 0);
+    scene.loaded_documents[0].title = doc.title.clone();
+    scene.loaded_documents[0].content.push_str(" later");
+    assert_eq!(search_story_memory(scene).unwrap().total, 0);
 }
 
 /// A cancelled refresh rolls back its index. A restricted sibling cannot borrow a permitted anchor.
@@ -966,4 +1027,75 @@ fn cancelled_search_and_independent_evidence_groups() {
     assert_eq!(batch[0].results[0].status, "current");
     assert_eq!(batch[1].results[0].status, "missing");
     assert!(!batch[2].dependencies_current);
+}
+
+/// Manual capacity probe, one fresh process per size. A separate, identical overlay
+/// supplies an uncached reference for ranking, source identity and every UTF-16 span.
+#[test]
+#[ignore = "requires the optional installed semantic model and STORYWRITER_TEST_SEMANTIC_MODEL=1"]
+fn installed_ordered_semantic_pages() {
+    let count: usize = std::env::var("STORYWRITER_PROBE_SENTENCES")
+        .unwrap_or_else(|_| "16384".into())
+        .parse()
+        .unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Saved paging").unwrap();
+    let root = Path::new(&project.path);
+    let body: String =
+        (0..count).map(|i| format!("The blue car passed the river at station {i}.\n")).collect();
+    save_document(root, "story-main", "chapter-1", &body).unwrap();
+    let doc = read_workspace(root).unwrap().documents.remove(0);
+    let mut request = query(&project.path, "blue car at the river");
+    request.filters.story_ids = vec![doc.story_id.clone()];
+    request.semantic = true;
+    request.page_size = 20;
+    let mut times = Vec::new();
+    for (index, page) in [1, 2, 1, 2, 3].into_iter().enumerate() {
+        request.page = page;
+        let start = std::time::Instant::now();
+        let cached = search_story_memory(request.clone()).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(cached.results.len(), 20);
+        if index != 0 {
+            times.push(elapsed);
+            assert!(cached.coverage.reused > count.min(16384) / 2);
+        }
+        let mut reference = request.clone();
+        reference.loaded_documents.push(SearchLoadedDocument {
+            story_id: doc.story_id.clone(),
+            document_id: doc.id.clone(),
+            title: doc.title.clone(),
+            content: body.clone(),
+            target_type: None,
+        });
+        let probe = std::time::Instant::now();
+        let fresh = search_story_memory(reference.clone()).unwrap();
+        let uncached = probe.elapsed();
+        if index == 4 {
+            reference.verify_open_chapters = true;
+            let probe = std::time::Instant::now();
+            let clean = search_story_memory(reference).unwrap();
+            eprintln!("Open tab verified {:?}, uncached {:?}", probe.elapsed(), uncached);
+            assert!(clean.coverage.reused > count.min(16384) / 2);
+            assert_eq!(clean.results.len(), fresh.results.len());
+            for (hit, check) in clean.results.iter().zip(&fresh.results) {
+                assert_eq!(hit.anchor, check.anchor);
+                assert_eq!(hit.score, check.score);
+            }
+        }
+        assert_eq!((fresh.coverage.reindexed, fresh.coverage.reused), (0, 0));
+        assert_eq!(cached.total, fresh.total);
+        for (hit, check) in cached.results.iter().zip(&fresh.results) {
+            assert_eq!(hit.anchor, check.anchor);
+            assert_eq!(hit.score, check.score);
+            // This fixture is ASCII so the UTF-16 coordinates also index bytes.
+            assert_eq!(body[hit.anchor.start..hit.anchor.end], hit.anchor.quote);
+        }
+        eprintln!(
+            "{count} sentences, page {page}: {:?}, {} reused, {} encoded",
+            elapsed, cached.coverage.reused, cached.coverage.reindexed
+        );
+    }
+    times.sort();
+    eprintln!("{count} sentences, median warm page {:?}", (times[1] + times[2]) / 2);
 }

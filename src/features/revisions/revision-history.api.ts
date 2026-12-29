@@ -8,6 +8,7 @@ import type {
   ListRevisionsResult,
   PreviewRevisionResult,
   RevisionAttributionResult,
+  RevisionOwner,
   RestoreRevisionInput,
   RestoreRevisionResult,
   RevisionTarget,
@@ -32,8 +33,16 @@ export function listRevisions(
 }
 
 /** Repair only the manifest whose damaged lines the author has inspected. */
-export function repairRevisionHistory(projectPath: string, expectedManifestVersion: string) {
-  return invokeCommand<string>('repair_revision_history', { projectPath, expectedManifestVersion });
+export function repairRevisionHistory(
+  projectPath: string,
+  expectedManifestVersion: string,
+  owner: RevisionOwner,
+) {
+  return invokeCommand<string>('repair_revision_history', {
+    projectPath,
+    expectedManifestVersion,
+    owner,
+  });
 }
 
 /**
@@ -42,8 +51,10 @@ export function repairRevisionHistory(projectPath: string, expectedManifestVersi
 export function previewRevision(
   projectPath: string,
   revisionId: string,
+  owner: RevisionOwner,
 ): Promise<PreviewRevisionResult> {
   return invokeCommand<PreviewRevisionResult>('preview_revision', {
+    owner,
     request: {
       project_path: projectPath,
       revision_id: revisionId,
@@ -77,6 +88,8 @@ export function restoreRevision(
   input: RestoreRevisionInput,
 ): Promise<RestoreRevisionResult> {
   return invokeCommand<RestoreRevisionResult>('restore_revision', {
+    owner: input.owner,
+    previewToken: input.previewToken,
     expectedDiskVersion: input.expectedDiskVersion ?? null,
     request: {
       project_path: projectPath,

@@ -44,3 +44,13 @@ export function storyAnchorYear(
     ? sceneYear({ event: candidates[0].id, offset: Number(relative[3]) }, events)
     : null;
 }
+
+/** An imported or duplicated reference is visible for repair but cannot select an owner. */
+export function ownedSceneReferences<T extends { id: string; project_id: string }>(
+  rows: T[] | undefined,
+  project: string,
+): T[] {
+  const counts = new Map<string, number>();
+  for (const { id } of rows ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
+  return (rows ?? []).filter((row) => row.project_id === project && counts.get(row.id) === 1);
+}

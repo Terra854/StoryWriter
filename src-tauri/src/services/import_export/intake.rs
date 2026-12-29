@@ -1,6 +1,7 @@
 //! Review local sources before creating new items. Only reviewed identities and choices cross
 //! the write boundary. Source bytes and prior imports are always rechecked by the backend.
 mod discovery;
+mod recovery;
 mod save;
 mod split;
 pub(super) use discovery::{MAX_FILE, MAX_FILES, MAX_TOTAL};
@@ -22,12 +23,12 @@ use crate::models::{
     project_workspace::ProjectWorkspace,
 };
 use crate::services::project_store::{
-    atomic_write::{disk_version, read_optional},
+    atomic_write::{disk_version, read_optional, verify_project},
     project_lifecycle::{read_workspace, read_workspace_with_check},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
 };
 
@@ -37,6 +38,7 @@ use std::{
 pub struct Request {
     pub project_path: String,
     pub project_id: String,
+    pub resolved_root: String,
     pub source_paths: Vec<String>,
     pub import_as: String,
     pub target_story_id: Option<String>,
@@ -56,6 +58,11 @@ pub struct Proposal {
     pub summary: String,
     pub duplicate: bool,
     pub committed: bool,
+    pub changed: bool,
+    #[serde(skip)]
+    identity: recovery::Identity,
+    #[serde(skip)]
+    contributors: Vec<String>,
     pub warnings: Vec<String>,
     #[serde(skip)]
     receipt: String,
@@ -68,6 +75,7 @@ pub struct Proposal {
 pub struct Review {
     pub token: String,
     pub target: String,
+    pub other_mode: usize,
     pub skipped: Vec<ImportExportNotice>,
     pub items: Vec<Proposal>,
 }
@@ -98,6 +106,8 @@ struct Receipts(BTreeMap<String, Receipt>);
 /// Repeated intentional copies remain distinguishable even if the author later edits one.
 #[derive(Debug, Serialize, Deserialize)]
 struct Receipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<recovery::Identity>,
     equivalent: String,
     created: Vec<String>,
 }
@@ -180,6 +190,7 @@ fn snapshot(req: &Request, job: &Job) -> Result<Snapshot, String> {
     job.progress("Checking import destination", 0, req.source_paths.len())?;
     split::validate(req)?;
     let root = Path::new(&req.project_path);
+    verify_project(root, &req.project_id, Path::new(&req.resolved_root))?;
     let ws = read_workspace_with_check(root, &|| job.check())?;
     let target = destination(req, &ws)?;
     let before = read_optional(&root.join("revisions/imports.json"))?;
@@ -192,15 +203,12 @@ fn snapshot(req: &Request, job: &Job) -> Result<Snapshot, String> {
     let mut review = Review {
         token: String::new(),
         target: target.label.clone(),
+        other_mode: 0,
         skipped: vec![],
         items: vec![],
     };
-    let mut seen: HashSet<_> = history.0.values().map(|r| r.equivalent.clone()).collect();
     let inventory = discovery::collect(req, job, &mut review, &target.id)?;
-    for row in &mut review.items {
-        row.committed = history.0.contains_key(&row.receipt);
-        row.duplicate = !seen.insert(row.equivalent.clone());
-    }
+    recovery::classify(&mut review, &history, req.split != "file");
     let input =
         serde_json::to_string(&(req, &target, &review, &inventory)).map_err(|e| e.to_string())?;
     review.token = disk_version(&[Some(&input), before.as_deref()]);
@@ -215,7 +223,15 @@ pub fn review(request: Request, job: &Job) -> Result<Review, String> {
 /// A merged item commits receipts for each contributing row under the same transaction.
 struct Group {
     row: Proposal,
-    members: Vec<(String, String, String)>,
+    members: Vec<Contribution>,
+}
+
+/// A merged row keeps the identity and all physical sources of every constituent.
+struct Contribution {
+    receipt: String,
+    equivalent: String,
+    identity: recovery::Identity,
+    paths: Vec<String>,
 }
 
 /// Enforce explicit copy consent and preserve each approved merged heading and body.
@@ -240,7 +256,12 @@ fn groups(
             return Err("Use a non-empty title on a single line, up to 16 KB.".into());
         }
         row.title = choice.title;
-        let receipt = (row.receipt.clone(), row.equivalent.clone(), row.source_path.clone());
+        let receipt = Contribution {
+            receipt: row.receipt.clone(),
+            equivalent: row.equivalent.clone(),
+            identity: row.identity.clone(),
+            paths: std::mem::take(&mut row.contributors),
+        };
         if choice.merge_previous {
             let last = out
                 .last_mut()
@@ -325,8 +346,8 @@ fn commit(
                     "partial"
                 };
                 for group in &chosen[cursor..] {
-                    for (_, _, path) in &group.members {
-                        skipped.push(notice(path, &reason));
+                    for member in &group.members {
+                        skipped.push(notice(&member.paths[0], &reason));
                     }
                 }
                 break;
@@ -357,6 +378,7 @@ pub fn legacy(request: ImportCleanProjectContentRequest) -> Result<Response, Str
     let req = Request {
         project_path: request.project_path,
         project_id: ws.project_id,
+        resolved_root: ws.resolved_root,
         source_paths: request.source_paths,
         import_as: match request.import_as.as_str() {
             "world" => "world_entry".into(),
@@ -424,6 +446,7 @@ mod tests {
         let req = Request {
             project_path: root.clone(),
             project_id: read_workspace(&root)?.project_id,
+            resolved_root: read_workspace(&root)?.resolved_root,
             source_paths: legacy_request.source_paths.clone(),
             import_as: "manuscript".into(),
             target_story_id: Some("story-main".into()),
@@ -485,6 +508,7 @@ mod tests {
         let req = Request {
             project_path: root.clone(),
             project_id: read_workspace(&root)?.project_id,
+            resolved_root: read_workspace(&root)?.resolved_root,
             source_paths: vec![path.to_string_lossy().into_owned()],
             import_as: "world_entry".into(),
             target_story_id: None,

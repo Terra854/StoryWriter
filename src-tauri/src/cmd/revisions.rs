@@ -2,7 +2,7 @@
 // payloads, delegate to services, and return frontend-safe errors.
 use crate::models::revision::{
     ListRevisionsRequest, ListRevisionsResponse, PreviewRevisionRequest, PreviewRevisionResponse,
-    RestoreRevisionRequest, RestoreRevisionResponse,
+    RestoreRevisionRequest, RestoreRevisionResponse, RevisionOwner,
 };
 
 /// Handles the revision command status Tauri command by validating inputs and delegating to
@@ -24,10 +24,12 @@ pub fn list_revisions(request: ListRevisionsRequest) -> Result<ListRevisionsResp
 pub fn repair_revision_history(
     project_path: String,
     expected_manifest_version: String,
+    owner: RevisionOwner,
 ) -> Result<String, String> {
-    crate::services::revisions::revision_history::repair_revision_history(
+    crate::services::revisions::revision_history::repair_reviewed_history(
         std::path::Path::new(&project_path),
         &expected_manifest_version,
+        &owner,
     )
 }
 
@@ -45,25 +47,39 @@ pub fn rescue_pending_save(
 
 /// Handles the preview revision Tauri command by validating inputs and delegating to backend
 /// services.
-#[tauri::command]
 pub fn preview_revision(
     request: PreviewRevisionRequest,
 ) -> Result<PreviewRevisionResponse, String> {
     crate::services::revisions::revision_history::preview_revision(request)
 }
 
+/// Do not present a snapshot from a replacement project, even with identical local IDs.
+#[tauri::command(rename = "preview_revision")]
+pub fn preview_revision_checked(
+    request: PreviewRevisionRequest,
+    owner: RevisionOwner,
+) -> Result<PreviewRevisionResponse, String> {
+    crate::services::project_store::atomic_write::verify_project(
+        std::path::Path::new(&request.project_path),
+        &owner.project_id,
+        std::path::Path::new(&owner.resolved_root),
+    )?;
+    preview_revision(request)
+}
+
 /// Require the aggregate version of the entry that was visibly reviewed before restoring.
 #[tauri::command(rename = "restore_revision")]
 pub fn restore_revision_checked(
     request: RestoreRevisionRequest,
-    expected_disk_version: Option<String>,
+    expected_disk_version: String,
+    preview_token: String,
+    owner: RevisionOwner,
 ) -> Result<RestoreRevisionResponse, String> {
-    if expected_disk_version.as_deref().is_none_or(|v| v.trim().is_empty()) {
-        return Err("Refresh the current document before restoring a revision.".into());
-    }
-    crate::services::revisions::revision_history::restore_revision_checked(
+    crate::services::revisions::revision_history::restore_reviewed_world(
         request,
-        expected_disk_version.as_deref(),
+        &expected_disk_version,
+        &preview_token,
+        &owner,
     )
 }
 

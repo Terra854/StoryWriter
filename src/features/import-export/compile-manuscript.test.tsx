@@ -83,6 +83,8 @@ const profile = {
 const props = { projectPath: 'root', workspace, tabs: [], onClose: vi.fn(), onSaveAll: vi.fn() };
 const result = {
   token: 'review-1',
+  public_title: 'Harbor',
+  styles: [],
   preview: 'Reviewed prose.',
   pdf: null,
   words: 12,
@@ -150,6 +152,58 @@ it('reviews scoped ordered chapters and versioned scenes, then publishes only th
     token: 'review-1',
   });
 });
+
+it.each(['md', 'txt', 'docx', 'epub', 'pdf'])(
+  'uses only the reviewed public title for the %s file suggestion',
+  async (format) => {
+    render(<CompileManuscriptDialog {...props} />);
+    await ready();
+    change('Format', format);
+    click('Book details');
+    change('Book title', '[Harbor](file:///PRIVATE/notes.md) <!-- PRIVATE -->');
+    run.mockResolvedValueOnce({ ...result, pdf: format === 'pdf' ? 'pages' : null });
+    click('Review manuscript');
+    expect(await screen.findByLabelText('New file name')).toHaveValue('Harbor.' + format);
+    change('New file name', 'Chosen.' + format);
+    expect(screen.getByLabelText('New file name')).toHaveValue('Chosen.' + format);
+  },
+);
+
+it.each(['docx', 'epub'])(
+  'renders approved %s styles across preview pages without interpreting HTML',
+  async (format) => {
+    render(<CompileManuscriptDialog {...props} />);
+    await ready();
+    change('Format', format);
+    const prefix = '🌊' + 'x'.repeat(32764);
+    const styled = { heading: 0, bold: true, italic: false, strike: true, code: false };
+    run.mockResolvedValueOnce({
+      ...result,
+      preview: prefix + 'ABCD<secret>',
+      styles: [
+        { ...styled, start: prefix.length, end: prefix.length + 4 },
+        { ...styled, start: prefix.length + 4, end: prefix.length + 12, strike: false, code: true },
+      ],
+    });
+    click('Review manuscript');
+    expect(await screen.findByText('AB', { selector: 'strong s' })).toBeVisible();
+    click('Next section');
+    expect(screen.getByText('CD', { selector: 'strong s' })).toBeVisible();
+    expect(screen.getByText('<secret>', { selector: 'strong code' })).toBeVisible();
+    expect(document.querySelector('secret')).toBeNull();
+  },
+);
+
+it.each(['CON', 'Lpt1.txt', '...', ''])(
+  'uses a neutral name for unsafe public title %s',
+  async (title) => {
+    render(<CompileManuscriptDialog {...props} />);
+    await ready();
+    run.mockResolvedValueOnce({ ...result, public_title: title });
+    click('Review manuscript');
+    expect(await screen.findByLabelText('New file name')).toHaveValue('Manuscript.md');
+  },
+);
 
 it('requires an explicit saved-copy decision and revokes it when a selected draft changes', async () => {
   const tab = createOpenDocumentTab({

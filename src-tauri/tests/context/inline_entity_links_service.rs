@@ -168,7 +168,11 @@ fn exact_links_survive_only_verifiable_moves_and_keep_the_original_target() {
     assert_eq!(rebound.links.len(), 1);
     assert_eq!(rebound.links[0].id, repeated.id);
     assert_eq!(rebound.links[0].status, "verified");
-    save(original);
+    // Removing the explicitly selected later copy must not move its owner to the
+    // earlier copy. Restore the bound occurrence before testing a missing entry.
+    assert_eq!(save(original).entity_links[0].status, "ambiguous");
+    assert_eq!(read().anchor, rebound.links[0].anchor);
+    assert_eq!(save(&format!("{original} {original}")).entity_links[0].status, "verified");
     delete_world_entry(DeleteWorldEntryRequest {
         project_path: root.clone(),
         entry_id: first.id.clone(),
@@ -236,4 +240,107 @@ fn legacy_bytes_are_projected_without_changing_the_file() {
     assert_eq!(links[0].status, "missing");
     assert_eq!(links[1].status, "unresolved");
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+/// Bind choices at distinct repeated names, preserve private extensions and never report
+/// failure after a committed update just because a different story cannot be refreshed.
+#[test]
+fn repeated_links_survive_deletion_restore_and_unrelated_damage() {
+    use storytelling_ai_canvas_lib::models::context_inline_entity_links::BindEntityLinkRequest;
+    use storytelling_ai_canvas_lib::services::context::inline_entity_links::bind_entity_link;
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Collisions").unwrap();
+    let root = &project.path;
+    let category = create_world_category(CreateWorldCategoryRequest {
+        project_path: root.clone(),
+        name: "Character".into(),
+        plural_name: None,
+        icon_key: "user".into(),
+        accent_color: "#ffffff".into(),
+    })
+    .unwrap()
+    .category;
+    let entry = |name: &str| {
+        create_world_entry(CreateWorldEntryRequest {
+            project_path: root.clone(),
+            category_id: category.id.clone(),
+            name: name.into(),
+            status: "draft".into(),
+            summary: String::new(),
+        })
+        .unwrap()
+        .entry
+        .id
+    };
+    let first = entry("Captain");
+    let second = entry("General");
+    let save =
+        |s: &str| project_lifecycle::save_document(root, "story-main", "chapter-1", s).unwrap();
+    let read = || project_lifecycle::read_document(root, "story-main", "chapter-1").unwrap();
+    let raw = "Captain Nara went east. General Nara went west.";
+    save(raw);
+    let bind = |start: usize, id: &str| BindEntityLinkRequest {
+        replace_link_id: None,
+        expected_disk_version: read().disk_version.unwrap(),
+        link: CreateEntityLinkRequest {
+            project_path: root.clone(),
+            story_id: "story-main".into(),
+            document_id: "chapter-1".into(),
+            entry_id: id.into(),
+            range_start: start,
+            range_end: start + 4,
+            text: Some("Nara".into()),
+        },
+    };
+    bind_entity_link(bind(8, &first)).unwrap();
+    let meta = std::path::Path::new(root).join("stories/story-main/manuscript/chapter-1.json");
+    let fields =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&meta).unwrap()).unwrap();
+    let mut original = fields();
+    original["entity_links"][0]["custom"] = serde_json::json!({"flag":true});
+    original["entity_links"][0]["anchor"]["source"]["custom"] = serde_json::json!(7);
+    std::fs::write(&meta, serde_json::to_vec(&original).unwrap()).unwrap();
+    let request = bind(raw.rfind("Nara").unwrap(), &second);
+    // A stale UI may still know the correct document version. Project identity must be
+    // checked before even inspecting a journal belonging to a replacement folder.
+    let workspace = project_lifecycle::read_workspace(std::path::Path::new(root)).unwrap();
+    let owner = storytelling_ai_canvas_lib::models::context_inline_entity_links::LinkReviewOwner {
+        project_id: workspace.project_id,
+        resolved_root: workspace.resolved_root,
+    };
+    let before = std::fs::read(&meta).unwrap();
+    for mut stale in [owner.clone(), owner.clone()].into_iter().enumerate() {
+        if stale.0 == 0 {
+            stale.1.project_id.push_str("-replacement");
+        } else {
+            stale.1.resolved_root.push_str("-redirected");
+        }
+        assert!(storytelling_ai_canvas_lib::cmd::context_inline_entity_links::bind_entity_link(
+            request.clone(),
+            stale.1
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&meta).unwrap(), before);
+    }
+    let sibling = std::path::Path::new(root).join("stories/broken");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::write(sibling.join("story.json"), "{").unwrap();
+    let ack = storytelling_ai_canvas_lib::cmd::context_inline_entity_links::bind_entity_link(
+        request.clone(),
+        owner,
+    )
+    .unwrap();
+    assert_eq!(ack.links.len(), 2);
+    assert_eq!(ack.disk_version, read().disk_version.unwrap());
+    assert!(bind_entity_link(request).is_err());
+    assert_eq!(read().entity_links.len(), 2);
+    save("Captain Nara went east.");
+    let changed = read().entity_links;
+    assert_ne!(changed[1].status, "verified");
+    assert_eq!(changed[1].anchor, ack.links[1].anchor);
+    save(raw);
+    let restored = read().entity_links;
+    assert_eq!(restored, ack.links);
+    assert_eq!(fields()["entity_links"][0]["custom"]["flag"], true);
+    assert_eq!(fields()["entity_links"][0]["anchor"]["source"]["custom"], 7);
 }

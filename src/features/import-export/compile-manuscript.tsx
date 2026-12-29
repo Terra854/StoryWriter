@@ -1,5 +1,13 @@
 /** Compile one story into an approved local reading copy, keeping editor drafts and project order intact. */
-import { type ComponentRef, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ComponentRef,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { Icon } from '../../app/storywriter-ui/icons';
 import { invokeCommand } from '../../shared/api/tauriClient';
@@ -15,6 +23,7 @@ import {
   type ChapterChoice,
   type SavedProfile,
   type Profile,
+  type ProofSpan,
 } from './compile-types';
 import './compile-manuscript.css';
 
@@ -54,11 +63,42 @@ function suggestedName(title: string, format: Format) {
 type Step = 'Chapters' | 'Book details' | 'Layout' | 'Preview';
 type Action = 'review' | 'publish' | 'saving' | 'choosing';
 
+/** Never interpret prose as HTML. Clip formatting to the mounted proof page before rendering. */
+function styledPage(text: string, offset: number, styles: ProofSpan[]) {
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const span of styles) {
+    if (span.start >= offset + text.length) break;
+    if (span.end <= offset) continue;
+    const start = Math.max(cursor, span.start - offset);
+    const end = Math.min(text.length, span.end - offset);
+    if (start >= end) continue;
+    if (cursor < start) parts.push(text.slice(cursor, start));
+    let fragment: ReactNode = text.slice(start, end);
+    if (span.code) fragment = <code>{fragment}</code>;
+    if (span.strike) fragment = <s>{fragment}</s>;
+    if (span.italic) fragment = <em>{fragment}</em>;
+    if (span.bold) fragment = <strong>{fragment}</strong>;
+    parts.push(
+      <span
+        key={start}
+        className={span.heading ? 'compile-heading' : undefined}
+        data-level={span.heading}
+      >
+        {fragment}
+      </span>,
+    );
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts;
+}
+
 /** Mount one bounded proof at a time. All sections together reproduce the exact reviewed text. */
-function TextProof({ text }: { text: string }) {
+function TextProof({ text, styles }: { text: string; styles?: ProofSpan[] }) {
   const [index, setIndex] = useState(0);
   const sections = useMemo(() => {
-    const parts: string[] = [];
+    const parts: { text: string; offset: number }[] = [];
     let start = 0;
     while (start + 32768 < text.length) {
       let end = start + 32768;
@@ -72,10 +112,10 @@ function TextProof({ text }: { text: string }) {
         (text[end - 1] === '\r' && text[end] === '\n')
       )
         end--;
-      parts.push(text.slice(start, end));
+      parts.push({ text: text.slice(start, end), offset: start });
       start = end;
     }
-    parts.push(text.slice(start));
+    parts.push({ text: text.slice(start), offset: start });
     return parts;
   }, [text]);
   return (
@@ -104,7 +144,9 @@ function TextProof({ text }: { text: string }) {
         </div>
       )}
       <pre className="compile-proof" tabIndex={0}>
-        {sections[index]}
+        {styles?.length
+          ? styledPage(sections[index].text, sections[index].offset, styles)
+          : sections[index].text}
       </pre>
     </>
   );
@@ -332,7 +374,7 @@ function CompileStory({
       approved.current = result.token;
       setUsingSaved(savedOnly);
       setReview(result);
-      setName(suggestedName(saved.profile.title, format));
+      setName(suggestedName(result.public_title ?? '', format));
       setStep('Preview');
       setStatus(
         result.chapters +
@@ -517,7 +559,12 @@ function CompileStory({
                 </div>
               ) : (
                 <CompileChapters
-                  owner={{ path: projectPath, project, story }}
+                  owner={{
+                    path: projectPath,
+                    project,
+                    story,
+                    resolvedRoot: workspace.resolved_root,
+                  }}
                   items={items}
                   dirty={dirty}
                   change={(next) => {
@@ -574,10 +621,10 @@ function CompileStory({
                   <>
                     <p className="compile-help">
                       {format === 'epub' || format === 'docx'
-                        ? 'Text preview. Styles and pagination depend on the reader.'
+                        ? 'Reading preview. Fonts, spacing and pagination depend on the reader.'
                         : 'Exact text of the reading copy.'}
                     </p>
-                    <TextProof key={review.token} text={review.preview} />
+                    <TextProof key={review.token} text={review.preview} styles={review.styles} />
                   </>
                 )}
               </>

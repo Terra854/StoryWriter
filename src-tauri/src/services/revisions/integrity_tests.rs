@@ -189,6 +189,45 @@ fn preview_and_restore_recheck_integrity_and_exact_preconditions() {
     assert_eq!(projects::read_document(root, "story-main", "chapter-1").unwrap(), current);
 }
 
+/// Chapter restore is an inline editor action. No direct renderer call can bypass review
+/// even when the original and replacement project have identical chapters.
+#[test]
+fn desktop_history_refuses_direct_chapter_writes_and_replacement_owners() {
+    use crate::cmd::revisions::{preview_revision_checked, restore_revision_checked};
+    use crate::services::project_store::manifest_repository::{read_manifest, write_manifest};
+    let tmp = tempfile::tempdir().unwrap();
+    let p = projects::create_project(tmp.path(), "Original").unwrap();
+    let root = Path::new(&p.path);
+    let current = projects::save_document(root, "story-main", "chapter-1", "Current").unwrap();
+    let rev = history(root).revisions.remove(0);
+    let mut manifest = read_manifest(root).unwrap();
+    let owner = RevisionOwner {
+        project_id: manifest.id.clone(),
+        resolved_root: root.canonicalize().unwrap().to_string_lossy().into_owned(),
+    };
+    let preview = PreviewRevisionRequest { project_path: p.path.clone(), revision_id: rev.id };
+    let reviewed = preview_revision_checked(preview.clone(), owner.clone()).unwrap();
+    let attempt = || {
+        restore_revision_checked(
+            RestoreRevisionRequest {
+                project_path: p.path.clone(),
+                revision_id: preview.revision_id.clone(),
+                expected_current_content: Some(current.content.clone()),
+            },
+            current.disk_version.clone().unwrap(),
+            reviewed.preview_token.clone(),
+            owner.clone(),
+        )
+    };
+    assert!(attempt().unwrap_err().contains("inline review"));
+    manifest.id = "different-project".into();
+    write_manifest(root, &manifest).unwrap();
+    assert!(attempt().unwrap_err().contains("save_conflict"));
+    assert!(preview_revision_checked(preview.clone(), owner.clone()).is_err());
+    assert_eq!(history(root).revisions.len(), 1);
+    assert_eq!(projects::read_document(root, "story-main", "chapter-1").unwrap(), current);
+}
+
 /// The interval applies per qualified target. Author-selected milestones must always be retained.
 #[test]
 fn frequent_automatic_saves_keep_manual_and_reviewed_milestones() {

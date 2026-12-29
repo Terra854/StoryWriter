@@ -52,6 +52,7 @@ it('loads revisions and forwards preview as an inline diff request', async () =>
     trust_summary: 'Manual edits only',
   });
   revisionApi.previewRevision.mockResolvedValue({
+    preview_token: 'checked',
     revision,
     content: 'First saved version.',
   });
@@ -59,6 +60,7 @@ it('loads revisions and forwards preview as an inline diff request', async () =>
 
   renderApp(
     <RevisionHistoryView
+      owner={{ project_id: 'uuid', resolved_root: '/tmp/revision-project' }}
       projectPath="/tmp/revision-project"
       target={{
         targetType: 'manuscript',
@@ -78,7 +80,7 @@ it('loads revisions and forwards preview as an inline diff request', async () =>
   fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
   await waitFor(() => {
     expect(onPreviewRevisionDiff).toHaveBeenCalledWith(
-      { revision, content: 'First saved version.' },
+      { revision, content: 'First saved version.', preview_token: 'checked' },
       'Second saved version.',
     );
   });

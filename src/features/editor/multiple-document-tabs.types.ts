@@ -26,6 +26,12 @@ export interface OpenDocumentTab {
   diskVersion: string | null;
   /** Null rejects an unverified legacy recovery ancestor. Live tabs use their disk version. */
   baselineVersion?: string | null;
+  /** A restored draft can depend on an older ancestor than the current clean disk text. */
+  mergeAncestor?: { title: string; content: string };
+  /** Latest snapshot to rejoin if the author undoes all recovered changes. */
+  recoveryDisk?: { diskVersion: string | null; metadataVersion?: string; factsVersion?: string };
+  /** New each time a tab is opened. Never serialized to the project or session. */
+  undoLifetime?: number;
   metadataVersion?: string;
   factsVersion?: string;
   /** Explicitly discarding edits starts a new undo history for this tab. */

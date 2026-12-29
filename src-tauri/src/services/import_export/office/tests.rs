@@ -29,7 +29,12 @@ fn sample() -> Edition {
                         heading: 0,
                         runs: vec![
                             Run { text: "Do ".into(), ..Run::default() },
-                            Run { text: "listen".into(), bold: true, italic: true },
+                            Run {
+                                text: "listen".into(),
+                                bold: true,
+                                italic: true,
+                                ..Run::default()
+                            },
                             Run { text: "  here\nNow\t& <later> 🌅".into(), ..Run::default() },
                         ],
                     },
@@ -77,14 +82,14 @@ fn word_styles_breaks_and_text_agree_with_review() {
     parse_parts(&bytes);
     let xml = part(&bytes, "word/document.xml");
     assert_eq!(xml.matches("<w:pageBreakBefore").count(), 3);
-    assert!(xml.contains("Heading1") && xml.contains("Heading2"));
+    assert!(xml.contains("Heading1") && xml.contains("Heading3"));
     assert!(xml.contains("<w:b/>") && xml.contains("<w:i/>"));
     let styles = part(&bytes, "word/styles.xml");
     assert!(styles.contains("Heading1") && styles.contains("w:after=\"140\""));
     assert!(part(&bytes, "docProps/core.xml").contains("Ana 李"));
     let markdown = read_docx(&bytes, &mut warnings).unwrap();
     assert!(markdown.contains("# Earth & <Sky>"));
-    assert!(markdown.contains("# Zulu\n\n## The bell"));
+    assert!(markdown.contains("# Zulu\n\n### The bell"));
     assert!(markdown.contains("Do ***listen***  here\nNow\t& <later> 🌅"));
     assert!(markdown.ends_with("# Alpha\n\nUntitled prose"));
 }

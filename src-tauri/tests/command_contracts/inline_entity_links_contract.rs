@@ -3,6 +3,7 @@
 use storytelling_ai_canvas_lib::cmd::context_inline_entity_links::{
     create_entity_link, list_entity_links,
 };
+use storytelling_ai_canvas_lib::models::context_inline_entity_links::LinkReviewOwner;
 use storytelling_ai_canvas_lib::models::context_inline_entity_links::{
     CreateEntityLinkRequest, ListEntityLinksRequest,
 };
@@ -44,7 +45,12 @@ fn inline_entity_link_commands_persist_document_links() {
     )
     .expect("save doc");
 
-    create_entity_link(CreateEntityLinkRequest {
+    let workspace = project_lifecycle::read_workspace(std::path::Path::new(&project.path)).unwrap();
+    let owner = LinkReviewOwner {
+        project_id: workspace.project_id,
+        resolved_root: workspace.resolved_root,
+    };
+    let request = CreateEntityLinkRequest {
         project_path: project.path.clone(),
         story_id: "story-main".to_string(),
         document_id: "chapter-1".to_string(),
@@ -52,8 +58,8 @@ fn inline_entity_link_commands_persist_document_links() {
         range_start: 4,
         range_end: 11,
         text: None,
-    })
-    .expect("create link");
+    };
+    create_entity_link(request, owner).expect("create link");
 
     let listed = list_entity_links(ListEntityLinksRequest {
         project_path: project.path,

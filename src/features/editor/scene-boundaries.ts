@@ -6,16 +6,40 @@ export interface SceneRange {
   end: number;
 }
 
+/** Match the native opening_header grammar without rewriting CRLF or any editor offsets. */
+function openingHeaderEnd(source: string) {
+  let offset = /^[\uFEFF \t\r\n]*/.exec(source)![0].length;
+  while (source.startsWith('<!--', offset)) {
+    const end = source.indexOf('-->', offset + 4);
+    if (end < 0) return 0;
+    offset = end + 3;
+    while (offset < source.length && /[ \t\r\n]/.test(source[offset])) offset++;
+  }
+  const lines = source.slice(offset).matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g);
+  if (lines.next().value?.[0].trimEnd() !== '---') return 0;
+  let mapping = false;
+  for (const line of lines) {
+    const text = line[0].trim();
+    if (!text || text.startsWith('#')) continue;
+    if (!mapping) {
+      const colon = text.indexOf(':');
+      const key = colon < 0 ? '' : text.slice(0, colon).trim();
+      if (!/^[\p{L}\p{N}_.-]+$/u.test(key) || !/\p{L}/u.test(key)) return 0;
+      mapping = true;
+    } else if (text === '---' || text === '...') {
+      return offset + line.index! + line[0].length;
+    }
+  }
+  return 0;
+}
+
 /** Only structural lines outside fenced examples and a leading YAML header become landmarks. */
 export function sceneRanges(
   source: string,
   landmark?: (text: string, line: number, start: number, separator: boolean) => void,
 ): SceneRange[] {
   const ranges: SceneRange[] = [];
-  const header =
-    /^---[ \t]*(?:\r\n?|\n)(?=[^\r\n]+:)[\s\S]*?(?:\r\n?|\n)---[ \t]*(?:\r\n?|\n|$)/.exec(
-      source,
-    )?.[0].length ?? 0;
+  const header = openingHeaderEnd(source);
   let fence = '',
     line = 0,
     start = -1,

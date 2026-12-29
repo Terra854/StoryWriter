@@ -1,6 +1,7 @@
 //! Project approved manuscript and record text into one frozen, versioned evidence set.
 //! The search ranker receives only eligible sources. A model request can never grant access.
 use super::disclosure::{project_input, Scope, Sources};
+use super::scene_scope::{selection_context, verified_chapter, SelectionPreview};
 use crate::models::{
     ai_harness_assistant_chat::{AssistantAvailableDocument, AssistantLoadedDocument},
     context_pin_context_entries::ContextEntryCandidate,
@@ -42,7 +43,9 @@ pub(super) struct Evidence {
     pub dependencies: Vec<SourceDependency>,
     /// Selection workflows render the exact selected text separately from this
     /// bounded neighborhood. The charged input includes both.
-    pub selection: Option<(usize, String)>,
+    pub selection: Option<SelectionPreview>,
+    /// Only populated for whole-target requests where strict eligibility is uncertain.
+    pub target_warning: Option<String>,
     #[serde(skip)]
     pub body_sizes: BTreeMap<(String, String), usize>,
     /// Full bodies stay in the request. This index lets a permitted, later follow-up
@@ -277,35 +280,6 @@ fn load_body(
     }))
 }
 
-/// Preserve every selected character while limiting only optional surrounding prose.
-/// Work in UTF-16 for the editor range and UTF-8 bytes for the provider allowance.
-fn selection_context(text: &str, range: &Value, window: usize) -> Result<(usize, String), String> {
-    let selection: crate::models::ai_harness_selection_edit::SelectionTextRange =
-        serde_json::from_value(range.clone()).map_err(|_| "invalid_selection")?;
-    let selected = super::text_edit::slice_by_utf16_range(text, selection.start, selection.end)
-        .filter(|slice| !slice.trim().is_empty() && *slice == selection.text)
-        .ok_or("stale_source")?;
-    let start = selected.as_ptr() as usize - text.as_ptr() as usize;
-    let end = start + selected.len();
-    let radius = (window / 16).min(2048);
-    let mut left = start.saturating_sub(radius);
-    let mut right = end.saturating_add(radius).min(text.len());
-    while !text.is_char_boundary(left) {
-        left += 1;
-    }
-    while !text.is_char_boundary(right) {
-        right -= 1;
-    }
-    let excerpt = format!(
-        "{}{}[selected text]{}{}",
-        if left > 0 { "…" } else { "" },
-        &text[left..start],
-        &text[end..right],
-        if right < text.len() { "…" } else { "" }
-    );
-    Ok((selected.len().saturating_add(excerpt.len()), excerpt))
-}
-
 /// Filter and freeze before retrieving any body or counting a match. Repeating this step at
 /// dispatch rejects changed documents without reopening files in follow-up model phases.
 pub(super) fn freeze(
@@ -322,6 +296,7 @@ pub(super) fn freeze(
     let catalog = super::assistant_chat::build_document_catalog(workspace);
     let selected = selected_keys(scope, project, &catalog, workspace)?;
     let scene = scope.temporal.as_ref().is_some_and(|t| t.mode == "scene");
+    let strict = scope.temporal.as_ref().filter(|_| scene && scope.strict_scene);
     if scene && scope.temporal.as_ref().and_then(|t| t.cutoff).is_none() {
         result.blockers.push("Set a scene cutoff year before sending.".into());
     }
@@ -435,6 +410,44 @@ pub(super) fn freeze(
         };
         let text = snapshot["content"].as_str().ok_or("invalid_ai_request")?;
         doc.title = snapshot["title"].as_str().unwrap_or_default().to_owned();
+        if let Some(policy) = strict.filter(|_| !is_target || !input["selection"].is_object()) {
+            let eligibility = match record {
+                None => Err("Free-form notes have no verified scene date"),
+                Some(saved) if !is_target && saved.title != doc.title => {
+                    Err("Unsaved chapter title")
+                }
+                Some(saved) => verified_chapter(root, workspace, saved, text, policy),
+            };
+            match eligibility {
+                Err(reason) if is_target => {
+                    // A whole-document task cannot silently substitute a smaller target.
+                    result.evidence.target_warning = Some(reason.into());
+                    if !scope.allow_full_target {
+                        result.blockers.push("Review the current document before allowing its full text in this scene.".into());
+                    }
+                }
+                Err(reason) => {
+                    if doc.pinned {
+                        result.blockers.push(format!(
+                            "Required pin unavailable in strict scene mode: {}. {reason}.",
+                            doc.title
+                        ));
+                    }
+                    result.omitted.push(json!({"source":key,"story_id":doc.story_id,"document_id":doc.document_id,
+                        "story_name":story_name,"title":doc.title,"pinned":doc.pinned,"status":"omitted","reason":reason}));
+                    continue;
+                }
+                Ok(binding) if !is_target => {
+                    result.evidence.dependencies.push(SourceDependency {
+                        source: key.clone(),
+                        field: "scene_structure".into(),
+                        version: source_version(&binding),
+                        authority: Some(policy.clone()),
+                    });
+                }
+                Ok(_) => {}
+            }
+        }
         let reason = if text.is_empty() && open.is_some() {
             "open blank draft"
         } else if is_target {
@@ -483,8 +496,12 @@ pub(super) fn freeze(
         };
         if is_target {
             if input["selection"].is_object() {
-                let selection = selection_context(text, &input["selection"], window)?;
-                result.required_bytes = result.required_bytes.saturating_add(selection.0);
+                let selection =
+                    selection_context(text, &input["selection"], window, scope.selection_context)?;
+                if selection.needs_choice {
+                    result.blockers.push("The selection crosses a scene boundary or falls outside a scene. Choose how much surrounding text to include.".into());
+                }
+                result.required_bytes = result.required_bytes.saturating_add(selection.bytes());
                 result.evidence.selection = Some(selection);
             } else {
                 result.required_bytes = result.required_bytes.saturating_add(text.len());
@@ -700,6 +717,7 @@ fn collect_records(
     let exclusions: HashSet<_> = scope.excluded_sources.iter().collect();
     let saved_root = root.canonicalize().ok().map(std::sync::Arc::new);
     // A note and its facts are independent choices. Excluding the owner closes both.
+    let strict = scope.strict_scene && scope.temporal.as_ref().is_some_and(|s| s.mode == "scene");
     for entry in &workspace.world_entries {
         super::operations::checkpoint()?;
         let note = owner(project, "world-entry", &entry.id);
@@ -753,7 +771,8 @@ fn collect_records(
                 saved_root: saved_root.clone(),
                 source: key.clone(),
                 field: fact.id.clone(),
-                title: entry.name.clone(),
+                // An undated note title can give away the same secret as the note body.
+                title: if strict { "World fact".into() } else { entry.name.clone() },
                 story_name: None,
                 text,
                 // A record can be independently approved. Only the note's scope

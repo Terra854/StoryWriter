@@ -89,6 +89,26 @@ pub struct Entry {
     pub story_id: Option<String>,
     pub summary: Option<String>,
     pub order: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<Chunks>,
+}
+
+/// Version 2 inventories describe all pieces of one logical item. The digest of the
+/// entire body detects truncated lists and an incorrect order, even when each file exists.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Chunks {
+    pub sha256: String,
+    pub files: Vec<Chunk>,
+}
+
+/// Each chunk is independently valid UTF-8 with a regular Markdown path and bounded size.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Chunk {
+    pub path: String,
+    pub bytes: usize,
+    pub sha256: String,
 }
 
 /// The UI can inspect the complete inventory and warnings without writing any files.
@@ -312,6 +332,7 @@ fn capture(request: &Request, job: &Job, keep: bool) -> Result<Snapshot, String>
             serde_json::from_str(&pair.raw).map_err(|_| "Invalid chapter metadata.")?;
         let version = pair.version();
         let item = Entry {
+            chunks: None,
             path: portable_path("manuscripts", index + 1, &meta.title),
             kind: "manuscript".into(),
             item_id: id.clone(),
@@ -348,6 +369,7 @@ fn capture(request: &Request, job: &Job, keep: bool) -> Result<Snapshot, String>
         let body = fs::read_to_string(notes).map_err(|_| "Cannot read world notes.")?;
         let version = disk_version(&[Some(&metadata), Some(&body)]);
         let item = Entry {
+            chunks: None,
             path: portable_path("world", index + 1, &entry.name),
             kind: "world_entry".into(),
             item_id: id.clone(),
@@ -455,7 +477,7 @@ fn stage_bodies(
             q.next += 1;
             index
         };
-        let result = stage_file(&stage.join(&entries[index].path), bodies[index].as_bytes());
+        let result = parts::write_body(stage, &entries[index], &bodies[index], job);
         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.failure.is_some() {
             return;
@@ -495,6 +517,9 @@ fn verify_members(stage: &Path, manifest: &Manifest, job: &Job) -> Result<(), St
         let file = stage.join(&entry.path);
         expected.insert(file.parent().ok_or(STALE)?.to_path_buf());
         expected.insert(file);
+        if let Some(chunks) = &entry.chunks {
+            expected.extend(chunks.files.iter().map(|chunk| stage.join(&chunk.path)));
+        }
     }
     let mut folders = vec![stage.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -701,6 +726,7 @@ mod tests {
     fn bounded_writers_preserve_content_and_stop_on_cancel_or_collision() {
         let entries: Vec<_> = (1..=64)
             .map(|i| Entry {
+                chunks: None,
                 path: portable_path("manuscripts", i, "Duplicate title"),
                 kind: "manuscript".into(),
                 item_id: i.to_string(),

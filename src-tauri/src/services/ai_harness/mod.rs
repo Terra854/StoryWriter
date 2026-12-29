@@ -15,6 +15,8 @@ pub mod document_sections;
 pub mod disclosure;
 /// Freeze scoped bodies and rank versioned passages for all provider workflows.
 mod memory_scope;
+/// Shared whole-source checks for dated manuscript evidence.
+pub(crate) mod scene_scope;
 /// Shared admission clock and attempt provider.
 pub mod execution;
 /// Operation ownership, deadlines and cancellation.

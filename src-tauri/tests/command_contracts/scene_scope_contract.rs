@@ -1,0 +1,291 @@
+//! Scene policy and selection disclosure at the final offline provider boundary.
+//! The parent test supplies isolated settings and a synthetic active profile.
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use storytelling_ai_canvas_lib::services::{
+    ai_harness::{
+        assistant_chat::ask_assistant_chat,
+        disclosure::{
+            authorize, pinned_profile, prepare, within, Approved, Execution, PrepareRequest,
+        },
+        execution::{AttemptProvider, AttemptRequest, ProviderEvent},
+        model_client::with_provider,
+        selection_edit::rewrite_selection,
+    },
+    document_store::{create_chapters::create_chapter, scene_history::review, scenes::Chapter},
+    project_store::project_lifecycle::{create_project, read_workspace, save_document},
+    search::memory::{search_story_memory, validate_story_evidence},
+    world_store::{
+        create_world_categories::create_world_category, create_world_entries::create_world_entry,
+    },
+};
+
+/// Record the exact final user messages and optionally ask for one permitted source.
+#[derive(Default)]
+struct Recorder {
+    followup: Option<String>,
+    prompts: Vec<String>,
+}
+
+impl AttemptProvider for Recorder {
+    fn observe_request(&mut self, body: &Value) {
+        self.prompts.push(
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .into(),
+        );
+    }
+
+    fn provide(&mut self, request: &AttemptRequest) -> Result<Vec<ProviderEvent>, String> {
+        let (status, actions) = if let Some(path) = self.followup.take() {
+            (
+                "needs_context",
+                json!([{"action_type":"request_context_documents","document_ids":[path]}]),
+            )
+        } else if request.phase == "rewrite" {
+            (
+                "success",
+                json!([{"action_type":"stage_manuscript_text","replacement_text":"The needle"}]),
+            )
+        } else {
+            ("success", json!([]))
+        };
+        let reply = json!({"workflow":request.phase,"status":status,"user_visible_text":"Ready.",
+            "proposed_actions":actions,"metadata":{},"warnings":[],"errors":[]});
+        let frame =
+            json!({"choices":[{"delta":{"content":reply.to_string()},"finish_reason":"stop"}]});
+        Ok(vec![
+            ProviderEvent {
+                elapsed_ms: 1,
+                event: json!({"kind":"frame","text":format!("data: {frame}\n\ndata: [DONE]\n\n")}),
+            },
+            ProviderEvent { elapsed_ms: 2, event: json!({"kind":"end"}) },
+        ])
+    }
+}
+
+/// Compare all passes in a workflow without a network transport or a live model.
+async fn capture(
+    (approved, input): (Approved, Value),
+    followup: Option<String>,
+) -> (Vec<String>, Value) {
+    within(approved, async {
+        let recorder = Arc::new(Mutex::new(Recorder { followup, prompts: vec![] }));
+        let reply = with_provider(pinned_profile().unwrap(), recorder.clone(), async move {
+            if input["workflow"] == "rewrite" {
+                rewrite_selection(serde_json::from_value(input).unwrap())
+                    .await
+                    .unwrap()
+                    .parsed_response
+            } else {
+                ask_assistant_chat(serde_json::from_value(input).unwrap())
+                    .await
+                    .unwrap()
+                    .parsed_response
+            }
+        })
+        .await;
+        let messages = recorder.lock().unwrap().prompts.clone();
+        (messages, reply.metadata)
+    })
+    .await
+}
+
+/// Use the same versioned planning operation as the outline.
+fn plan(root: &Path, chapter: &str, index: usize, year: i32, pov: &str) {
+    let req = json!({"project":read_workspace(root).unwrap().project_id,"story":"story-main",
+        "guards":[{"id":chapter,"version":Chapter::load(root,"story-main",chapter).unwrap().version()}],
+        "action":{"kind":"plan","index":index,"plan":{"year":year,"pov":pov,"notes":"PRIVATE_PLAN"}}});
+    let preview = review(root, &req, None).unwrap();
+    review(root, &req, preview["token"].as_str()).unwrap();
+}
+
+/// Every mutation creates a fresh approval ticket and reruns projection.
+fn preview(flow: &str, input: &Value, scope: &Value) -> (Value, Execution) {
+    let view = prepare(
+        "scene",
+        PrepareRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            session_id: "scope".into(),
+            workflow: flow.into(),
+            profile_id: None,
+            scope: serde_json::from_value(scope.clone()).unwrap(),
+            input: input.clone(),
+        },
+    )
+    .unwrap();
+    let execution = serde_json::from_value(view["execution"].clone()).unwrap();
+    (view, execution)
+}
+
+/// The active scene, a supporting chapter and a note each contain independent markers.
+pub(super) async fn check() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = create_project(temp.path(), "Scene coverage").unwrap();
+    let root = Path::new(&project.path);
+    let p = read_workspace(root).unwrap().project_id;
+    let category = create_world_category(
+        serde_json::from_value(json!({
+            "project_path":root,"name":"Readers","icon_key":"map","accent_color":"#119955"
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .category;
+    let entry = create_world_entry(serde_json::from_value(json!({
+        "project_path":root,"category_id":category.id,"name":"Sailor","status":"canon","summary":""
+    })).unwrap()).unwrap().entry;
+    let body = "🌊 Needle begins here.\r\n\r\n***\r\n\r\nLater ADJACENT_SECRET.";
+    save_document(root, "story-main", "chapter-1", body).unwrap();
+    plan(root, "chapter-1", 0, 5, &entry.id);
+    plan(root, "chapter-1", 1, 25, &entry.id);
+    let policy = json!({"mode":"scene","cutoff":5,"viewpoint_id":entry.id});
+    let active = json!({"mode":"active","strict_scene":true,"temporal":policy});
+    let edit = json!({"project_path":root,"story_id":"story-main","document_id":"chapter-1","workflow":"rewrite",
+        "selection":{"start":3,"end":9,"text":"Needle"},"loaded_document":{"story_id":"story-main","document_id":"chapter-1",
+            "title":"One","content":body.replace("begins","starts"),"word_count":6,"scene_count":2}});
+    let (v, t) = preview("rewrite", &edit, &active);
+    assert_eq!(v["blockers"], json!([]));
+    assert_eq!(v["selection"]["excerpt"], "🌊 [selected text] starts here.");
+    assert_eq!(v["selection"]["before_bytes"], 5);
+    assert_eq!(v["evidence"], json!([]));
+    let (wire, _) =
+        capture(authorize("scene", "rewrite", edit.clone(), Some(t)).unwrap(), None).await;
+    assert!(wire[0].contains(v["selection"]["excerpt"].as_str().unwrap()));
+    assert!(!wire[0].contains("ADJACENT_SECRET"));
+    let mut expanded = active.clone();
+    expanded["selection_context"] = json!("nearby");
+    let (v, t) = preview("rewrite", &edit, &expanded);
+    let (wire, _) =
+        capture(authorize("scene", "rewrite", edit.clone(), Some(t)).unwrap(), None).await;
+    let excerpt = v["selection"]["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("\r\n***\r\n") && excerpt.contains("ADJACENT_SECRET"));
+    assert!(wire[0].contains(excerpt));
+    let mut crossing = edit.clone();
+    let selected = edit["loaded_document"]["content"].as_str().unwrap();
+    crossing["selection"] =
+        json!({"start":0,"end":selected.encode_utf16().count(),"text":selected});
+    let (v, t) = preview("rewrite", &crossing, &active);
+    assert_eq!(v["selection"]["needs_choice"], true);
+    assert!(authorize("scene", "rewrite", crossing.clone(), Some(t)).is_err());
+    expanded["selection_context"] = json!("selection");
+    assert_eq!(preview("rewrite", &crossing, &expanded).0["blockers"], json!([]));
+
+    let second = create_chapter(
+        serde_json::from_value(json!({"project_path":root,"story_id":"story-main",
+        "title":"Harbor","kind":"chapter","status":"draft"}))
+        .unwrap(),
+    )
+    .unwrap()
+    .document
+    .id;
+    save_document(root, "story-main", &second, "The compass hides SUPPORT_SECRET.\nA second line.")
+        .unwrap();
+    let key =
+        json!({"kind":"manuscript","project_id":p,"story_id":"story-main","document_id":second});
+    let mut scope =
+        json!({"mode":"selected","source_keys":[key],"strict_scene":true,"temporal":policy});
+    let chat = json!({"project_path":root,"story_id":"story-main","document_id":"chapter-1","question":"compass"});
+    let (blocked, t) = preview("chat", &chat, &scope);
+    assert!(blocked["target_warning"].is_string());
+    assert!(authorize("scene", "chat", chat.clone(), Some(t)).is_err());
+    scope["allow_full_target"] = json!(true);
+    assert_eq!(preview("chat", &chat, &scope).0["evidence"], json!([]));
+    plan(root, &second, 0, 4, &entry.id);
+    // A saved plan cannot certify the contents of a different open draft.
+    let mut dirty = chat.clone();
+    dirty["loaded_context_documents"] = json!([{"story_id":"story-main","document_id":second,
+        "title":"Harbor","content":"A compass reveals an unsaved secret.","word_count":6,"scene_count":1}]);
+    assert_eq!(preview("chat", &dirty, &scope).0["evidence"], json!([]));
+    let mut wrong_pov = scope.clone();
+    wrong_pov["temporal"]["viewpoint_id"] = json!("other-viewpoint");
+    assert_eq!(preview("chat", &chat, &wrong_pov).0["evidence"], json!([]));
+    let (_, old) = preview("chat", &chat, &scope);
+    let (v, t) = preview("chat", &chat, &scope);
+    let (wire, metadata) =
+        capture(authorize("scene", "chat", chat.clone(), Some(t)).unwrap(), None).await;
+    assert!(wire[0].contains(v["active_text"].as_str().unwrap()));
+    assert!(wire[0].contains("SUPPORT_SECRET") && !wire[0].contains("PRIVATE_PLAN"));
+    let validate = || {
+        validate_story_evidence(serde_json::from_value(json!({"project_path":root,
+        "anchors":[metadata["evidence"][0]["anchor"]],"dependencies":metadata["evidence_dependencies"]})).unwrap()).unwrap()
+    };
+    assert!(validate().dependencies_current);
+    let (v, t) = preview("rewrite", &edit, &scope);
+    let path = format!("manuscript/story-main/{second}");
+    let (wire, _) =
+        capture(authorize("scene", "rewrite", edit.clone(), Some(t)).unwrap(), Some(path)).await;
+    assert_eq!(wire.len(), 2);
+    assert!(wire[1].contains("SUPPORT_SECRET"));
+    for message in wire {
+        assert!(message.contains(v["selection"]["excerpt"].as_str().unwrap()));
+        assert!(!message.contains("ADJACENT_SECRET"));
+    }
+    plan(root, &second, 0, 25, &entry.id);
+    assert_eq!(
+        authorize("scene", "chat", chat.clone(), Some(old)).err().as_deref(),
+        Some("stale_source")
+    );
+    assert!(!validate().dependencies_current);
+    assert_eq!(validate().results[0].status, "current");
+    let (v, t) = preview("chat", &chat, &scope);
+    assert_eq!(v["evidence"], json!([]));
+    let (wire, _) = capture(authorize("scene", "chat", chat.clone(), Some(t)).unwrap(), None).await;
+    assert!(!wire[0].contains("SUPPORT_SECRET") && !wire[0].contains("Harbor"));
+    scope["pinned_sources"] = json!([key]);
+    assert_ne!(preview("chat", &chat, &scope).0["blockers"], json!([]));
+
+    // A visible current fact cannot reveal its future expiry or bring back a hidden note.
+    let claim = json!({"entry_id":entry.id,"id":"cargo","predicate":"compass","value":"open","source":"author",
+        "status":"accepted","valid_from":1,"valid_to":2038,"confidence":1.0});
+    let restricted = json!({"entry_id":entry.id,"id":"identity","predicate":"compass identity",
+        "value":"NOTE_SECRET","source":"author","status":"accepted","valid_from":1,"confidence":1.0,
+        "story_context":{"known_by":[{"entry_id":entry.id,"learned_year":20}],"relationships":[],"caused_by":[]}});
+    fs::write(
+        root.join("world/entries").join(format!("{}.facts.jsonl", entry.id)),
+        format!("{claim}\n{restricted}\n"),
+    )
+    .unwrap();
+    fs::write(root.join(&entry.notes_path), "The compass hides NOTE_SECRET.").unwrap();
+    let broader =
+        json!({"mode":"project","strict_scene":true,"temporal":policy,"allow_full_target":true});
+    let (v, t) = preview("chat", &chat, &broader);
+    assert!(v["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| !row["reason"].as_str().unwrap().contains("2038")));
+    let (wire, _) = capture(authorize("scene", "chat", chat.clone(), Some(t)).unwrap(), None).await;
+    assert!(
+        wire[0].contains("compass: open") && wire[0].contains("Viewpoint knowledge is unknown")
+    );
+    // UUIDs in source references can coincidentally contain a four-digit year.
+    assert!(wire[0].contains("valid at the scene cutoff") && !wire[0].contains("to 2038"));
+    assert!(!wire[0].contains("NOTE_SECRET"));
+    for query in ["NOTE_SECRET", "SUPPORT_SECRET"] {
+        let search = |strict| {
+            search_story_memory(
+                serde_json::from_value(json!({"project_path":root,
+            "query":query,"strict_scene":strict,"temporal":policy}))
+                .unwrap(),
+            )
+            .unwrap()
+            .total
+        };
+        assert_eq!(search(true), 0);
+        assert_eq!(search(false), 1);
+    }
+    let research = json!({"mode":"project","temporal":{"mode":"research"}});
+    let (v, _) = preview("chat", &chat, &research);
+    assert!(v["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["reason"].as_str().unwrap().contains("2038")));
+    assert!(v["evidence"].to_string().contains("NOTE_SECRET"));
+}

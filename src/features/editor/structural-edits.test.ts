@@ -88,11 +88,15 @@ describe('structural command baselines', () => {
       { id: 'one', story_id: 'a' },
       { id: 'two', story_id: 'a' },
     ];
-    const workspace = { documents: rows } as ProjectWorkspace;
+    const workspace = {
+      documents: rows,
+      project_id: 'original',
+      resolved_root: 'canonical',
+    } as ProjectWorkspace;
     const invoke = vi.mocked(invokeCommand);
     invoke.mockReset();
     invoke
-      .mockResolvedValueOnce({ story_id: 'a', document_id: 'two', disk_version: 'closed' })
+      .mockResolvedValueOnce('closed')
       .mockResolvedValueOnce({ documents: rows, workspace, versions: [] });
     await reorderChapters(
       'root',
@@ -101,9 +105,18 @@ describe('structural command baselines', () => {
       dirty,
     );
     expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenNthCalledWith(1, 'chapter_review_version', {
+      path: 'root',
+      projectId: 'original',
+      resolvedRoot: 'canonical',
+      storyId: 'a',
+      documentId: 'two',
+    });
     expect(invoke).toHaveBeenLastCalledWith(
       'reorder_chapters',
       expect.objectContaining({
+        projectId: 'original',
+        resolvedRoot: 'canonical',
         guards: [
           { story_id: 'a', document_id: 'two', disk_version: 'closed', reviewed: rows[1] },
           { story_id: 'a', document_id: 'one', disk_version: 'saved', reviewed: null },

@@ -11,12 +11,16 @@ import { SceneOrganizer } from './scene-organizer';
 import { useSceneDrag } from './scene-drag';
 import './story-outline.css';
 
-import { sceneYear } from './scene-time';
+import { ownedSceneReferences, sceneYear } from './scene-time';
 /** Keep unknown references visible instead of replacing them with the first option. */
 function describePlan(plan: ScenePlan, workspace: ProjectWorkspace) {
+  const entries = ownedSceneReferences(workspace.world_entries, workspace.project_id);
   const name = (id: string) =>
-    workspace.world_entries?.find((e) => e.id === id)?.name ?? 'Missing entry (' + id + ')';
-  const time = sceneYear(plan, workspace.timeline_events);
+    entries.find((e) => e.id === id)?.name ?? 'Missing entry (' + id + ')';
+  const time = sceneYear(
+    plan,
+    ownedSceneReferences(workspace.timeline_events, workspace.project_id),
+  );
   return [
     plan.title,
     plan.status,
@@ -74,6 +78,15 @@ const projections = new WeakMap<
 /** Keep a deliberately empty draft and count each qualified owner only once. */
 function projectChapters(snapshot: Snapshot | null, tabs: OpenDocumentTab[], storyId: string) {
   const drafts = new Map(tabs.filter((t) => t.storyId === storyId).map((t) => [t.documentId, t]));
+  // Identify copied records across the complete loaded story before enabling edits.
+  const ids = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const chapter of snapshot?.chapters ?? []) {
+    for (const record of chapter.records) {
+      if (ids.has(record.id)) duplicates.add(record.id);
+      ids.add(record.id);
+    }
+  }
   return (snapshot?.chapters ?? []).map((chapter) => {
     const tab = drafts.get(chapter.id);
     const body = tab?.content ?? chapter.body ?? '';
@@ -90,6 +103,7 @@ function projectChapters(snapshot: Snapshot | null, tabs: OpenDocumentTab[], sto
     }
     return {
       ...chapter,
+      duplicated: chapter.records.some((r) => duplicates.has(r.id)),
       records,
       tab,
       title: tab?.title ?? chapter.title,
@@ -125,9 +139,13 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const { root_path: path, project_id: project } = workspace;
+  const { root_path: path, project_id: project, resolved_root: resolvedRoot } = workspace;
   const [page, setPage] = useState(0);
   const pendingFocus = useRef<'first' | 'last' | null>(null);
+  const [inspection, setInspection] = useState<{
+    group: string;
+    plans: { owner: string; id: string; plan: ScenePlan }[];
+  } | null>(null);
   const [historyOffset, setHistoryOffset] = useState<number | null>(null);
   const [history, setHistory] = useState<Pick<Snapshot, 'history' | 'warning' | 'next'> | null>(
     null,
@@ -138,6 +156,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
     void invokeCommand<Snapshot>('read_scene_history', {
       path,
       project,
+      resolvedRoot,
       story: storyId,
       offset: historyOffset,
     })
@@ -150,7 +169,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
     return () => {
       current = false;
     };
-  }, [historyOffset, path, project, storyId, refresh]);
+  }, [historyOffset, path, project, resolvedRoot, storyId, refresh]);
   useEffect(() => {
     const node = dialog.current!;
     if (node.showModal) node.showModal();
@@ -175,6 +194,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
         const value = await invokeCommand<Snapshot>('read_story_scenes', {
           path,
           project,
+          resolvedRoot,
           story: storyId,
           ids,
           catalog,
@@ -210,7 +230,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
     return () => {
       current = false;
     };
-  }, [path, project, storyId, refresh, workspace.documents]);
+  }, [path, project, resolvedRoot, storyId, refresh, workspace.documents]);
   const chapters = useMemo(
     () => projectChapters(snapshot, tabs, storyId),
     [snapshot, tabs, storyId],
@@ -247,6 +267,7 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
   /** Clear obsolete results before issuing a different history request. */
   function showHistory(offset: number | null) {
     setHistory(null);
+    setInspection(null);
     setHistoryOffset(offset);
   }
   // A form change replaces the focused button. Put keyboard navigation in the new view.
@@ -262,6 +283,24 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
   const selected = chapters.find((c) => c.id === editing?.id);
   const record = selected?.records.find((r) => r.index === editing?.index);
 
+  /** Load private plan content only for the requested, verified group. */
+  async function inspect(group: string) {
+    setInspection(null);
+    setError('');
+    setBusy(true);
+    try {
+      const result = await invokeCommand<{ plans: NonNullable<typeof inspection>['plans'] }>(
+        'inspect_scene_history',
+        { path, project, resolvedRoot, story: storyId, group },
+      );
+      setInspection({ group, plans: result.plans });
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   /** Never replace an unavailable target with an invented empty chapter. */
   async function preview(ids: string[], action: SceneRequest['action']) {
     setError('');
@@ -272,9 +311,11 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
         const chapter = chapters.find((c) => c.id === id);
         if (!chapter?.version || chapter.error || chapter.warning)
           throw Error('Refresh or repair the chapter before editing.');
+        if (chapter.duplicated && action.kind !== 'separate')
+          throw Error('Make the copied scenes independent before editing this chapter.');
         return { id, version: chapter.version };
       });
-      const request = { project, story: storyId, guards, action };
+      const request = { project, resolvedRoot, story: storyId, guards, action };
       checkSceneTabs(request, tabs);
       const result = await reviewScene(path, request);
       setReview({ request, preview: result });
@@ -310,7 +351,8 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
    * application perform the authoritative checks again if a tab changes during review. */
   function moveOwner(chapter: (typeof chapters)[number]) {
     const { tab, version } = chapter;
-    if (!movable || !version || chapter.error || chapter.warning) return undefined;
+    if (!movable || !version || chapter.error || chapter.warning || chapter.duplicated)
+      return undefined;
     if (tab && (tab.dirty || tab.saving || tab.pendingClose || tab.diskVersion !== version))
       return undefined;
     return chapter.id;
@@ -357,6 +399,16 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
             Confirm the text and plans below. Review any facts quoting a moved passage before using
             them again.
           </p>
+          {review.request.action.kind === 'recover_plan' && (
+            <p>
+              Save a separate unassigned plan without changing the prose or reversing later edits.
+            </p>
+          )}
+          {review.request.action.kind === 'separate' && (
+            <p>
+              Give copied scenes new identities in this chapter. The other chapters stay unchanged.
+            </p>
+          )}
           {review.preview.changes.map((c) => (
             <section key={c.id}>
               <h3>{c.title}</h3>
@@ -520,7 +572,13 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                     {onPublish && (
                       <button
                         className="btn-ghost"
-                        disabled={busy || pending || !!chapter.error || !!chapter.warning}
+                        disabled={
+                          busy ||
+                          pending ||
+                          chapter.duplicated ||
+                          !!chapter.error ||
+                          !!chapter.warning
+                        }
                         onClick={() => setEditing({ id: chapter.id, index: -1, organize: true })}
                       >
                         Add scene
@@ -533,6 +591,21 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                   </h3>
                   {chapter.tab?.dirty && (
                     <p>Save your draft to review scene plans and organize passages.</p>
+                  )}
+                  {chapter.duplicated && (
+                    <div role="alert">
+                      Another chapter uses the same scene identity. Choose the copy to give it new
+                      identities. Its text and plans stay in place.
+                      {onPublish && (
+                        <button
+                          className="btn-ghost"
+                          disabled={busy || pending || !!chapter.error || !!chapter.warning}
+                          onClick={() => preview([chapter.id], { kind: 'separate' })}
+                        >
+                          Make scenes independent
+                        </button>
+                      )}
+                    </div>
                   )}
                   {chapter.warning && <p role="alert">{chapter.warning}</p>}
                   {chapter.records
@@ -581,7 +654,13 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                         {onPublish && (
                           <button
                             className="btn-ghost"
-                            disabled={busy || pending || !!chapter.warning || !!chapter.error}
+                            disabled={
+                              busy ||
+                              pending ||
+                              chapter.duplicated ||
+                              !!chapter.warning ||
+                              !!chapter.error
+                            }
                             onClick={() => {
                               setNotice('');
                               setEditing({ id: chapter.id, index });
@@ -593,7 +672,13 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                         {onPublish && (
                           <button
                             className="btn-ghost"
-                            disabled={busy || pending || !!chapter.warning || !!chapter.error}
+                            disabled={
+                              busy ||
+                              pending ||
+                              chapter.duplicated ||
+                              !!chapter.warning ||
+                              !!chapter.error
+                            }
                             onClick={() => {
                               setNotice('');
                               setEditing({ id: chapter.id, index, organize: true });
@@ -623,6 +708,44 @@ export function StoryOutline({ workspace, storyId, tabs, onJump, onClose, onPubl
                         <span>
                           {group.created} · {group.kind} · {group.owners.join(', ')}
                         </span>
+                        <button
+                          className="btn-ghost"
+                          disabled={busy}
+                          onClick={() => inspect(group.id)}
+                        >
+                          Inspect plans
+                        </button>
+                        {inspection?.group === group.id && (
+                          <div>
+                            {!inspection.plans.length && <p>No saved plans before this change.</p>}
+                            {inspection.plans.map(({ owner, id, plan }) => (
+                              <div key={JSON.stringify([owner, id])}>
+                                <p>
+                                  {owner} · {describePlan(plan, workspace) || 'Untitled'}
+                                </p>
+                                {onPublish &&
+                                  chapters.some(
+                                    (c) =>
+                                      c.id === owner && !c.error && !c.warning && !c.duplicated,
+                                  ) && (
+                                    <button
+                                      className="btn-ghost"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        preview([owner], {
+                                          kind: 'recover_plan',
+                                          group: group.id,
+                                          record: id,
+                                        })
+                                      }
+                                    >
+                                      Recover as unassigned
+                                    </button>
+                                  )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                         {available ? (
                           <button
                             className="btn-ghost"

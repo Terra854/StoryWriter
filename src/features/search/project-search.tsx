@@ -72,6 +72,7 @@ function ProjectSearchSession({
   const [page, setPage] = React.useState(1);
   const [refresh, setRefresh] = React.useState(0);
   const [temporal, setTemporal] = React.useState<ScenePolicy>({ mode: 'research' });
+  const [strictScene, setStrictScene] = React.useState(true);
   const [pendingPolicy, setPendingPolicy] = React.useState<ScenePolicy | null>(null);
   const pageSize = 20;
   const [query, setQuery] = React.useState('');
@@ -98,6 +99,7 @@ function ProjectSearchSession({
         page,
         currentStoryId,
         temporal,
+        strictScene,
       },
     }),
     [
@@ -110,6 +112,7 @@ function ProjectSearchSession({
       page,
       currentStoryId,
       temporal,
+      strictScene,
     ],
   );
   const [completed, setCompleted] = React.useState<{
@@ -381,6 +384,27 @@ function ProjectSearchSession({
             }
           }}
         />
+        {temporal.mode === 'scene' && (
+          <div className="scene-policy-notice">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                disabled={!!pendingPolicy}
+                checked={strictScene}
+                onChange={(event) => {
+                  setPage(1);
+                  setStrictScene(event.target.checked);
+                }}
+              />
+              Strict scene filtering
+            </label>
+            <p>
+              {strictScene
+                ? 'Notes and unsaved prose are withheld. Every scene in a chapter must be dated by the cutoff and match the chosen viewpoint.'
+                : 'Prose and notes may reveal later events or details the viewpoint character has yet to learn.'}
+            </p>
+          </div>
+        )}
         <FilterGroup
           label="Stories"
           values={filterOptions.stories}

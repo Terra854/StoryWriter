@@ -11,6 +11,7 @@ mod word;
 
 pub use ebook::epub;
 pub use read::read_docx;
+pub(super) use read::read_docx_with_headings;
 pub use word::docx;
 
 /// All package members are generated locally, so no source path becomes an archive entry.

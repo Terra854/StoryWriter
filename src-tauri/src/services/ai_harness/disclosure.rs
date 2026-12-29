@@ -1,4 +1,5 @@
 //! Build a single permitted view before rendering prompts. Preview state lives in memory only.
+pub use super::scene_scope::SelectionMode;
 use super::{
     execution::{Clock, MonotonicClock},
     request_identity::fingerprint,
@@ -39,6 +40,15 @@ pub struct Scope {
     /// Opt in per preview. This cannot broaden permissions or replace a required pin.
     #[serde(default)]
     pub semantic: bool,
+    /// Additional chapters must have verified dates. Free-form notes are withheld.
+    #[serde(default)]
+    pub strict_scene: bool,
+    /// A mixed or undated active document requires its own full-document decision.
+    #[serde(default)]
+    pub allow_full_target: bool,
+    /// Selection edits default to the enclosing scene even when chapter access is broader.
+    #[serde(default)]
+    pub selection_context: SelectionMode,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
@@ -266,7 +276,10 @@ pub fn approved_scene() -> ScenePolicy {
 
 /// While a selection is open, budget and render precisely the excerpt that was approved.
 pub(super) fn selection_context() -> Option<(usize, String)> {
-    CURRENT.try_with(|a| a.evidence.selection.clone()).ok().flatten()
+    CURRENT
+        .try_with(|a| a.evidence.selection.as_ref().map(|s| (s.bytes(), s.excerpt.clone())))
+        .ok()
+        .flatten()
 }
 
 /// Recover an exact source only for an unchanged, locally resolved candidate.
@@ -291,7 +304,9 @@ pub(super) fn attach_evidence(metadata: &mut Value, candidates: &[ContextEntryCa
     let mut dependencies = std::collections::BTreeSet::new();
     let approved = approved_dependencies();
     // The active structure matters even for edits that cite no secondary passage.
-    dependencies.extend(approved.iter().filter(|d| d.field == "scene_structure").cloned());
+    dependencies.extend(
+        approved.iter().filter(|d| d.field == "scene_structure" && d.authority.is_none()).cloned(),
+    );
     let mut excerpts = Vec::new();
     for candidate in candidates {
         let Some(anchor) = candidate_anchor(candidate) else { continue };
@@ -310,7 +325,9 @@ pub(super) fn attach_evidence(metadata: &mut Value, candidates: &[ContextEntryCa
                 && dependency.source.kind == "world_entry"
                 && anchor.source.document_id == dependency.source.document_id
                 && anchor.source.project_id == dependency.source.project_id;
-            if (same && (dependency.field == "metadata" || dependency.field == field))
+            if (same
+                && (matches!(dependency.field.as_str(), "metadata" | "scene_structure")
+                    || dependency.field == field))
                 || (parent && dependency.field == "metadata")
             {
                 dependencies.insert(dependency.clone());
@@ -577,6 +594,11 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             "drafting":profile.temperature_defaults.drafting,"structured":profile.supports_json_response_format,
             "decomposition":profile.decomposition_enabled},
         "included":included,"omitted":omitted,"blockers":blockers,"routes":routes,
+        "selection":evidence.selection,
+        "target_warning":evidence.target_warning,
+        "active_text":if evidence.selection.is_none() && request.scope.temporal.as_ref().is_some_and(|p| p.mode == "scene") {
+            input["loaded_document"]["content"].as_str()
+        } else { None },
         "evidence":evidence.anchors.iter().zip(&evidence.candidates).map(|(anchor,c)|json!({"anchor":anchor,"reason":c.reason})).collect::<Vec<_>>(),
         "temporal":request.scope.temporal,
         "budget":{"estimated":true,"input_tokens":total,"output_tokens":plan.minimum,

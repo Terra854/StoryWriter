@@ -108,6 +108,10 @@ pub struct Run {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    /// Explicit verse breaks must remain hard breaks when re-emitted as Markdown.
+    pub hard_break: bool,
 }
 /// A paragraph or subheading. Heading level zero denotes prose.
 #[derive(Clone, Debug, Default)]
@@ -120,6 +124,16 @@ pub struct Block {
 pub struct Section {
     pub heading: String,
     pub blocks: Vec<Block>,
+}
+impl Section {
+    /// A visible title owns level one. Subheadings retain their depth when titles are hidden.
+    pub(super) fn heading_level(&self, block: &Block) -> u8 {
+        if block.heading == 0 {
+            0
+        } else {
+            (block.heading + u8::from(!self.heading.is_empty())).min(6)
+        }
+    }
 }
 /// Approved, source-free content for all adapters. Includes front matter as the first section.
 #[derive(Clone, Debug, Default)]

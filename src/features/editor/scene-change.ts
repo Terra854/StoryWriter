@@ -7,6 +7,8 @@ import type { SceneRecord } from './scene-plan';
 /** Renderer intent never includes trusted replacement files. */
 export interface SceneRequest {
   project: string;
+  /** Physical folder shown when the project opened. Older workspaces must be reopened. */
+  resolvedRoot?: string;
   story: string;
   guards: { id: string; version: string }[];
   action: Record<string, unknown>;

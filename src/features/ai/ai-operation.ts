@@ -46,6 +46,16 @@ interface Preview {
   context_limit: number;
   settings: Record<string, string | number | boolean | null>;
   evidence?: SourceExcerpt[];
+  /** The selected string and the separately rendered active-document excerpt. */
+  selection?: {
+    selected: string;
+    excerpt: string;
+    before_bytes: number;
+    after_bytes: number;
+    needs_choice: boolean;
+  } | null;
+  active_text?: string | null;
+  target_warning?: string | null;
   included: Source[];
   omitted: Source[];
   budget: {
@@ -61,6 +71,10 @@ interface Preview {
 
 /** Replacing scope always creates a new preview and revision. */
 export interface AiScope {
+  /** Keep scene-only admission separate from author research and target size. */
+  strict_scene?: boolean;
+  allow_full_target?: boolean;
+  selection_context?: 'scene' | 'selection' | 'nearby';
   /** Include local meaning matches only within the approved source set. */
   semantic?: boolean;
   mode: 'active' | 'story' | 'selected' | 'project';
@@ -221,6 +235,9 @@ function interpretation(scope: AiScope) {
   return JSON.stringify([
     scope.mode,
     scope.semantic ?? false,
+    scope.strict_scene ?? false,
+    scope.allow_full_target ?? false,
+    scope.selection_context ?? 'scene',
     sorted(scope.source_keys),
     sorted(scope.pinned_sources),
     sorted(scope.excluded_sources),
@@ -243,6 +260,8 @@ function matchesDraft(key: SourceKey, draft: DraftSnapshot) {
 function permittedOverlays(overlays: DraftSnapshot[], input: WireRequest, scope: AiScope) {
   return overlays.filter((draft) => {
     if (draft.story_id === input.story_id && draft.document_id === input.document_id) return false;
+    if (scope.strict_scene && scope.temporal.mode === 'scene' && draft.story_id === 'world-entry')
+      return false;
     if (scope.excluded_sources.some((key) => matchesDraft(key, draft))) return false;
     if (scope.mode === 'project') return true;
     if (scope.mode === 'story')
@@ -397,6 +416,7 @@ export class AiOperationSession {
       this.pending.set(binding.key, task);
       void this.prepare(task, {
         mode: 'active',
+        strict_scene: true,
         source_keys: [],
         pinned_sources: [],
         excluded_sources: [],
@@ -471,7 +491,13 @@ export class AiOperationSession {
     if (!task || this.review?.id !== id) return;
     void invokeCommand('cancel_ai_operation', { operationId: id }).catch(() => {});
     task.id = window.crypto.randomUUID();
-    void this.prepare(task, { ...scope, revision: scope.revision + 1 });
+    // A decision to include an uncertain chapter belongs to the reviewed time and viewpoint.
+    const changed = JSON.stringify(scope.temporal) !== JSON.stringify(this.review.scope.temporal);
+    void this.prepare(task, {
+      ...scope,
+      ...(changed ? { allow_full_target: false, selection_context: 'scene' as const } : {}),
+      revision: scope.revision + 1,
+    });
   }
 
   /** Preserve an explicit route across local refreshes without granting a new permission. */

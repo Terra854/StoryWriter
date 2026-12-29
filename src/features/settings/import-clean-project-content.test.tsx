@@ -21,6 +21,7 @@ const props: PublishingDialogProps = {
     project_id: 'p',
     project_name: 'Book',
     root_path: '/book',
+    resolved_root: '/resolved/book',
     active_story_id: 's',
     active_document_id: null,
     stories: [
@@ -53,6 +54,7 @@ const props: PublishingDialogProps = {
 const review = {
   token: 'proof',
   target: 'My story',
+  other_mode: 1,
   skipped: [{ path: '/in/invalid.md', item_id: null, reason: 'Invalid encoding' }],
   items: ['First', 'Next', 'Again', 'Done'].map((title, i) => ({
     id: 'part' + i,
@@ -62,6 +64,7 @@ const review = {
     summary: '',
     duplicate: i === 2,
     committed: i === 3,
+    changed: i === 2,
     warnings: i === 0 ? ['Missing attachment'] : [],
   })),
 };
@@ -94,6 +97,7 @@ it('reviews a folder and sends only the explicit ordered choices including merge
   const source = {
     project_path: '/book',
     project_id: 'p',
+    resolved_root: '/resolved/book',
     source_paths: ['/in'],
     import_as: 'manuscript',
     target_story_id: 's',
@@ -105,6 +109,8 @@ it('reviews a folder and sends only the explicit ordered choices including merge
   expect(run).toHaveBeenCalledTimes(1);
   expect(run.mock.calls[0].slice(0, 2)).toEqual(['review_content_import', source]);
   expect(screen.getByText('Invalid encoding')).toBeInTheDocument();
+  expect(screen.getByText(/1 world entry in this package/)).toBeInTheDocument();
+  expect(screen.getByText(/Changed since import/)).toBeInTheDocument();
   expect(screen.getByLabelText('Include Again')).not.toBeChecked();
   expect(screen.getByLabelText('Include Done')).not.toBeChecked();
   fireEvent.click(screen.getByRole('button', { name: 'Move Next up' }));
@@ -195,4 +201,19 @@ it('rejects missing delimiters and never commits before review or after going ba
     split: 'custom',
     delimiter: '~*~',
   });
+});
+
+it('withholds an old review after reopening the same project ID at another canonical root', async () => {
+  run.mockResolvedValueOnce(review);
+  const view = render(<ProjectContentImportDialog {...props} />);
+  await discover();
+  expect(screen.getByRole('button', { name: 'Import files' })).toBeEnabled();
+  view.rerender(
+    <ProjectContentImportDialog
+      {...props}
+      workspace={{ ...props.workspace, resolved_root: '/resolved/another-book' }}
+    />,
+  );
+  expect(screen.getByRole('button', { name: 'Import files' })).toBeDisabled();
+  expect(run).toHaveBeenCalledTimes(1);
 });

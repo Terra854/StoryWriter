@@ -8,6 +8,7 @@ import type { ChapterChoice } from './compile-types';
 /** The shell always binds a set of chapter choices to one qualified story. */
 interface Story {
   path: string;
+  resolvedRoot?: string;
   project: string;
   story: string;
 }
@@ -61,13 +62,13 @@ function ChooseScenes({
   const [error, setError] = useState('');
   const [page, setPage] = useState(0);
   const [retry, setRetry] = useState(0);
-  const { path, project, story } = owner;
+  const { path, project, story, resolvedRoot } = owner;
   const { id } = item.document;
   useEffect(() => {
     let current = true;
     void invokeCommand<{
       chapters: { id: string; version?: string; body?: string; error?: string }[];
-    }>('read_story_scenes', { path, project, story, ids: [id], catalog: false })
+    }>('read_story_scenes', { path, project, story, resolvedRoot, ids: [id], catalog: false })
       .then((result) => {
         if (!current) return;
         const chapter = result.chapters[0];
@@ -88,7 +89,7 @@ function ChooseScenes({
     return () => {
       current = false;
     };
-  }, [path, project, story, id, retry]);
+  }, [path, project, story, resolvedRoot, id, retry]);
   if (error)
     return (
       <div role="alert">

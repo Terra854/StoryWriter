@@ -10,6 +10,7 @@ import type {
   InlineSuggestionReviewState,
   InlineSuggestionReviewSuggestion,
 } from './inline-suggestion-review.types';
+import { revisionSplice } from '../revisions/revision-history.store';
 
 /**
  * Performs the resolve Inline Suggestion Review operation used by the Inline suggestion review
@@ -20,6 +21,22 @@ export function resolveInlineSuggestionReview(
   suggestion: InlineSuggestionReviewSuggestion | null,
 ): InlineSuggestionReviewSuggestion | null {
   if (!suggestion) return null;
+  const exact = suggestion[revisionSplice];
+  if (exact) {
+    const hunk = suggestion.hunks[0];
+    if (
+      suggestion.workflow !== 'revision_history' ||
+      content !== exact.before ||
+      suggestion.hunks.length !== 1 ||
+      !hunk ||
+      hunk.status !== 'pending' ||
+      content.slice(hunk.rangeStart, hunk.rangeEnd) !== hunk.originalText ||
+      content.slice(0, hunk.rangeStart) + hunk.replacementText + content.slice(hunk.rangeEnd) !==
+        exact.after
+    )
+      return null;
+    return suggestion;
+  }
   return resolveInlineSuggestionForContent(content, suggestion);
 }
 
@@ -31,6 +48,8 @@ export function applyInlineSuggestionReview(
   content: string,
   suggestion: InlineSuggestionReviewSuggestion,
 ): string {
+  if (suggestion[revisionSplice])
+    return resolveInlineSuggestionReview(content, suggestion)?.[revisionSplice]?.after ?? content;
   return applyInlineSuggestion(content, suggestion);
 }
 

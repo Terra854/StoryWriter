@@ -77,6 +77,7 @@ it('keeps blank sibling overlays, independent occurrences and original Unicode c
       page: 2,
       page_size: 20,
       semantic: true,
+      verify_open_chapters: true,
       loaded_documents: [expect.objectContaining({ story_id: 'first', content: '' })],
     }),
   });
@@ -87,6 +88,21 @@ it('keeps blank sibling overlays, independent occurrences and original Unicode c
     isOpenEditorVersion: false,
   });
   expect(response.results[0].id).not.toBe(response.results[1].id);
+});
+
+it('opts into strict scene search unless the writer requests broader prose', async () => {
+  for (const strictScene of [undefined, false]) {
+    bridge.mockResolvedValueOnce({ results: [], total: 0, page: 1 });
+    await searchProject('project', {
+      query: 'map',
+      temporal: { mode: 'scene', cutoff: 5 },
+      strictScene,
+      filters: emptyProjectSearchFilters(),
+    });
+    expect(bridge).toHaveBeenLastCalledWith('search_story_memory', {
+      request: expect.objectContaining({ strict_scene: strictScene ?? true }),
+    });
+  }
 });
 
 it('preserves independent scene policies when validating identical citations together', async () => {

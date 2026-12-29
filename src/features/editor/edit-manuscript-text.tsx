@@ -27,6 +27,7 @@ interface EditManuscriptTextViewProps {
   externalValueRevision?: number;
   externalValueAddsToHistory?: boolean;
   historyScopeKey?: string | null;
+  undoScopeKey?: string | null;
   extensions?: Extension[];
   toolbarPlacement?: 'inline' | 'none';
   sourceMode?: boolean;
@@ -47,6 +48,7 @@ export function EditManuscriptTextView({
   externalValueRevision,
   externalValueAddsToHistory,
   historyScopeKey,
+  undoScopeKey,
   extensions,
   toolbarPlacement = 'inline',
   sourceMode: controlledSourceMode,
@@ -87,6 +89,7 @@ export function EditManuscriptTextView({
         externalValueRevision={externalValueRevision}
         externalValueAddsToHistory={externalValueAddsToHistory}
         historyScopeKey={historyScopeKey}
+        undoScopeKey={undoScopeKey}
         extensions={editorExtensions}
         onEditorViewChange={updateEditorView}
         onHistoryDepthChange={onHistoryDepthChange}

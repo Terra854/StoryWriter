@@ -1549,3 +1549,33 @@ fn assistant_chat_rejects_ambiguous_chat_edit_without_changing_content() {
         .iter()
         .any(|error| error.contains("matched multiple places")));
 }
+
+/// Offer a second scripted response that would stage a change if "without editing"
+/// incorrectly triggered the missing-edit repair loop.
+#[test]
+fn read_only_answer_finishes_before_an_unrequested_edit() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Lantern").unwrap();
+    let content = "At Amber Quay, Mara carried a green lantern.";
+    project_lifecycle::save_document(&project.path, "story-main", "chapter-1", content).unwrap();
+    let answer = "Mara is at Amber Quay with a green lantern.";
+    let reply = |text: &str, actions: serde_json::Value| {
+        serde_json::json!({
+            "workflow":"assistant_chat","status":"success","user_visible_text":text,
+            "proposed_actions":actions,"metadata":{},"warnings":[],"errors":[]
+        })
+        .to_string()
+    };
+    let request = serde_json::from_value(serde_json::json!({
+        "project_path":project.path, "story_id":"story-main","document_id":"chapter-1",
+        "question":"Where is Mara and what color is her lantern? Answer without editing.",
+        "model_responses":[reply(answer, serde_json::json!([])), reply("Staged a change.", serde_json::json!([{
+            "action_type":"stage_manuscript_text","original_text":"green lantern",
+            "replacement_text":"blue lantern","review_mode":"replace"
+        }]))]
+    })).unwrap();
+    let response = tauri::async_runtime::block_on(ask_assistant_chat(request)).unwrap();
+    assert_eq!(response.parsed_response.user_visible_text, answer);
+    assert!(response.staged_edit.is_none());
+    assert!(!response.parsed_response.warnings.iter().any(|w| w.contains("repair")));
+}

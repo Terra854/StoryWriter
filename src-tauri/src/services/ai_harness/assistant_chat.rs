@@ -3323,87 +3323,126 @@ fn unsupported_action_errors(actions: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// Implements the question requests document edit operation for Assistant chat.
+/// Look for whole edit phrases in affirmative clauses. A constraint such as
+/// "without editing" must not require a staged edit or widen the disclosure scope.
+/// Keep independent requests on either side of a contrast or punctuation boundary.
+fn requests_edit_phrase(question: &str, phrases: &[&str]) -> bool {
+    let normalized = question.to_lowercase().replace('’', "'").replace(" but ", ",");
+    normalized.split(['.', '!', '?', ',', ';', ':', '\n']).any(|clause| {
+        let words = clause.split_whitespace().collect::<Vec<_>>();
+        let mut affirmative = true;
+        for (i, word) in words.iter().enumerate() {
+            let removal = affirmative && *word == "no" && words.get(i + 1) == Some(&"longer");
+            if matches!(*word, "without" | "avoid" | "never" | "don't" | "dont" | "not" | "no") {
+                affirmative = false;
+            }
+            // These established removal requests contain their own negative.
+            if !affirmative && !removal {
+                continue;
+            }
+            if (*word == "make" && words.get(i + 1) == Some(&"sure"))
+                || (i >= 3
+                    && matches!(words[i - 3], "what" | "how")
+                    && matches!(words[i - 2], "would" | "should" | "could")
+                    && words[i - 1] == "you")
+            {
+                continue;
+            }
+            if phrases.iter().any(|phrase| {
+                words[i..]
+                    .iter()
+                    .copied()
+                    .take(phrase.split_whitespace().count())
+                    .eq(phrase.split_whitespace())
+            }) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Decide whether an answer with no proposed edit warrants a repair pass.
 fn question_requests_document_edit(question: &str) -> bool {
-    let normalized = question.to_lowercase();
-    [
-        "revise",
-        "rewrite",
-        "revamp",
-        "rework",
-        "change",
-        "edit",
-        "update",
-        "replace",
-        "polish",
-        "proofread",
-        "copyedit",
-        "copy edit",
-        "line edit",
-        "clean up",
-        "clean-up",
-        "expand",
-        "condense",
-        "shorten",
-        "tighten",
-        "make ",
-        "turn ",
-        "convert",
-        "apply",
-        "integrate",
-        "incorporate",
-        "retcon",
-        "remove",
-        "delete",
-        "eliminate",
-        "no longer",
-        "should not exist",
-        "must not exist",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
+    requests_edit_phrase(
+        question,
+        &[
+            "revise",
+            "rewrite",
+            "revamp",
+            "rework",
+            "change",
+            "edit",
+            "update",
+            "replace",
+            "polish",
+            "proofread",
+            "copyedit",
+            "copy edit",
+            "line edit",
+            "clean up",
+            "clean-up",
+            "expand",
+            "condense",
+            "shorten",
+            "tighten",
+            "make",
+            "turn",
+            "convert",
+            "apply",
+            "integrate",
+            "incorporate",
+            "retcon",
+            "remove",
+            "delete",
+            "eliminate",
+            "no longer",
+            "should not exist",
+            "must not exist",
+        ],
+    )
 }
 
 /// Identify whole-story revisions for route selection and the prose output reserve.
 pub(crate) fn question_requests_broad_story_edit(question: &str) -> bool {
-    let normalized = question.to_lowercase();
-    [
-        "revamp the story",
-        "revamp this story",
-        "revamp the chapter",
-        "revamp this chapter",
-        "rewrite the story",
-        "rewrite this story",
-        "rewrite the chapter",
-        "rewrite this chapter",
-        "rework the story",
-        "rework this story",
-        "retcon the story",
-        "retcon this story",
-        "the story as",
-        "the chapter as",
-        "major changes",
-        "big changes",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
+    requests_edit_phrase(
+        question,
+        &[
+            "revamp the story",
+            "revamp this story",
+            "revamp the chapter",
+            "revamp this chapter",
+            "rewrite the story",
+            "rewrite this story",
+            "rewrite the chapter",
+            "rewrite this chapter",
+            "rework the story",
+            "rework this story",
+            "retcon the story",
+            "retcon this story",
+            "the story as",
+            "the chapter as",
+            "major changes",
+            "big changes",
+        ],
+    )
 }
 
 /// Implements the question requests polish edit operation for Assistant chat.
 fn question_requests_polish_edit(question: &str) -> bool {
-    let normalized = question.to_lowercase();
-    [
-        "polish",
-        "proofread",
-        "copyedit",
-        "copy edit",
-        "line edit",
-        "line-edit",
-        "clean up",
-        "clean-up",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
+    requests_edit_phrase(
+        question,
+        &[
+            "polish",
+            "proofread",
+            "copyedit",
+            "copy edit",
+            "line edit",
+            "line-edit",
+            "clean up",
+            "clean-up",
+        ],
+    )
 }
 
 /// Implements the question requests document wide edit operation for Assistant chat.
@@ -3645,6 +3684,33 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             last_tested_at: None,
+        }
+    }
+
+    /// Read-only answers should finish without a missing-edit retry, even for broad targets.
+    #[test]
+    fn gemma_read_only_questions_do_not_request_repairs() {
+        for question in [
+            "In the opening sentence, where is Mara and what color lantern does the manuscript give her? Answer in one short sentence without editing.",
+            "Don't edit or rewrite the chapter. Where is Mara?",
+            "Do not change the manuscript or polish the text.",
+            "Who is the editor credited with the return journey?",
+            "What would you change?",
+            "Make sure to answer without edits.",
+        ] {
+            assert!(!question_requests_document_edit(question), "{question}");
+            assert!(!question_requests_document_wide_edit(question), "{question}");
+            assert!(!question_requests_broad_story_edit(question), "{question}");
+            assert!(!question_requests_polish_edit(question), "{question}");
+        }
+        for question in [
+            "Please edit the first line.",
+            "Rewrite the chapter without changing the ending.",
+            "Don't rewrite the story, just polish this line.",
+            "Can you tighten the dialogue?",
+            "The red lamp should not exist.",
+        ] {
+            assert!(question_requests_document_edit(question), "{question}");
         }
     }
 

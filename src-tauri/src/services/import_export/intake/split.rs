@@ -74,10 +74,11 @@ pub(super) fn parts<'a>(
     source: &'a str,
     base: &str,
     markdown: bool,
+    word_headings: Option<&std::collections::HashSet<usize>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, &'a str)>, String> {
     if req.split == "file" {
-        if markdown {
+        if markdown && word_headings.is_none_or(|marks| marks.contains(&0)) {
             let first = source.split(['\r', '\n']).next().unwrap_or("");
             if let Some(label) = first.strip_prefix("# ").map(str::trim).filter(|s| !s.is_empty()) {
                 return Ok(vec![(label.to_string(), after_title(source))]);
@@ -91,6 +92,10 @@ pub(super) fn parts<'a>(
         if marks.len() > 2000 {
             return;
         }
+        let offset = raw.as_ptr() as usize - source.as_ptr() as usize;
+        if req.split == "heading" && word_headings.is_some_and(|marks| !marks.contains(&offset)) {
+            return;
+        }
         let label = match req.split.as_str() {
             "heading" => raw.strip_prefix(&prefix).map(str::trim).filter(|s| !s.is_empty()),
             "custom" if raw.trim() == req.delimiter.trim() => Some(""),
@@ -100,7 +105,7 @@ pub(super) fn parts<'a>(
         if let Some(title) = label {
             // The scanner gives slices of the original string. Convert the start to a byte index
             // so CRLF and supplementary characters do not shift later sections.
-            marks.push((raw.as_ptr() as usize - source.as_ptr() as usize, title.to_owned()));
+            marks.push((offset, title.to_owned()));
         }
     });
     if marks.len() > 2000 {

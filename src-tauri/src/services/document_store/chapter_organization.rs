@@ -21,7 +21,7 @@ use crate::services::project_store::project_lifecycle::{
 
 /// Implements the rename chapter operation for Chapter organization.
 pub fn rename_chapter(request: RenameChapterRequest) -> Result<RenameChapterResponse, String> {
-    Ok(rename_impl(request, None)?.result)
+    Ok(rename_impl(request, None, None)?.result)
 }
 
 /// Renderer calls always include the baseline of the specific chapter under review.
@@ -29,16 +29,30 @@ pub fn rename_checked(
     request: RenameChapterRequest,
     guards: Vec<ChapterGuard>,
 ) -> Result<CheckedChange<RenameChapterResponse>, String> {
-    rename_impl(request, Some(guards))
+    rename_impl(request, Some(guards), None)
+}
+
+/// Desktop edits require the same physical folder and manifest that supplied the open tree.
+pub fn rename_bound(
+    request: RenameChapterRequest,
+    guards: Vec<ChapterGuard>,
+    project_id: &str,
+    resolved_root: &Path,
+) -> Result<CheckedChange<RenameChapterResponse>, String> {
+    rename_impl(request, Some(guards), Some((project_id, resolved_root)))
 }
 
 /// Read the owner, verify the reviewed version and publish under one project lock.
 fn rename_impl(
     request: RenameChapterRequest,
     guards: Option<Vec<ChapterGuard>>,
+    owner: Option<(&str, &Path)>,
 ) -> Result<CheckedChange<RenameChapterResponse>, String> {
     let root = Path::new(&request.project_path);
-    let mut tx = SaveTransaction::begin(root)?;
+    let mut tx = match owner {
+        Some((id, resolved)) => SaveTransaction::begin_review(root, id, resolved)?,
+        None => SaveTransaction::begin(root)?,
+    };
     let (mut manifest, raw_manifest) = structural::manifest(root)?;
     let workspace_before = read_workspace(root)?;
     let story_id = request.story_id.trim();
@@ -91,7 +105,7 @@ fn rename_impl(
 pub fn reorder_chapters(
     request: ReorderChaptersRequest,
 ) -> Result<ReorderChaptersResponse, String> {
-    Ok(reorder_impl(request, None)?.result)
+    Ok(reorder_impl(request, None, None)?.result)
 }
 
 /// Require a complete set of owner-qualified versions before changing any row.
@@ -99,16 +113,30 @@ pub fn reorder_checked(
     request: ReorderChaptersRequest,
     guards: Vec<ChapterGuard>,
 ) -> Result<CheckedChange<ReorderChaptersResponse>, String> {
-    reorder_impl(request, Some(guards))
+    reorder_impl(request, Some(guards), None)
+}
+
+/// Desktop edits require the same physical folder and manifest that supplied the open tree.
+pub fn reorder_bound(
+    request: ReorderChaptersRequest,
+    guards: Vec<ChapterGuard>,
+    project_id: &str,
+    resolved_root: &Path,
+) -> Result<CheckedChange<ReorderChaptersResponse>, String> {
+    reorder_impl(request, Some(guards), Some((project_id, resolved_root)))
 }
 
 /// The entire permutation is staged before the first metadata file becomes visible.
 fn reorder_impl(
     request: ReorderChaptersRequest,
     guards: Option<Vec<ChapterGuard>>,
+    owner: Option<(&str, &Path)>,
 ) -> Result<CheckedChange<ReorderChaptersResponse>, String> {
     let root = Path::new(&request.project_path);
-    let mut tx = SaveTransaction::begin(root)?;
+    let mut tx = match owner {
+        Some((id, resolved)) => SaveTransaction::begin_review(root, id, resolved)?,
+        None => SaveTransaction::begin(root)?,
+    };
     let (mut manifest, raw_manifest) = structural::manifest(root)?;
     let workspace_before = read_workspace(root)?;
     let story_id = request.story_id.trim();

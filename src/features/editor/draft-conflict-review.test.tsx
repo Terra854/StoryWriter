@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { useAppStore } from '../../store';
 import { createOpenDocumentTab } from './multiple-document-tabs.store';
 import { useDraftProtection } from './use-draft-protection';
+import { recoveryAncestor, previewConflictMerge } from './conflict-merge';
 
 const bridge = vi.hoisted(() => ({
   recoverEditorDraft: vi.fn(),
@@ -19,6 +20,52 @@ afterEach(() => {
   cleanup();
   vi.resetAllMocks();
   useAppStore.getState().setProject(null);
+});
+
+/** A second crash after recovery must keep the original ancestor paired with its version.
+ * The displayed clean baseline comes from disk, never from the checkpoint payload. */
+it('preserves the verified ancestor when checkpointing a restored tab for another restart', async () => {
+  const project = { id: 'project', path: '/work', name: 'Novel', metadata: {} };
+  useAppStore.getState().setProject(project);
+  bridge.recoverEditorDraft.mockResolvedValue(null);
+  const disk = createOpenDocumentTab({
+    storyId: 'story',
+    documentId: 'one',
+    title: 'One',
+    content: 'a\nB',
+    diskVersion: 'v2',
+  });
+  const original = {
+    ...disk,
+    diskVersion: 'v1',
+    savedContent: 'a\nb',
+    baselineVersion: 'v1',
+    content: 'A\nb',
+    dirty: true,
+  };
+  const recovered = { ...original, ...recoveryAncestor(disk, original) };
+  const latest = { current: [recovered] };
+  const failures = { current: new Map<string, string>() };
+  function Review() {
+    const { status } = useDraftProtection(
+      project,
+      latest.current,
+      latest,
+      disk.id,
+      vi.fn(),
+      vi.fn(),
+      failures,
+    );
+    return status;
+  }
+  render(<Review />);
+  fireEvent.click(screen.getByRole('button', { name: 'Protecting draft…' }));
+  await screen.findByText('Draft protected');
+  const copy = bridge.recoverEditorDraft.mock.calls.find(([, action]) => action === 'write')?.[2];
+  expect(copy).toMatchObject({ savedContent: 'a\nb', baselineVersion: 'v1', diskVersion: 'v1' });
+  const reopened = { ...original, ...recoveryAncestor(disk, copy) };
+  expect(reopened.savedContent).toBe('a\nB');
+  expect(previewConflictMerge(reopened, disk)).toBe('A\nB');
 });
 
 /** Keep stable tab references, like App's synchronous latest-tabs ref. */

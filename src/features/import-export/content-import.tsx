@@ -15,6 +15,7 @@ import type { ImportCleanProjectContentResult, ImportExportNotice } from './proj
 interface Intake {
   project_path: string;
   project_id: string;
+  resolved_root: string;
   source_paths: string[];
   import_as: 'manuscript' | 'world_entry';
   target_story_id: string | null;
@@ -33,6 +34,7 @@ interface ProposedItem {
   summary: string;
   duplicate: boolean;
   committed: boolean;
+  changed: boolean;
   warnings: string[];
 }
 
@@ -42,6 +44,7 @@ interface IntakeReview {
   target: string;
   items: ProposedItem[];
   skipped: ImportExportNotice[];
+  other_mode: number;
 }
 
 /** Local decisions can change presentation, order and inclusion, never the source identity. */
@@ -95,6 +98,7 @@ export function ProjectContentImportDialog({
   const source: Intake = {
     project_path: projectPath,
     project_id: workspace.project_id,
+    resolved_root: workspace.resolved_root ?? projectPath,
     source_paths: paths
       .split(/\r?\n/)
       .map((s) => s.trim())
@@ -114,8 +118,14 @@ export function ProjectContentImportDialog({
     source.source_paths.length > 0 &&
     (source.split !== 'custom' || !!source.delimiter);
   const ordered = choices(rows);
+  const currentProject =
+    review?.source.project_id === workspace.project_id &&
+    review.source.resolved_root === source.resolved_root;
   const canCreate =
-    validTarget && ordered.length > 0 && ordered.every((choice) => !!choice.title.trim());
+    validTarget &&
+    currentProject &&
+    ordered.length > 0 &&
+    ordered.every((choice) => !!choice.title.trim());
   const count = ordered.filter((item) => !item.merge_previous).length;
   const status = review
     ? `${ordered.length} selected · ${exchangeCount(count, 'new item')} · ${review.skipped.length} skipped`
@@ -183,7 +193,10 @@ export function ProjectContentImportDialog({
       (invoke) => invoke<ImportCleanProjectContentResult>('apply_content_import', request),
       (response) => {
         setResult(response);
-        if (response.workspace.project_id === workspace.project_id)
+        if (
+          response.workspace.project_id === workspace.project_id &&
+          response.workspace.resolved_root === workspace.resolved_root
+        )
           onWorkspaceChange?.(response.workspace);
       },
       'apply',
@@ -226,10 +239,22 @@ export function ProjectContentImportDialog({
         <>
           <section className="import-export-card">
             <strong>Import into {review.target}</strong>
+            {!currentProject && (
+              <p role="alert">The open project changed. Go back and review the import again.</p>
+            )}
             <p>
               Review the order and text. Merging appends the title and prose to the previous
               selected item. Reordering or changing inclusion clears merges.
             </p>
+            {review.other_mode > 0 && (
+              <p>
+                {isStory
+                  ? exchangeCount(review.other_mode, 'world entry', 'world entries')
+                  : exchangeCount(review.other_mode, 'chapter')}{' '}
+                in this package can be imported separately. Choose{' '}
+                {isStory ? 'world entries' : 'chapters'} to review them.
+              </p>
+            )}
             {!rows.length && <p>No supported items to import.</p>}
           </section>
           <ExchangeNotices notices={review.skipped} />
@@ -275,6 +300,10 @@ export function ProjectContentImportDialog({
                   <span className="exchange-source">{row.source_path}</span>
                   {row.committed ? (
                     <strong className="exchange-warning">Already imported</strong>
+                  ) : row.changed ? (
+                    <strong className="exchange-warning">
+                      Changed since import. Including this creates a new copy and keeps your edits.
+                    </strong>
                   ) : (
                     row.duplicate && (
                       <strong className="exchange-warning">Possible duplicate</strong>
@@ -320,7 +349,8 @@ export function ProjectContentImportDialog({
           <section className="import-export-card" onChange={reset}>
             <p>
               Choose Markdown, plain text, DOCX or a folder. For an editable package, choose its
-              folder or manifest. Review again to resume an interrupted import.
+              folder or manifest to reassemble verified chunks. Review again to resume an
+              interrupted import. Check changed and duplicate items before including extra copies.
             </p>
             <label className="import-export-field">
               <span>Source files</span>

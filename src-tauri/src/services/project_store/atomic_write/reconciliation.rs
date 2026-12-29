@@ -30,6 +30,26 @@ pub fn verify_project(root: &Path, expected_id: &str, expected_root: &Path) -> R
 /// with no lock yet remain readable on read-only volumes. Retry if a first writer appeared.
 pub fn read_consistent<T>(
     root: &Path,
+    read: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    read_snapshot(root, None, read)
+}
+
+/// A renderer that knows its opened folder must never recover a different project on read.
+pub fn read_consistent_bound<T>(
+    root: &Path,
+    project: &str,
+    resolved: &Path,
+    read: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    verify_project(root, project, resolved)?;
+    read_snapshot(root, Some((project, resolved)), read)
+}
+
+/// Recover under an exclusive lock, then retry the snapshot under a shared one.
+fn read_snapshot<T>(
+    root: &Path,
+    owner: Option<(&str, &Path)>,
     mut read: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let lock = root.join("revisions/.editor-save.lock");
@@ -51,10 +71,19 @@ pub fn read_consistent<T>(
         };
         if pending()? {
             drop(guard);
-            drop(SaveTransaction::begin(root)?);
+            drop(match owner {
+                Some((id, resolved)) => SaveTransaction::begin_bound(root, id, resolved)?,
+                None => SaveTransaction::begin(root)?,
+            });
             continue;
         }
+        if let Some((id, resolved)) = owner {
+            verify_project(root, id, resolved)?;
+        }
         let result = read();
+        if let Some((id, resolved)) = owner {
+            verify_project(root, id, resolved)?;
+        }
         if guard.is_some() || !lock.try_exists().map_err(|e| e.to_string())? {
             return result;
         }
@@ -97,9 +126,13 @@ impl SaveTransaction<'_> {
             if (i > 0 && change.binding.is_some()) || !paths.insert(target.clone()) {
                 return Err("Invalid or repeated save journal target.".into());
             }
+            if change.after.is_none() && (first.binding.is_none() || !self.facts_target(&target)) {
+                return Err(conflict());
+            }
             if target == manifest_path(self.root) {
                 let proposed: crate::models::project_manifest::ProjectManifest =
-                    serde_json::from_str(&change.after).map_err(|_| conflict())?;
+                    serde_json::from_str(change.after.as_deref().ok_or_else(conflict)?)
+                        .map_err(|_| conflict())?;
                 if proposed.id != self.project_id || proposed.format_version != "1.0.0" {
                     return Err(conflict());
                 }
@@ -155,11 +188,11 @@ impl SaveTransaction<'_> {
             }
             let Some(body) = rows.get(path.with_extension("md").as_path()) else { continue };
             let mut before = vec![metadata.before.as_deref(), body.before.as_deref()];
-            let mut after = vec![Some(metadata.after.as_str()), Some(body.after.as_str())];
+            let mut after = vec![metadata.after.as_deref(), body.after.as_deref()];
             if world {
                 let facts = rows.get(path.with_extension("facts.jsonl").as_path());
                 before.push(facts.and_then(|row| row.before.as_deref()));
-                after.push(facts.map(|row| row.after.as_str()));
+                after.push(facts.and_then(|row| row.after.as_deref()));
             }
             let (receipt, digest) =
                 self.receipt(path, &disk_version(&before), &disk_version(&after));

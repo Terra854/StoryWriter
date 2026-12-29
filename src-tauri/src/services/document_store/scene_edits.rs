@@ -139,8 +139,30 @@ impl Layout {
         };
         original.end = original.start + units(left);
         piece.text.truncate(left.len());
+        self.gaps.insert(index, self.separator());
         self.pieces.insert(index + 1, other);
         Ok(())
+    }
+
+    /// A new boundary belongs to this chapter's line-ending convention.
+    fn separator(&self) -> String {
+        format!("{0}{0}---{0}{0}", self.newline)
+    }
+
+    /// Remove one boundary adjacent to the departing scene, retaining every surviving pair.
+    fn take(&mut self, index: usize) -> (Piece, Option<String>) {
+        let piece = self.pieces.remove(index);
+        let gap = (!self.gaps.is_empty()).then(|| self.gaps.remove(index.min(self.gaps.len() - 1)));
+        (piece, gap)
+    }
+
+    /// A local reorder can reuse the removed gap. Transfers use the destination's convention.
+    fn place(&mut self, index: usize, piece: Piece, gap: Option<String>) {
+        if !self.pieces.is_empty() {
+            let gap = gap.unwrap_or_else(|| self.separator());
+            self.gaps.insert(index.min(self.gaps.len()), gap);
+        }
+        self.pieces.insert(index, piece);
     }
 
     /// Remove the selected separator without flattening the two neighboring paragraphs.
@@ -165,7 +187,7 @@ impl Layout {
     fn render(
         &mut self,
         c: &mut Chapter,
-        links: &mut [Vec<EntityLink>],
+        links: &mut [Vec<(EntityLink, Value)>],
         project: &str,
         story: &str,
     ) -> Result<(), String> {
@@ -176,7 +198,7 @@ impl Layout {
         let mut offset = units(&body);
         let mut relocated = Vec::new();
         let mut expected: Vec<Range<usize>> = Vec::new();
-        let separator = format!("{0}{0}---{0}{0}", self.newline);
+        let separator = self.separator();
         for (i, piece) in self.pieces.iter_mut().enumerate() {
             if i > 0 {
                 let gap = self.gaps.get(i - 1).unwrap_or(&separator);
@@ -184,7 +206,7 @@ impl Layout {
                 offset += units(gap);
             }
             for f in &piece.fragments {
-                for link in &mut links[f.owner] {
+                for (link, raw) in &mut links[f.owner] {
                     if link.range_start >= f.start
                         && link.range_end <= f.end
                         && link.range_start < link.range_end
@@ -193,7 +215,7 @@ impl Layout {
                         copy.document_id = c.id.clone();
                         copy.range_start = offset + f.offset + (link.range_start - f.start);
                         copy.range_end = offset + f.offset + (link.range_end - f.start);
-                        relocated.push(copy);
+                        relocated.push((copy, raw.clone()));
                         // Mark the original consumed, so an overlapping or orphaned choice fails below.
                         link.range_end = 0;
                     }
@@ -209,7 +231,8 @@ impl Layout {
         if ranges(&body) != expected {
             return Err("The edit changes other scene boundaries. Check blank lines, front matter and code fences.".into());
         }
-        for link in &mut relocated {
+        let mut updated = Vec::new();
+        for (link, raw) in &mut relocated {
             let key = SourceKey {
                 project_id: project.into(),
                 story_id: Some(story.into()),
@@ -230,8 +253,10 @@ impl Layout {
                 return Err(LINK.into());
             }
             link.anchor = Some(anchor);
+            // Carry extensions from the source owner, even on a cross-chapter transfer.
+            updated.push(crate::services::context::inline_entity_links::patch_link(raw, link)?);
         }
-        self.raw["entity_links"] = json!(relocated);
+        self.raw["entity_links"] = Value::Array(updated);
         self.raw["word_count"] = json!(word_count(&body));
         self.raw["scene_count"] = json!(scene_count(&body));
         self.data.store(&mut self.raw, &body)?;
@@ -265,8 +290,13 @@ pub(super) fn transform(
         }) {
             return Err(LINK.into());
         }
-        links.push(doc.entity_links);
-        layouts.push(Layout::new(c, i, seed)?);
+        let layout = Layout::new(c, i, seed)?;
+        let original = layout.raw["entity_links"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if original.len() != doc.entity_links.len() {
+            return Err(LINK.into());
+        }
+        links.push(doc.entity_links.into_iter().zip(original.iter().cloned()).collect());
+        layouts.push(layout);
     }
     let index = || number(&action["index"]);
     match action["kind"].as_str() {
@@ -294,18 +324,18 @@ pub(super) fn transform(
             if source >= layouts[0].pieces.len() || (destination == 0 && to == source) {
                 return Err(POSITION.into());
             }
-            let piece = layouts[0].pieces.remove(source);
+            let (piece, gap) = layouts[0].take(source);
             if to > layouts[destination].pieces.len() {
                 return Err(POSITION.into());
             }
-            layouts[destination].pieces.insert(to, piece);
+            layouts[destination].place(to, piece, if destination == 0 { gap } else { None });
         }
         _ => return Err("Unsupported scene operation.".into()),
     }
     for (layout, c) in layouts.iter_mut().zip(chapters) {
         layout.render(c, &mut links, &workspace.project_id, story)?;
     }
-    if links.iter().flatten().any(|l| l.range_end != 0) {
+    if links.iter().flatten().any(|(link, _)| link.range_end != 0) {
         return Err(LINK.into());
     }
     Ok(())

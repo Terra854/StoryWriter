@@ -6,7 +6,7 @@ import {
   recoveryAncestor,
   resolveMerge,
 } from './conflict-merge';
-import { createOpenDocumentTab } from './multiple-document-tabs.store';
+import { createOpenDocumentTab, updateOpenDocumentTab } from './multiple-document-tabs.store';
 
 /** Construct a versioned manuscript pair with one shared, trusted baseline. */
 function versions(base: string, local: string, external: string) {
@@ -147,7 +147,8 @@ it('does not substitute a newly loaded body as an old draft’s common ancestor'
   expect(legacy.baselineVersion).toBeNull();
   expect(buildMergePlan({ ...draft, ...legacy }, disk)).toBeNull();
   const verified = recoveryAncestor(reopened, { ...draft, baselineVersion: draft.diskVersion });
-  expect(verified.savedContent).toBe('a\nb\nc');
+  expect(verified.savedContent).toBe(disk.content);
+  expect(verified.mergeAncestor?.content).toBe('a\nb\nc');
   expect(previewConflictMerge({ ...draft, ...verified }, disk)).toBe('A\nB\nC');
 });
 
@@ -155,4 +156,20 @@ it('does not substitute a newly loaded body as an old draft’s common ancestor'
 it('declines a comparison beyond the bounded line budget', () => {
   const { draft, disk } = versions('x\n'.repeat(50001), 'X', 'Y');
   expect(buildMergePlan(draft, disk)).toBeNull();
+});
+
+/** Returning to v1's title cannot retire a recovery checkpoint while v2 is on disk. */
+it('compares recovered work to the latest disk body across another checkpoint', () => {
+  const { draft, disk } = versions('old prose', 'old prose', 'newer on disk');
+  const opened = { ...disk, savedContent: disk.content };
+  const record = { ...draft, title: 'New title', baselineVersion: draft.diskVersion };
+  const adopted = { ...record, ...recoveryAncestor(opened, record) };
+  const [reverted] = updateOpenDocumentTab([adopted], adopted.id, { title: draft.savedTitle });
+  expect(reverted.dirty).toBe(true);
+  expect(reverted.savedContent).toBe('newer on disk');
+  expect(reverted.mergeAncestor?.content).toBe('old prose');
+  const [clean] = updateOpenDocumentTab([reverted], reverted.id, { content: opened.content });
+  expect(clean.dirty).toBe(false);
+  expect(clean.diskVersion).toBe(opened.diskVersion);
+  expect(clean.mergeAncestor).toBeUndefined();
 });

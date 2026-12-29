@@ -1,12 +1,60 @@
 //! Keep large editable exports in ordered, independently importable groups without changing
 //! the text or file names of individual chapters. The enclosing directory publishes atomically.
-use super::{stage_bodies, stage_file, verify_members, Entry, Job, Manifest, Review};
+use super::{
+    stage_bodies, stage_file, verify_members, Chunk, Chunks, Entry, Job, Manifest, Review,
+};
 use crate::services::import_export::intake::{PartsIndex, MAX_FILE, MAX_FILES, MAX_TOTAL};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs, ops::Range, path::Path};
 
 /// Keep numeric order when an ordinary file browser sorts names alphabetically.
 fn folder(index: usize) -> String {
     format!("Part {:05}", index + 1)
+}
+
+/// Split only on Unicode boundaries and never between the two bytes of a CRLF.
+fn chunks(path: &str, body: &str, job: &Job) -> Result<Chunks, String> {
+    let mut files = Vec::new();
+    let mut start = 0;
+    let mut total = Sha256::new();
+    while start < body.len() {
+        job.check()?;
+        let mut end = body.len().min(start + MAX_FILE);
+        while !body.is_char_boundary(end)
+            || body.as_bytes()[end - 1] == b'\r' && body.as_bytes().get(end) == Some(&b'\n')
+        {
+            end -= 1;
+        }
+        let bytes = &body.as_bytes()[start..end];
+        total.update(bytes);
+        let path = if files.is_empty() {
+            path.into()
+        } else {
+            format!("{path}.chunk-{:04}.md", files.len() + 1)
+        };
+        files.push(Chunk {
+            path,
+            bytes: bytes.len(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        });
+        start = end;
+    }
+    Ok(Chunks { sha256: format!("{:x}", total.finalize()), files })
+}
+
+/// Write, sync and verify each physical member before the complete logical item is reported.
+pub(super) fn write_body(stage: &Path, entry: &Entry, body: &str, job: &Job) -> Result<(), String> {
+    let Some(chunks) = &entry.chunks else {
+        return stage_file(&stage.join(&entry.path), body.as_bytes());
+    };
+    let mut offset = 0;
+    for file in &chunks.files {
+        job.check()?;
+        let end = offset + file.bytes;
+        stage_file(&stage.join(&file.path), &body.as_bytes()[offset..end])?;
+        offset = end;
+    }
+    job.check()
 }
 
 /// Count the package itself as one visit. Include inventory indentation, review warnings
@@ -20,14 +68,17 @@ pub(super) fn plan(
     let mut start = 0;
     let mut manifest = 256;
     let mut total = 256;
-    for (i, (entry, body)) in review.files.iter().zip(bodies).enumerate() {
+    for (i, (entry, body)) in review.files.iter_mut().zip(bodies).enumerate() {
         job.check()?;
         // An entry gains four spaces per line in a pretty-printed manifest. Renumbering
         // within a part can only shorten the original global order field.
-        let metadata = serde_json::to_vec_pretty(entry).map_err(|e| e.to_string())?.len() + 64;
+        if body.len() > MAX_FILE && body.len() < MAX_TOTAL {
+            entry.chunks = Some(chunks(&entry.path, body, job)?);
+        }
+        let metadata = serde_json::to_vec_pretty(&*entry).map_err(|e| e.to_string())?.len() + 64;
         let cost = metadata + body.len() + review.target_path.len() + entry.path.len() + 512;
-        let standalone =
-            metadata + 256 > MAX_FILE || body.len() > MAX_FILE || cost + 256 > MAX_TOTAL;
+        let oversized = metadata + 256 > MAX_FILE || cost + 256 > MAX_TOTAL;
+        let standalone = oversized || body.len() > MAX_FILE;
         if i > start
             && (i - start >= MAX_FILES - 1
                 || manifest + metadata > MAX_FILE
@@ -42,7 +93,12 @@ pub(super) fn plan(
         manifest += metadata;
         total += cost;
         if standalone {
-            review.warnings.push(format!("{} exceeds the import size limit on its own. The editable copy preserves it intact. Split the source or reduce its metadata before reimport.", entry.title));
+            if oversized {
+                entry.chunks = None;
+                review.warnings.push(format!("{} exceeds the total import budget. The copy preserves it intact. Split the source or reduce its metadata before reimport.", entry.title));
+            } else {
+                review.warnings.push(format!("{} exceeds 16 MiB. Its ordered Markdown chunks reassemble as one item when you import the package. Keep the chunks together and unchanged.", entry.title));
+            }
             groups.push(start..i + 1);
             start = i + 1;
             manifest = 256;
@@ -58,6 +114,11 @@ pub(super) fn plan(
             let prefix = folder(index);
             for entry in &mut review.files[range.clone()] {
                 entry.path = format!("{prefix}/{}", entry.path);
+                if let Some(chunks) = &mut entry.chunks {
+                    for file in &mut chunks.files {
+                        file.path = format!("{prefix}/{}", file.path);
+                    }
+                }
             }
         }
     }
@@ -87,14 +148,23 @@ pub(super) fn write(
             for (i, entry) in entries.iter_mut().enumerate() {
                 entry.path =
                     entry.path.strip_prefix(&prefix).ok_or("Inconsistent part path.")?.into();
+                if let Some(chunks) = &mut entry.chunks {
+                    for file in &mut chunks.files {
+                        file.path = file
+                            .path
+                            .strip_prefix(&prefix)
+                            .ok_or("Inconsistent chunk path.")?
+                            .into();
+                    }
+                }
                 entry.order = i + 1;
             }
             dir
         } else {
             stage.to_path_buf()
         };
-        let manifest =
-            Manifest { format: "storywriter-editable".into(), version: 1, files: entries };
+        let version = if entries.iter().any(|entry| entry.chunks.is_some()) { 2 } else { 1 };
+        let manifest = Manifest { format: "storywriter-editable".into(), version, files: entries };
         let inventory = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         stage_bodies(&dir, &manifest.files, &bodies[range.clone()], job)?;
         stage_file(&dir.join("manifest.json"), &inventory)?;
@@ -139,6 +209,7 @@ mod tests {
             target_path: "/export".into(),
             files: (1..=count)
                 .map(|i| Entry {
+                    chunks: None,
                     path: format!("manuscripts/{i}.md"),
                     kind: "manuscript".into(),
                     title: format!("Chapter {i}"),
@@ -164,6 +235,29 @@ mod tests {
         assert_eq!(plan(&mut review, &bodies, &job).unwrap(), [0..1, 1..2, 2..3]);
         assert!(review.warnings.iter().any(|warning| warning.contains("Chapter 2 exceeds")));
         assert_eq!(bodies[1].len(), MAX_FILE + 1);
+        let pieces = &review.files[1].chunks.as_ref().unwrap().files;
+        assert_eq!(pieces.iter().map(|f| f.bytes).collect::<Vec<_>>(), [MAX_FILE, 1]);
+        assert!(pieces.iter().all(|p| p.path.starts_with("Part 00002/")));
+    }
+
+    /// A multibyte scalar may span the nominal boundary. Cancellation must prevent
+    /// the first physical write, even when the inventory has already been prepared.
+    #[test]
+    fn chunk_boundaries_preserve_scalars_and_respect_cancellation() {
+        let mut review = inventory(1);
+        let job = Job::default();
+        let bodies = [format!("{}🌊", "x".repeat(MAX_FILE - 2))];
+        plan(&mut review, &bodies, &job).unwrap();
+        let entry = &review.files[0];
+        let pieces = &entry.chunks.as_ref().unwrap().files;
+        assert_eq!(pieces[0].bytes, MAX_FILE - 2);
+        assert_eq!(pieces[1].bytes, 4);
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("manuscripts")).unwrap();
+        job.stopped.store(true, std::sync::atomic::Ordering::Release);
+        let error = write_body(temp.path(), entry, &bodies[0], &job).unwrap_err();
+        assert!(error.contains("cancelled"));
+        assert!(!temp.path().join(&entry.path).exists());
     }
 
     /// A multipart root cannot accidentally yield a partial import. Each numbered folder
@@ -179,6 +273,7 @@ mod tests {
         let mut bodies = vec!["a".repeat(MAX_FILE), "b".repeat(MAX_FILE), "c".repeat(MAX_FILE)];
         let groups = plan(&mut review, &bodies, &job)?;
         assert_eq!(groups, [0..2, 2..3]);
+        assert!(review.files.iter().all(|entry| entry.chunks.is_none()));
         // Exercise the same layout without flushing 48 MiB to disk on each test run.
         bodies = vec!["# Text\r\n".into(), "Second 😀  ".into(), "Third\n".into()];
         write(&stage, &review.files, &bodies, &groups, &job)?;
@@ -187,6 +282,10 @@ mod tests {
                 intake::Request {
                     project_path: target.path.clone(),
                     project_id: target.id.to_string(),
+                    resolved_root: fs::canonicalize(&target.path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
                     source_paths: vec![path.to_string_lossy().into_owned()],
                     import_as: "manuscript".into(),
                     target_story_id: Some("story-main".into()),

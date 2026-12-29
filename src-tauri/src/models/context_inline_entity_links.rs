@@ -56,11 +56,25 @@ pub struct BindEntityLinkRequest {
     pub replace_link_id: Option<String>,
 }
 
+/// The renderer supplies the project identity and canonical path captured when opening.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkReviewOwner {
+    pub project_id: String,
+    pub resolved_root: String,
+}
+
+/// The bind acknowledgement needs only the committed owner, never a new project inventory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkOwner {
+    pub project_id: String,
+    pub root_path: String,
+}
+
 /// A link changes metadata only. The editor rebases its version without changing the draft.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoundEntityLinks {
     pub links: Vec<EntityLink>,
-    pub workspace: ProjectWorkspace,
+    pub workspace: LinkOwner,
     pub story_id: String,
     pub document_id: String,
     pub disk_version: String,

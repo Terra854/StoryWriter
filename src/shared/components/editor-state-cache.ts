@@ -2,7 +2,7 @@
 import { useEffect } from 'react';
 import { historyField } from '@codemirror/commands';
 import type { EditorState, EditorSelection } from '@codemirror/state';
-import { editorText } from './editor-text';
+import { manuscriptSource } from './manuscript-source';
 
 const maxClosed = 12;
 const maxSourceUnits = 2_000_000;
@@ -51,9 +51,9 @@ const liveHistoryKeys = new Set<string>();
 
 /** The single desktop workspace owns its open tabs even when a panel remounts the editor.
  * Defer pruning across effect cleanup so a render cannot briefly evict live undo. */
-export function useOpenEditorHistory(scope: string, tabs: readonly { id: string }[]) {
+export function useOpenEditorHistory(scope: string, tabs: readonly HistoryOwner[]) {
   useEffect(() => {
-    const keys = tabs.map((tab) => editorStateCacheKey(scope, tab.id));
+    const keys = tabs.map((tab) => editorStateCacheKey(undoScope(scope, tab), tab.id));
     keys.forEach((key) => liveHistoryKeys.add(key));
     pruneHistory(persistedHistorySnapshots, liveHistoryKeys);
     return () => {
@@ -61,6 +61,18 @@ export function useOpenEditorHistory(scope: string, tabs: readonly { id: string 
       window.queueMicrotask(() => pruneHistory(persistedHistorySnapshots, liveHistoryKeys));
     };
   }, [scope, tabs]);
+}
+
+/** A close/reopen or explicit reload supersedes every previous stack for that document. */
+interface HistoryOwner {
+  id: string;
+  undoLifetime?: number;
+  reloadEpoch?: number;
+}
+
+/** The document key is appended by the editor. The project scope includes UUID and physical root. */
+export function undoScope(projectScope: string, tab?: HistoryOwner | null) {
+  return JSON.stringify([projectScope, tab?.undoLifetime ?? 0, tab?.reloadEpoch ?? 0]);
 }
 
 /**
@@ -80,7 +92,7 @@ export function persistHistorySnapshot(cacheKey: string, state: EditorState) {
 
   persistedHistorySnapshots.delete(cacheKey);
   persistedHistorySnapshots.set(cacheKey, {
-    doc: editorText(state.doc),
+    doc: manuscriptSource(state),
     history: historyState,
     selection: state.selection,
   });
@@ -97,6 +109,6 @@ export function persistedHistorySnapshotFor(
   const snapshot = persistedHistorySnapshots.get(cacheKey);
   if (!snapshot) return null;
   persistedHistorySnapshots.delete(cacheKey);
-  if (snapshot.doc !== doc.replace(/\r\n?/g, '\n')) return null;
+  if (snapshot.doc !== doc) return null;
   return snapshot;
 }

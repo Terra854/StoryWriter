@@ -55,23 +55,66 @@ pub fn scan(source: &str, mut landmark: impl FnMut(&str, usize, usize, bool)) ->
     spans
 }
 
-/// A leading rule is a header only when followed by a key and a closing rule.
-fn header_end(source: &str) -> usize {
-    if !source.starts_with("---") {
-        return 0;
+/// Only a closed front-matter block may affect persisted scene ordinals. Publication can also
+/// distinguish an unclosed mapping from a leading divider followed by ordinary prose.
+pub(crate) enum OpeningHeader {
+    None,
+    Ambiguous,
+    Unclosed,
+    Closed(usize),
+}
+
+/// Ignore leading comments without normalizing bytes. Keep this grammar aligned with the editor.
+pub(crate) fn opening_header(source: &str) -> OpeningHeader {
+    let mut body = source.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    while let Some(comment) = body.strip_prefix("<!--") {
+        let Some((_, tail)) = comment.split_once("-->") else { return OpeningHeader::None };
+        body = tail.trim_start_matches([' ', '\t', '\r', '\n']);
     }
-    let mut lines = source.split_inclusive(['\r', '\n']).filter(|s| *s != "\n");
-    if lines.next().is_none_or(|s| s.trim_end() != "---")
-        || lines.next().is_none_or(|s| !s.contains(':'))
-    {
-        return 0;
+    let mut lines = body.split_inclusive(['\r', '\n']);
+    if lines.next().is_none_or(|line| line.trim_end() != "---") {
+        return OpeningHeader::None;
     }
-    for part in lines {
-        if part.trim_end() == "---" && part.starts_with("---") {
-            return part.as_ptr() as usize - source.as_ptr() as usize + part.len();
+    let mut mapping = false;
+    for line in lines {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') {
+            continue;
+        }
+        if !mapping {
+            // A time such as “At 8:30” does not establish a YAML key.
+            let key = text.split_once(':').map(|(key, _)| key.trim());
+            mapping = key.is_some_and(|k| {
+                !k.is_empty()
+                    && k.chars().any(char::is_alphabetic)
+                    && k.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            });
+            if !mapping {
+                return if key.is_some() || text.starts_with("- ") {
+                    OpeningHeader::Ambiguous
+                } else {
+                    OpeningHeader::None
+                };
+            }
+        } else if matches!(text, "---" | "...") {
+            return OpeningHeader::Closed(
+                line.as_ptr() as usize - source.as_ptr() as usize + line.len(),
+            );
         }
     }
-    0
+    if mapping {
+        OpeningHeader::Unclosed
+    } else {
+        OpeningHeader::None
+    }
+}
+
+/// Keep uncertain or incomplete prose editable until the author resolves it.
+fn header_end(source: &str) -> usize {
+    match opening_header(source) {
+        OpeningHeader::Closed(end) => end,
+        _ => 0,
+    }
 }
 
 /// Byte ranges are private to Rust. Every public editor coordinate uses raw UTF-16.

@@ -5,6 +5,9 @@
 import type { OpenDocumentTab, OpenDocumentTabInput } from './multiple-document-tabs.types';
 import type { ChapterVersionChange } from './rename-and-reorder-chapters.types';
 
+// The undo cache is process-local. A reopened owner may have identical bytes and IDs.
+let nextUndoLifetime = 0;
+
 /**
  * Performs the document Tab Id operation used by the Multiple document tabs workflow.
  */
@@ -34,6 +37,7 @@ export function createOpenDocumentTab(input: OpenDocumentTabInput): OpenDocument
 
   return {
     id,
+    undoLifetime: ++nextUndoLifetime,
     kind,
     storyId,
     documentId,
@@ -100,15 +104,24 @@ export function updateOpenDocumentTab(
     if (tab.id !== tabId) return tab;
     const next = { ...tab, ...patch };
     const changed = next.title !== tab.title || next.content !== tab.content;
+    // History distinguishes manual retyping. Content guards coalesced edits at equal depth.
+    const dirty =
+      next.title !== next.savedTitle ||
+      next.content !== next.savedContent ||
+      next.historyUndoDepth !== next.savedUndoDepth;
     return {
       ...next,
+      ...(!dirty && next.recoveryDisk
+        ? {
+            ...next.recoveryDisk,
+            recoveryDisk: undefined,
+            mergeAncestor: undefined,
+            baselineVersion: undefined,
+          }
+        : {}),
       generation: tab.generation + (changed ? 1 : 0),
       revisionGeneration: patch.revisionSource ? tab.generation + 1 : tab.revisionGeneration,
-      // History distinguishes manual retyping. Content guards coalesced edits at equal depth.
-      dirty:
-        next.title !== next.savedTitle ||
-        next.content !== next.savedContent ||
-        next.historyUndoDepth !== next.savedUndoDepth,
+      dirty,
     };
   });
 }
@@ -221,6 +234,8 @@ export function markOpenDocumentTabSaved(
       entityLinks: saved.entityLinks ?? tab.entityLinks,
       diskVersion: savedTab.diskVersion,
       baselineVersion: undefined,
+      mergeAncestor: undefined,
+      recoveryDisk: undefined,
       metadataVersion: savedTab.metadataVersion,
       factsVersion: savedTab.factsVersion,
       dirty,
@@ -318,13 +333,27 @@ export function acknowledgeWorldMemory(
     return tab;
   const next = createOpenDocumentTab(saved);
   const retain = tab.dirty || tab.saving || tab.pendingClose;
-  if (!retain) return markOpenDocumentTabSaved([tab], saved, tab)[0];
+  if (!retain) {
+    const accepted = markOpenDocumentTabSaved([tab], saved, tab)[0];
+    // A complete revision can replace the document outside CodeMirror. Keep pin and
+    // fact-only changes on the current stack, but never map old undo through new prose.
+    return tab.content === next.content
+      ? accepted
+      : {
+          ...accepted,
+          reloadEpoch: (tab.reloadEpoch ?? 0) + 1,
+          historyUndoDepth: 0,
+          savedUndoDepth: 0,
+        };
+  }
   return {
     ...tab,
     savedTitle: next.title,
     savedContent: next.content,
     diskVersion: next.diskVersion,
     baselineVersion: undefined,
+    mergeAncestor: undefined,
+    recoveryDisk: undefined,
     metadataVersion: next.metadataVersion,
     factsVersion: next.factsVersion,
     dirty: tab.dirty || tab.title !== next.title || tab.content !== next.content,

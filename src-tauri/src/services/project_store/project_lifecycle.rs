@@ -268,7 +268,7 @@ fn linked_entries(
 }
 
 /// A caller holding a shared read or exclusive write lock must never acquire it recursively.
-fn read_document_locked(
+pub(crate) fn read_document_locked(
     root: &Path,
     story_id: &str,
     document_id: &str,
@@ -720,7 +720,11 @@ pub(crate) fn save_document_bound(
         &previous_content,
         content,
     );
-    let owned = serde_json::to_value(&metadata).map_err(|e| e.to_string())?;
+    let mut owned = serde_json::to_value(&metadata).map_err(|e| e.to_string())?;
+    owned["entity_links"] = crate::services::context::inline_entity_links::patched_links(
+        &retained,
+        &metadata.entity_links,
+    )?;
     let fields = retained.as_object_mut().ok_or("Expected chapter metadata object.")?;
     fields.extend(owned.as_object().ok_or("Invalid chapter metadata.")?.clone());
     let updated =

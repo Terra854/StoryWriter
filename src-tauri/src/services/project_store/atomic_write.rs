@@ -10,7 +10,7 @@ use uuid::Uuid;
 mod reconciliation;
 #[cfg(test)]
 mod tests;
-pub use reconciliation::{read_consistent, verify_project};
+pub use reconciliation::{read_consistent, read_consistent_bound, verify_project};
 
 /// A unique sibling keeps concurrent writes from sharing or truncating one temporary file.
 pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> Result<(), String> {
@@ -205,7 +205,8 @@ fn conflict() -> String {
 struct Change {
     relative: PathBuf,
     before: Option<String>,
-    after: String,
+    /// Only a bound restore of a previously absent world facts file can remove a file.
+    after: Option<String>,
     /// New journals bind the whole ordered set on its first row. Legacy arrays omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<String>,
@@ -235,6 +236,25 @@ impl<'a> SaveTransaction<'a> {
         expected_id: &str,
         expected_root: &Path,
     ) -> Result<Self, String> {
+        Self::open_locked(root, expected_id, expected_root, true)
+    }
+
+    /// A reviewed action must never replay unrelated writes before checking its snapshot.
+    pub fn begin_review(
+        root: &'a Path,
+        expected_id: &str,
+        expected_root: &Path,
+    ) -> Result<Self, String> {
+        Self::open_locked(root, expected_id, expected_root, false)
+    }
+
+    /// Check the opened owner on both sides of the lock, including blocked writers.
+    fn open_locked(
+        root: &'a Path,
+        expected_id: &str,
+        expected_root: &Path,
+        recover: bool,
+    ) -> Result<Self, String> {
         verify_project(root, expected_id, expected_root)?;
         let history = root.join("revisions");
         fs::create_dir_all(&history).map_err(|e| e.to_string())?;
@@ -262,6 +282,14 @@ impl<'a> SaveTransaction<'a> {
             changes: vec![],
             prepared: false,
         };
+        if !recover {
+            if tx.journal().try_exists().map_err(|e| e.to_string())?
+                || root.join("trash/pending.json").try_exists().map_err(|e| e.to_string())?
+            {
+                return Err("save_conflict: Reopen the project to recover pending changes, then review again.".into());
+            }
+            return Ok(tx);
+        }
         if let Some(record) = read_optional(&tx.journal())? {
             tx.changes = serde_json::from_str(&record).map_err(|_| {
                 "Unreadable save journal. Preserve the project and restore from a verified copy."
@@ -322,6 +350,43 @@ impl<'a> SaveTransaction<'a> {
         before: Option<String>,
         after: String,
     ) -> Result<(), String> {
+        self.stage_change(path, before, Some(after))
+    }
+
+    /// Restore an explicitly absent facts companion. Empty files have different version hashes.
+    pub fn remove_facts(&mut self, path: &Path, before: String) -> Result<(), String> {
+        if !self.facts_target(path) {
+            return Err(conflict());
+        }
+        self.stage_change(path, Some(before), None)
+    }
+
+    /// Keep the absence of a companion in the reviewed set across interrupted writes.
+    /// This row is always a no-op or a conflict, never permission to delete a new file.
+    pub fn expect_absent_facts(&mut self, path: &Path) -> Result<(), String> {
+        if !self.facts_target(path) {
+            return Err(conflict());
+        }
+        self.stage_change(path, None, None)
+    }
+
+    /// Exclude every mandatory project file from both new removals and journal replay.
+    fn facts_target(&self, path: &Path) -> bool {
+        path.parent().is_some_and(|parent| parent == self.root.join("world/entries"))
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".facts.jsonl"))
+                .is_some_and(|id| !id.is_empty())
+    }
+
+    /// A transaction may target a file at most once, including optional removals.
+    fn stage_change(
+        &mut self,
+        path: &Path,
+        before: Option<String>,
+        after: Option<String>,
+    ) -> Result<(), String> {
         let relative = path.strip_prefix(self.root).map_err(|_| "Invalid save path.")?.to_owned();
         self.target(&relative)?;
         if self.prepared || self.changes.iter().any(|entry| entry.relative == relative) {
@@ -341,9 +406,8 @@ impl<'a> SaveTransaction<'a> {
                 return Err(conflict());
             }
         }
+        self.changes[0].binding = Some(self.fingerprint()?);
         self.validate_journal()?;
-        let binding = self.fingerprint()?;
-        self.changes[0].binding = Some(binding);
         let bytes = serde_json::to_vec(&self.changes).map_err(|e| e.to_string())?;
         publish_guarded(&self.journal(), &bytes, true, || self.check_owner())?;
         self.prepared = true;
@@ -368,8 +432,7 @@ impl<'a> SaveTransaction<'a> {
         self.check_journal()?;
         for entry in &self.changes {
             let current = read_optional(&self.target(&entry.relative)?)?;
-            if current != entry.before && (self.prepared || current.as_ref() != Some(&entry.after))
-            {
+            if current != entry.before && (self.prepared || current != entry.after) {
                 return self.reject_conflict(false);
             }
         }
@@ -377,26 +440,33 @@ impl<'a> SaveTransaction<'a> {
         for entry in &self.changes {
             let path = self.target(&entry.relative)?;
             let current = read_optional(&path)?;
-            if current.as_ref() == Some(&entry.after) && (!self.prepared || current == entry.before)
-            {
+            if current == entry.after && (!self.prepared || current == entry.before) {
                 continue;
             }
             // Repeat the check immediately before replace. External writers may ignore our lock.
             if current != entry.before {
                 return self.reject_conflict(published);
             }
-            publish_guarded(&path, entry.after.as_bytes(), entry.before.is_none(), || {
+            let verify = || {
                 self.check_owner()?;
                 if read_optional(&self.target(&entry.relative)?)? != entry.before {
                     return self.reject_conflict(published);
                 }
                 Ok(())
-            })?;
+            };
+            if let Some(bytes) = &entry.after {
+                publish_guarded(&path, bytes.as_bytes(), entry.before.is_none(), verify)?;
+            } else {
+                self.check_journal()?;
+                verify()?;
+                fs::remove_file(&path)
+                    .map_err(|e| format!("Could not restore absent facts: {e}"))?;
+            }
             published = true;
         }
         self.check_owner()?;
         for entry in &self.changes {
-            if read_optional(&self.target(&entry.relative)?)?.as_ref() != Some(&entry.after) {
+            if read_optional(&self.target(&entry.relative)?)? != entry.after {
                 return Err(conflict());
             }
         }

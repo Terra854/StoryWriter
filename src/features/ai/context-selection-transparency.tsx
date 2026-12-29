@@ -411,6 +411,87 @@ export function AiOperationReview({
                 if (draft) session.refresh(id, { ...scope, temporal: draft });
               }}
             />
+            {preview.selection && (
+              <section className="model-profile-form-section">
+                <h3>Selection and surrounding text</h3>
+                <label className="field">
+                  Surrounding text
+                  <select
+                    value={scope.selection_context ?? 'scene'}
+                    disabled={!!draft}
+                    onChange={(event) =>
+                      session.refresh(id, {
+                        ...scope,
+                        selection_context: event.target.value as AiScope['selection_context'],
+                      })
+                    }
+                  >
+                    <option value="scene">Within the selected scene</option>
+                    <option value="selection">Selection only</option>
+                    <option value="nearby">Nearby text across scene breaks</option>
+                  </select>
+                </label>
+                <p>Selected text</p>
+                <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {preview.selection.selected}
+                </pre>
+                <p>
+                  Surrounding excerpt · {preview.selection.before_bytes} bytes before ·{' '}
+                  {preview.selection.after_bytes} bytes after
+                </p>
+                <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {preview.selection.excerpt}
+                </pre>
+              </section>
+            )}
+            {scope.temporal.mode === 'scene' && (
+              <div className="scene-policy-notice">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={!!scope.strict_scene}
+                    disabled={!!draft}
+                    onChange={(event) =>
+                      session.refresh(id, {
+                        ...scope,
+                        strict_scene: event.target.checked,
+                        allow_full_target: false,
+                      })
+                    }
+                  />
+                  Strict scene filtering
+                </label>
+                <p>
+                  {scope.strict_scene
+                    ? 'Supporting notes and unsaved prose are withheld. Every scene in a supporting chapter must be dated by the cutoff and match the chosen viewpoint.'
+                    : 'Supporting chapters and notes can include undated or future events.'}
+                </p>
+                {preview.active_text != null && (
+                  <details>
+                    <summary>Review full current document</summary>
+                    <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                      {preview.active_text}
+                    </pre>
+                  </details>
+                )}
+                {preview.target_warning && (
+                  <>
+                    <p>{preview.target_warning}.</p>
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={!!scope.allow_full_target}
+                        disabled={!!draft}
+                        onChange={(event) =>
+                          session.refresh(id, { ...scope, allow_full_target: event.target.checked })
+                        }
+                      />
+                      Allow the full current document for this request
+                    </label>
+                  </>
+                )}
+              </div>
+            )}
             {scope.temporal.mode === 'scene' && review.targetStoryId !== 'world-entry' && (
               <div className="scene-policy-notice">
                 <p>

@@ -2,11 +2,11 @@
 use crate::models::{
     context_inline_entity_links::{
         BindEntityLinkRequest, BoundEntityLinks, CreateEntityLinkRequest, EntityLinksResponse,
-        ListEntityLinksRequest, RemoveEntityLinkRequest,
+        LinkOwner, LinkReviewOwner, ListEntityLinksRequest, RemoveEntityLinkRequest,
     },
     entity_link::EntityLink,
     manuscript_document::ManuscriptDocument,
-    story_memory::{check_anchor, make_anchor, EvidenceAnchor, SourceKey},
+    story_memory::{make_anchor, EvidenceAnchor, SourceKey},
     world_entry::WorldEntry,
 };
 use crate::services::{
@@ -18,6 +18,47 @@ use crate::services::{
     world_store::create_world_entries::read_world_entries,
 };
 use std::{fs, path::Path};
+
+/// Overlay only owned fields. Preserve extension data on the link, anchor, and source.
+pub(crate) fn patch_link(
+    original: &serde_json::Value,
+    link: &EntityLink,
+) -> Result<serde_json::Value, String> {
+    /// Object fields may contain authoring-tool metadata at any depth.
+    fn overlay(target: &mut serde_json::Value, value: serde_json::Value) {
+        if let (Some(fields), Some(changes)) = (target.as_object_mut(), value.as_object()) {
+            for (key, next) in changes {
+                overlay(fields.entry(key).or_insert(serde_json::Value::Null), next.clone());
+            }
+        } else {
+            *target = value;
+        }
+    }
+    let mut updated = original.clone();
+    overlay(&mut updated, serde_json::to_value(link).map_err(|_| "Invalid link.")?);
+    Ok(updated)
+}
+
+/// Match by persisted identity, not list order, when the author rebinds or removes a name.
+pub(crate) fn patched_links(
+    raw: &serde_json::Value,
+    links: &[EntityLink],
+) -> Result<serde_json::Value, String> {
+    let mut originals = std::collections::HashMap::new();
+    for row in raw["entity_links"].as_array().into_iter().flatten().rev() {
+        if let Some(id) = row["id"].as_str() {
+            originals.entry(id).or_insert_with(Vec::new).push(row);
+        }
+    }
+    links
+        .iter()
+        .map(|link| {
+            let raw = originals.get_mut(link.id.as_str()).and_then(Vec::pop);
+            patch_link(raw.unwrap_or(&serde_json::Value::Null), link)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(serde_json::Value::Array)
+}
 
 /// Anchor identity is independent of position in the sidebar or the document's current title.
 fn identity(project: &str, document: &ManuscriptDocument) -> SourceKey {
@@ -51,47 +92,8 @@ fn legacy_anchor(
     make_anchor(source.clone(), "body", title, None, original, start, end)
 }
 
-/// Work on a projection or the metadata already being saved. On failure, retain the last
-/// valid quote and neighborhood for manual review or recovery after a restore.
-pub(crate) fn resolve_links(
-    document: &mut ManuscriptDocument,
-    project: &str,
-    previous: &str,
-    current: &str,
-    entries: &[WorldEntry],
-) {
-    let source = identity(project, document);
-    for link in &mut document.entity_links {
-        let anchor =
-            link.anchor.clone().or_else(|| legacy_anchor(link, &source, &document.title, previous));
-        let Some(anchor) = anchor.filter(|a| {
-            a.source == source
-                && a.field == "body"
-                && a.quote == link.text
-                && link.document_id == document.id
-        }) else {
-            link.status = "unresolved".into();
-            continue;
-        };
-        link.anchor = Some(anchor.clone());
-        match check_anchor(&anchor, current) {
-            Ok(mut valid) => {
-                valid.title = document.title.clone();
-                link.range_start = valid.start;
-                link.range_end = valid.end;
-                link.anchor = Some(valid);
-                link.status =
-                    if entries.iter().any(|e| e.id == link.entry_id && e.project_id == project) {
-                        "verified"
-                    } else {
-                        "missing"
-                    }
-                    .into();
-            }
-            Err(code) => link.status = code,
-        }
-    }
-}
+mod resolution;
+pub(crate) use resolution::resolve_links;
 
 /// Recheck persisted choices against the supplied editor text, including an intentionally
 /// empty draft. Scope has already filtered the world entry set before this call.
@@ -129,18 +131,58 @@ pub fn list_entity_links(request: ListEntityLinksRequest) -> Result<EntityLinksR
 
 /// The interactive command always requires a nonblank exact quote and a saved disk version.
 pub fn bind_entity_link(request: BindEntityLinkRequest) -> Result<BoundEntityLinks, String> {
+    let owner = local_owner(Path::new(&request.link.project_path))?;
+    bind_reviewed(request, &owner)
+}
+
+/// Legacy native callers have no UI session. Desktop commands always pass their opened owner.
+fn local_owner(root: &Path) -> Result<LinkReviewOwner, String> {
+    Ok(LinkReviewOwner {
+        project_id: read_manifest(root)?.id,
+        resolved_root: fs::canonicalize(root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned(),
+    })
+}
+
+/// Validate an interactive choice against the project that supplied the reviewed text.
+pub(crate) fn bind_reviewed(
+    request: BindEntityLinkRequest,
+    owner: &LinkReviewOwner,
+) -> Result<BoundEntityLinks, String> {
     if request.expected_disk_version.is_empty()
         || request.link.text.as_deref().is_none_or(|text| text.trim().is_empty())
     {
         return Err("Save the document and select the exact text before linking.".into());
     }
-    create(request.link, Some(&request.expected_disk_version), request.replace_link_id.as_deref())
+    create(
+        request.link,
+        Some(&request.expected_disk_version),
+        request.replace_link_id.as_deref(),
+        owner,
+    )
 }
 
 /// Legacy callers can omit the quote. The command derives it from the current locked file.
 pub fn create_entity_link(request: CreateEntityLinkRequest) -> Result<EntityLinksResponse, String> {
-    let result = create(request, None, None)?;
-    Ok(EntityLinksResponse { links: result.links, workspace: result.workspace })
+    let workspace = project_lifecycle::read_workspace(Path::new(&request.project_path))?;
+    let result = create_reviewed(
+        request,
+        &LinkReviewOwner {
+            project_id: workspace.project_id.clone(),
+            resolved_root: workspace.resolved_root.clone(),
+        },
+    )?;
+    Ok(legacy_response(workspace, result))
+}
+
+/// The older command still requires a matching open project before using its offset.
+pub(crate) fn create_reviewed(
+    request: CreateEntityLinkRequest,
+    owner: &LinkReviewOwner,
+) -> Result<BoundEntityLinks, String> {
+    create(request, None, None, owner)
 }
 
 /// Preserve all other bindings. Overlapping partial targets require an explicit removal first.
@@ -148,10 +190,12 @@ fn create(
     request: CreateEntityLinkRequest,
     expected: Option<&str>,
     replace_id: Option<&str>,
+    owner: &LinkReviewOwner,
 ) -> Result<BoundEntityLinks, String> {
     let root = Path::new(&request.project_path);
     update(
         root,
+        owner,
         &request.story_id,
         &request.document_id,
         expected,
@@ -194,6 +238,7 @@ fn create(
                 if old.range_start == anchor.start
                     && old.range_end == anchor.end
                     && old.text == anchor.quote
+                    && replace_id.is_none()
                 {
                     existing_id = Some(old.id.clone());
                 } else if old.status == "verified"
@@ -203,12 +248,8 @@ fn create(
                     return Err("Remove the overlapping link first.".into());
                 }
             }
-            document.entity_links.retain(|old| {
-                Some(old.id.as_str()) != replace_id
-                    && !(old.range_start == anchor.start
-                        && old.range_end == anchor.end
-                        && old.text == anchor.quote)
-            });
+            // A stale range on a different unresolved binding is not consent to delete it.
+            document.entity_links.retain(|old| existing_id.as_ref() != Some(&old.id));
             document.entity_links.push(EntityLink {
                 id: existing_id.unwrap_or_else(|| format!("link_{}", uuid::Uuid::new_v4())),
                 document_id: document.id.clone(),
@@ -227,8 +268,25 @@ fn create(
 
 /// Remove only the chosen binding. Concurrent unrelated changes remain in the original metadata.
 pub fn remove_entity_link(request: RemoveEntityLinkRequest) -> Result<EntityLinksResponse, String> {
-    let result = update(
+    let workspace = project_lifecycle::read_workspace(Path::new(&request.project_path))?;
+    let result = remove_reviewed(
+        request,
+        &LinkReviewOwner {
+            project_id: workspace.project_id.clone(),
+            resolved_root: workspace.resolved_root.clone(),
+        },
+    )?;
+    Ok(legacy_response(workspace, result))
+}
+
+/// Never remove a link from a replacement project reached through the same path.
+pub(crate) fn remove_reviewed(
+    request: RemoveEntityLinkRequest,
+    owner: &LinkReviewOwner,
+) -> Result<BoundEntityLinks, String> {
+    update(
         Path::new(&request.project_path),
+        owner,
         &request.story_id,
         &request.document_id,
         None,
@@ -236,20 +294,37 @@ pub fn remove_entity_link(request: RemoveEntityLinkRequest) -> Result<EntityLink
             doc.entity_links.retain(|link| link.id != request.link_id);
             Ok(())
         },
-    )?;
-    Ok(EntityLinksResponse { links: result.links, workspace: result.workspace })
+    )
+}
+
+/// Legacy commands still return a workspace. Acquire it before writing so a damaged
+/// sibling cannot turn a committed operation into a reported failure.
+fn legacy_response(
+    mut workspace: crate::models::project_workspace::ProjectWorkspace,
+    result: BoundEntityLinks,
+) -> EntityLinksResponse {
+    if let Some(doc) = workspace
+        .documents
+        .iter_mut()
+        .find(|d| d.id == result.document_id && d.story_id == result.story_id)
+    {
+        doc.entity_links.clone_from(&result.links);
+    }
+    EntityLinksResponse { links: result.links, workspace }
 }
 
 /// Link changes participate in normal editor recovery. Stage the unchanged body as a read
 /// dependency, so an external edit between validation and publication also causes conflict.
 fn update(
     root: &Path,
+    owner: &LinkReviewOwner,
     story: &str,
     id: &str,
     expected: Option<&str>,
     change: impl FnOnce(&mut ManuscriptDocument, &str, &str, &[WorldEntry]) -> Result<(), String>,
 ) -> Result<BoundEntityLinks, String> {
-    let mut tx = SaveTransaction::begin(root)?;
+    let mut tx =
+        SaveTransaction::begin_review(root, &owner.project_id, Path::new(&owner.resolved_root))?;
     let path = manuscript_metadata_path(root, story, id)?;
     let raw = fs::read_to_string(&path).map_err(|_| "Missing manuscript metadata.")?;
     let mut document: ManuscriptDocument =
@@ -273,8 +348,7 @@ fn update(
     // Change only the link list, preserving fields introduced by other editors or extensions.
     let mut fields: serde_json::Value =
         serde_json::from_str(&raw).map_err(|_| "Invalid manuscript metadata.")?;
-    fields["entity_links"] =
-        serde_json::to_value(&document.entity_links).map_err(|_| "Invalid links.")?;
+    fields["entity_links"] = patched_links(&fields, &document.entity_links)?;
     let updated = format!(
         "{}\n",
         serde_json::to_string_pretty(&fields).map_err(|_| "Invalid manuscript metadata.")?
@@ -285,7 +359,10 @@ fn update(
     tx.commit()?;
     Ok(BoundEntityLinks {
         links: document.entity_links,
-        workspace: project_lifecycle::read_workspace(root)?,
+        workspace: LinkOwner {
+            project_id: project,
+            root_path: root.to_string_lossy().into_owned(),
+        },
         story_id: story.into(),
         document_id: id.into(),
         disk_version: version,

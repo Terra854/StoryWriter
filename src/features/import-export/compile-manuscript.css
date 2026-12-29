@@ -320,6 +320,16 @@
   border-radius: 5px;
   user-select: text;
 }
+.compile-proof .compile-heading {
+  font-weight: 700;
+  font-size: 1.1em;
+}
+.compile-proof .compile-heading[data-level='1'] {
+  font-size: 1.5em;
+}
+.compile-proof .compile-heading[data-level='2'] {
+  font-size: 1.25em;
+}
 .compile-drafts,
 .compile-error {
   padding: 9px 18px;

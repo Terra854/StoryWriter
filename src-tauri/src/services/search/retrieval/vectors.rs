@@ -3,7 +3,7 @@ use super::RankedSource;
 use crate::models::search_result::SearchCoverage;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -33,27 +33,38 @@ pub(super) fn namespace(source: &RankedSource) -> Option<Sha256> {
     )
 }
 
-/// Immutable vectors can be scored after dropping the lock. FIFO keeps eviction
-/// constant-time and bounds the queue even when many requests reuse a hot passage.
+/// Evict a permutation of the current slots, one step per miss. An ordered scan
+/// just above capacity must not evict exactly the next passage on every lookup.
+/// Slots before `cursor` have already been replaced in this sweep.
 #[derive(Default)]
 struct Store {
-    order: VecDeque<Key>,
+    slots: Vec<Key>,
+    cursor: usize,
     rows: HashMap<Key, Arc<[f32]>>,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
 
 impl Store {
-    /// Concurrent misses may compute the same embedding. Never queue duplicate slots.
+    /// A lazy Fisher-Yates step uses the already mixed passage digest. No random
+    /// state or per-request inventory is retained. Every old slot is replaceable
+    /// in one full sweep, even after the author switches to another project.
     fn put(&mut self, key: Key, vector: Arc<[f32]>) {
-        if self.rows.insert(key, vector).is_none() {
-            self.order.push_back(key);
-            if self.order.len() > CAPACITY {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.rows.remove(&oldest);
-                }
-            }
+        if let Some(existing) = self.rows.get_mut(&key) {
+            *existing = vector;
+            return;
         }
+        if self.slots.len() < CAPACITY {
+            self.slots.push(key);
+        } else {
+            let hash = u32::from_le_bytes([key[0], key[1], key[2], key[3]]) as usize;
+            let victim = self.cursor + hash % (CAPACITY - self.cursor);
+            self.slots.swap(self.cursor, victim);
+            self.rows.remove(&self.slots[self.cursor]);
+            self.slots[self.cursor] = key;
+            self.cursor = (self.cursor + 1) % CAPACITY;
+        }
+        self.rows.insert(key, vector);
     }
 }
 
@@ -135,7 +146,38 @@ mod tests {
             store.put(key, vec![1.0].into());
         }
         assert_eq!(store.rows.len(), CAPACITY);
-        assert_eq!(store.order.len(), CAPACITY);
-        assert!(!store.rows.contains_key(&Key::from(Sha256::digest(0usize.to_le_bytes()))));
+        assert_eq!(store.slots.len(), CAPACITY);
+        assert_eq!(store.cursor, 1);
+        assert!(store.slots.iter().all(|key| store.rows.contains_key(key)));
+    }
+
+    /// Reproduce repeated forward and backward requests over an unchanged ordered corpus.
+    /// A local store avoids evicting entries in unrelated parallel integration tests.
+    #[test]
+    fn repeated_scans_above_capacity_keep_saved_vectors() {
+        for count in [CAPACITY - 1, CAPACITY, CAPACITY + 1, 20_001] {
+            let keys: Vec<_> =
+                (0..count).map(|i| Key::from(Sha256::digest(i.to_le_bytes()))).collect();
+            let mut store = Store::default();
+            for page in [1, 2, 1, 2, 3].into_iter().enumerate() {
+                let mut hits = 0;
+                for &key in &keys {
+                    if store.rows.contains_key(&key) {
+                        hits += 1;
+                    } else {
+                        store.put(key, vec![1.0].into());
+                    }
+                }
+                assert_eq!(store.rows.len(), count.min(CAPACITY));
+                if page.0 > 0 {
+                    let minimum = match count {
+                        n if n <= CAPACITY => count,
+                        n if n == CAPACITY + 1 => CAPACITY - 20,
+                        _ => CAPACITY * 2 / 3,
+                    };
+                    assert!(hits >= minimum, "{count} passages, page {page:?}, {hits} hits");
+                }
+            }
+        }
     }
 }

@@ -35,8 +35,11 @@ fn fragment(index: usize, section: &Section, job: &Job) -> Result<String, String
     }
     for block in &section.blocks {
         job.check()?;
-        let tag =
-            if block.heading == 0 { "p".to_string() } else { format!("h{}", block.heading.min(6)) };
+        let tag = if block.heading == 0 {
+            "p".to_string()
+        } else {
+            format!("h{}", section.heading_level(block))
+        };
         write!(body, "<{tag}>").unwrap();
         for run in &block.runs {
             if run.bold {
@@ -45,7 +48,19 @@ fn fragment(index: usize, section: &Section, job: &Job) -> Result<String, String
             if run.italic {
                 body.push_str("<em>");
             }
+            if run.strike {
+                body.push_str("<s>");
+            }
+            if run.code {
+                body.push_str("<code>");
+            }
             body.push_str(&escape(&run.text).replace('\n', "<br/>"));
+            if run.code {
+                body.push_str("</code>");
+            }
+            if run.strike {
+                body.push_str("</s>");
+            }
             if run.italic {
                 body.push_str("</em>");
             }

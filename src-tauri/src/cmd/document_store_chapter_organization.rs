@@ -22,21 +22,52 @@ pub fn reorder_chapters(
 pub mod ipc {
     use super::*;
     use crate::models::document_store_chapter_organization::{ChapterGuard, CheckedChange};
-    use crate::services::document_store::chapter_organization::{rename_checked, reorder_checked};
+    use crate::services::document_store::chapter_organization::{rename_bound, reorder_bound};
+    use crate::services::project_store::{
+        atomic_write::SaveTransaction, project_lifecycle::read_document_locked,
+    };
+    use std::path::{Path, PathBuf};
+
+    /// Closed chapters need a snapshot too. Never trigger unbound journal recovery
+    /// while collecting baselines for a rename or permutation from an older window.
+    #[tauri::command]
+    pub async fn chapter_review_version(
+        path: String,
+        project_id: String,
+        resolved_root: PathBuf,
+        story_id: String,
+        document_id: String,
+    ) -> Result<String, String> {
+        crate::cmd::project::project_io(move || {
+            let root = Path::new(&path);
+            let _lock = SaveTransaction::begin_review(root, &project_id, &resolved_root)?;
+            let doc = read_document_locked(root, &story_id, &document_id)?;
+            if doc.story_id != story_id || doc.document_id != document_id {
+                return Err("Unexpected chapter identity.".into());
+            }
+            doc.disk_version.ok_or_else(|| "Reopen the chapter to check its version.".into())
+        })
+        .await
+    }
+
     /// Require a version for the chapter even if its editor tab is closed.
     #[tauri::command]
     pub fn rename_chapter(
         request: RenameChapterRequest,
         guards: Vec<ChapterGuard>,
+        project_id: String,
+        resolved_root: PathBuf,
     ) -> Result<CheckedChange<RenameChapterResponse>, String> {
-        rename_checked(request, guards)
+        rename_bound(request, guards, &project_id, &resolved_root)
     }
     /// Check every affected owner before changing the first row.
     #[tauri::command]
     pub fn reorder_chapters(
         request: ReorderChaptersRequest,
         guards: Vec<ChapterGuard>,
+        project_id: String,
+        resolved_root: PathBuf,
     ) -> Result<CheckedChange<ReorderChaptersResponse>, String> {
-        reorder_checked(request, guards)
+        reorder_bound(request, guards, &project_id, &resolved_root)
     }
 }

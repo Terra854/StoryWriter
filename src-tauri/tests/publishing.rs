@@ -218,3 +218,198 @@ fn word_count_ignores_dividers_and_private_headers() {
         compiler::discard(&copy.token);
     }
 }
+
+/// Inspect every archive part and selectable PDF text independently of the text proof.
+/// lopdf's CMap reader does not support Krilla's WMode/CMapVersion metadata lines.
+fn published_text(path: &str, format: &str) -> String {
+    use std::io::Read;
+    if matches!(format, "docx" | "epub") {
+        let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut result = String::new();
+        for index in 0..archive.len() {
+            archive.by_index(index).unwrap().read_to_string(&mut result).unwrap();
+        }
+        return result;
+    }
+    if format != "pdf" {
+        return fs::read_to_string(path).unwrap();
+    }
+    let mut pdf = lopdf::Document::load(path).unwrap();
+    for object in pdf.objects.values_mut() {
+        if let Ok(stream) = object.as_stream_mut() {
+            let bytes = stream.get_plain_content().unwrap();
+            if bytes.starts_with(b"%!PS-Adobe-3.0 Resource-CMap") {
+                let cmap = String::from_utf8(bytes)
+                    .unwrap()
+                    .replace("/CMapVersion 1 def\n", "")
+                    .replace("/WMode 0 def\n", "");
+                stream.set_plain_content(cmap.into_bytes());
+            }
+        }
+    }
+    pdf.extract_text(&pdf.get_pages().into_keys().collect::<Vec<_>>()).unwrap()
+}
+
+/// No private path suffix, hidden title, reference key or opening field may reach any adapter.
+#[test]
+fn reading_copies_remove_local_references_across_markup_and_scene_boundaries() {
+    let (dir, mut req) = fixture();
+    let root = Path::new(req["project_path"].as_str().unwrap());
+    let source = concat!(
+        "\u{feff}<!-- intro -->\r\n---\n# header\rsecret: PRIVATE_HEADER\r\n...\n",
+        "See [map][PRIVATE_KEY] or [public site](https://example.org/home/label).\n\n",
+        r#"See \\desk\writers\PRIVATE_UNC\draft.docx"#,
+        "\n\n",
+        r#"Read C:\Users\Adele Smith\PRIVATE_NAME\book.txt today."#,
+        "\n\n",
+        r#""C:\Work in progress\PRIVATE_QUOTED\manuscript" then continue."#,
+        "\n\n",
+        r#"Open (C:\Program Files (x86)\PRIVATE_PAREN\book.txt) after lunch."#,
+        "\n\n",
+        r#"From 'C:\O'Brien\PRIVATE_QUOTE\notes.docx' earlier."#,
+        "\n\n",
+        r#"Send C:\Drafts\Book.v2 PRIVATE_SUFFIX.docx tomorrow."#,
+        "\n\n",
+        "See <file:///PRIVATE_URI/draft.md>.\n\n---\n\n",
+        "[PRIVATE_KEY]: file:///PRIVATE_TARGET/map.pdf\n\nClosing."
+    );
+    projects::save_document_with_title_without_revision(
+        root,
+        "story-main",
+        "chapter-1",
+        source,
+        None,
+    )
+    .unwrap();
+    let chapter = Chapter::load(root, "story-main", "chapter-1").unwrap();
+    req["profile"]["title"] = json!("[Harbor](file:///PRIVATE/name.md) <!--PRIVATE_TITLE-->");
+    for format in ["md", "txt", "epub", "docx", "pdf"] {
+        req["format"] = json!(format);
+        let copy = review(&req).unwrap();
+        assert_eq!(copy.public_title, "Harbor");
+        assert!(!copy.preview.contains("PRIVATE"), "{}", copy.preview);
+        assert!(copy.warnings.iter().any(|s| s.contains("local file path")));
+        assert!(!copy.warnings.iter().any(|s| s.contains("no definition")));
+        let path = publish(&req, &copy.token, dir.path(), &format!("book.{format}")).unwrap().path;
+        let text = published_text(&path, format);
+        assert!(!text.contains("PRIVATE"), "{format}: {text}");
+        for word in
+            ["map", "public", "today", "continue", "lunch", "earlier", "tomorrow", "Closing"]
+        {
+            assert!(text.contains(word), "{format} missing {word}: {text}");
+        }
+    }
+    req["format"] = json!("txt");
+    for index in 0..=1 {
+        req["chapters"] = json!([{"id":"chapter-1","version":chapter.version(),"scenes":[index]}]);
+        let copy = review(&req).unwrap();
+        assert_eq!(copy.preview.contains("map"), index == 0);
+        assert_eq!(copy.preview.contains("Closing"), index == 1);
+        assert!(!copy.preview.contains("PRIVATE"));
+        assert!(!copy.warnings.iter().any(|s| s.contains("no definition")));
+        compiler::discard(&copy.token);
+    }
+}
+
+/// Ambiguous prose stays visible with an explicit warning. Unknown reference keys stay private.
+#[test]
+fn opening_clock_time_and_unresolved_link_get_reviewed_without_exposing_the_key() {
+    let (_dir, mut req) = fixture();
+    req["format"] = json!("txt");
+    let root = Path::new(req["project_path"].as_str().unwrap());
+    let path = root.join("stories/story-main/manuscript/chapter-1.md");
+    fs::write(
+        &path,
+        "---\nAt 8:30, they met.\n---\nSee [map][PRIVATE_KEY] or https://example.org/home/news.",
+    )
+    .unwrap();
+    let copy = review(&req).unwrap();
+    assert!(copy.preview.contains("At 8:30, they met."));
+    assert!(copy.preview.contains("See map or https://example.org/home/news."));
+    assert!(!copy.preview.contains("PRIVATE_KEY"));
+    assert!(copy.warnings.iter().any(|w| w.contains("no definition")));
+    assert!(copy.warnings.iter().any(|w| w.contains("opening divider")));
+    compiler::discard(&copy.token);
+}
+
+/// Compare semantic spans, not the exact Markdown punctuation chosen for each delimiter.
+#[test]
+fn reading_markdown_preserves_nested_emphasis_literal_code_and_verse() {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let (_dir, req) = fixture();
+    let root = Path::new(req["project_path"].as_str().unwrap());
+    let prose = concat!(
+        "**Outer *nested* end** and *outer **inner** end*.\n\n",
+        "1\\. Literal number  \nNext verse\n\n",
+        "~~gone~~ and `&copy;`, ``a`b`` and \\&copy;."
+    );
+    fs::write(root.join("stories/story-main/manuscript/chapter-1.md"), prose).unwrap();
+    let copy = review(&req).unwrap();
+    // Ignore parser-specific splitting of literal escapes, preserving emphasis and breaks.
+    let spans = |s: &str| {
+        let mut out = Vec::new();
+        let (mut bold, mut italic, mut strike) = (0, 0, 0);
+        for event in Parser::new_ext(s, Options::ENABLE_STRIKETHROUGH) {
+            match event {
+                Event::Start(Tag::Strong) => bold += 1,
+                Event::End(TagEnd::Strong) => bold -= 1,
+                Event::Start(Tag::Emphasis) => italic += 1,
+                Event::End(TagEnd::Emphasis) => italic -= 1,
+                Event::Start(Tag::Strikethrough) => strike += 1,
+                Event::End(TagEnd::Strikethrough) => strike -= 1,
+                Event::HardBreak => out.push(('\n', bold, italic, strike, false)),
+                Event::Text(value) => {
+                    out.extend(value.chars().map(|c| (c, bold, italic, strike, false)))
+                }
+                Event::Code(value) => {
+                    out.extend(value.chars().map(|c| (c, bold, italic, strike, true)))
+                }
+                Event::Start(Tag::List(_)) => panic!("Literal number turned into a list"),
+                _ => {}
+            }
+        }
+        out
+    };
+    let body = copy.preview.split_once("# I. Zulu\n\n").unwrap().1;
+    assert_eq!(spans(body), spans(prose));
+    compiler::discard(&copy.token);
+}
+
+/// Rich proofs and both XML adapters should agree about styles, hierarchy and item boundaries.
+#[test]
+fn rich_editions_preserve_subheadings_and_do_not_fuse_list_items() {
+    let (dir, mut req) = fixture();
+    let path = Path::new(req["project_path"].as_str().unwrap())
+        .join("stories/story-main/manuscript/chapter-1.md");
+    fs::write(
+        path,
+        "# Subheading\n\n~~gone~~ and `code`.\n\n1. alpha\n   - beta\n   - gamma\n2. delta",
+    )
+    .unwrap();
+    for format in ["md", "txt", "epub", "docx", "pdf"] {
+        req["format"] = json!(format);
+        let copy = review(&req).unwrap();
+        assert!(copy.preview.contains("alpha\n\nbeta"), "{}", copy.preview);
+        if matches!(format, "pdf" | "txt") {
+            assert!(copy.warnings.iter().any(|w| w.contains("struck-through")));
+        }
+        let path =
+            publish(&req, &copy.token, dir.path(), &format!("fidelity.{format}")).unwrap().path;
+        let text = published_text(&path, format);
+        assert!(!text.contains("alphabeta"));
+        if format == "docx" || format == "epub" {
+            let proof = serde_json::to_value(&copy.styles).unwrap();
+            let spans = proof.as_array().unwrap();
+            assert!(spans.iter().any(|s| s["heading"] == 2));
+            assert!(spans.iter().any(|s| s["code"] == true));
+            assert!(spans.iter().any(|s| s["strike"] == true));
+            if format == "docx" {
+                assert!(text.contains(r#"<w:pStyle w:val="Heading2"/>"#));
+                assert!(text.contains("<w:strike/>") && text.contains("Consolas"));
+            } else {
+                assert!(text.contains("<h2>Subheading</h2>"));
+                assert!(text.contains("<s>gone</s>") && text.contains("<code>code</code>"));
+            }
+        }
+    }
+}

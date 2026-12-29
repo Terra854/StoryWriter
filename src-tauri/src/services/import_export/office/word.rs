@@ -68,13 +68,19 @@ fn styles(profile: &Profile) -> String {
 /// A line break or tab is a run child in Word, not whitespace inside a text node.
 fn write_run(xml: &mut String, run: &Run) {
     xml.push_str("<w:r>");
-    if run.bold || run.italic {
+    if run.bold || run.italic || run.code || run.strike {
         xml.push_str("<w:rPr>");
+        if run.code {
+            xml.push_str(r#"<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>"#);
+        }
         if run.bold {
             xml.push_str("<w:b/>");
         }
         if run.italic {
             xml.push_str("<w:i/>");
+        }
+        if run.strike {
+            xml.push_str("<w:strike/>");
         }
         xml.push_str("</w:rPr>");
     }
@@ -141,7 +147,7 @@ pub fn docx(book: &Edition, job: &Job, _warnings: &mut Vec<String>) -> Result<Ve
             let style = if block.heading == 0 {
                 "Normal".to_string()
             } else {
-                format!("Heading{}", block.heading.min(6))
+                format!("Heading{}", section.heading_level(block))
             };
             paragraph(&mut xml, &style, &block.runs, page);
             page = false;

@@ -1,7 +1,10 @@
 //! Bounded DOCX text intake. No member is extracted to disk and no external relationship is opened.
+mod visibility;
 use crate::services::import_export::Run;
 use roxmltree::{Document, Node, ParsingOptions};
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
+use visibility::Styles;
 use zip::ZipArchive;
 
 const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -146,14 +149,11 @@ fn heading(p: Node<'_, '_>, warnings: &mut Vec<String>) -> usize {
 }
 
 /// Import the visible run text. Hidden content and field instructions never become manuscript text.
-fn run(node: Node<'_, '_>, output: &mut Vec<Run>, warnings: &mut Vec<String>) {
-    let props = child(node, "rPr");
-    if props.is_some_and(|p| {
-        enabled(p, "vanish") || enabled(p, "webHidden") || enabled(p, "specVanish")
-    }) {
-        warn(warnings, "Hidden runs are omitted.");
+fn run(node: Node<'_, '_>, output: &mut Vec<Run>, warnings: &mut Vec<String>, styles: &Styles) {
+    if styles.hidden(node, warnings) {
         return;
     }
+    let props = child(node, "rPr");
     let mut text = String::new();
     for n in node.children().filter(Node::is_element) {
         match word_name(n) {
@@ -185,7 +185,7 @@ fn run(node: Node<'_, '_>, output: &mut Vec<Run>, warnings: &mut Vec<String>) {
     if let Some(previous) = output.last_mut().filter(|r| r.bold == bold && r.italic == italic) {
         previous.text.push_str(&text);
     } else {
-        output.push(Run { text, bold, italic });
+        output.push(Run { text, bold, italic, ..Run::default() });
     }
 }
 
@@ -216,6 +216,7 @@ fn inline(
     node: Node<'_, '_>,
     output: &mut Vec<Run>,
     warnings: &mut Vec<String>,
+    styles: &Styles,
     depth: u8,
 ) -> Result<(), String> {
     if depth > 32 {
@@ -223,19 +224,19 @@ fn inline(
     }
     for n in node.children().filter(Node::is_element) {
         match word_name(n) {
-            "r" => run(n, output, warnings),
+            "r" => run(n, output, warnings, styles),
             "ins" | "moveTo" | "del" | "moveFrom" => {
                 warn(
                     warnings,
                     "Tracked changes are flattened to the final text. Deleted text is omitted.",
                 );
                 if matches!(word_name(n), "ins" | "moveTo") {
-                    inline(n, output, warnings, depth + 1)?;
+                    inline(n, output, warnings, styles, depth + 1)?;
                 }
             }
             "hyperlink" | "fldSimple" => {
                 warn(warnings, "Links and fields are converted to their displayed text only.");
-                inline(n, output, warnings, depth + 1)?;
+                inline(n, output, warnings, styles, depth + 1)?;
             }
             "pPr" | "proofErr" | "bookmarkStart" | "bookmarkEnd" => {}
             "commentRangeStart" | "commentRangeEnd" => warn(warnings, "Word comments are omitted."),
@@ -246,9 +247,13 @@ fn inline(
 }
 
 /// Use the same visibility, revision and emphasis rules inside a cell and in ordinary prose.
-fn paragraph(node: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, String> {
+fn paragraph(
+    node: Node<'_, '_>,
+    warnings: &mut Vec<String>,
+    styles: &Styles,
+) -> Result<String, String> {
     let mut runs = Vec::new();
-    inline(node, &mut runs, warnings, 0)?;
+    inline(node, &mut runs, warnings, styles, 0)?;
     let mut text = String::new();
     for span in runs {
         append_span(&mut text, span);
@@ -258,7 +263,11 @@ fn paragraph(node: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, S
 
 /// A cell can contain several paragraphs. Keep them on one line so a cell that looks
 /// like a chapter heading or scene break cannot split the surrounding manuscript.
-fn cell_text(cell: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, String> {
+fn cell_text(
+    cell: Node<'_, '_>,
+    warnings: &mut Vec<String>,
+    styles: &Styles,
+) -> Result<String, String> {
     let mut cell_text = String::new();
     for block in cell.children().filter(Node::is_element) {
         match word_name(block) {
@@ -267,7 +276,7 @@ fn cell_text(cell: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, S
                 if heading(block, warnings) > 0 {
                     warn(warnings, "Table headings are converted to ordinary cell text.");
                 }
-                let text = paragraph(block, warnings)?;
+                let text = paragraph(block, warnings, styles)?;
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -295,7 +304,11 @@ fn cell_text(cell: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, S
 
 /// Import only direct, visible rows and cells. Never enumerate descendants of a deleted
 /// row or a drawing. Merged regions contribute no synthetic cells based on untrusted spans.
-fn table_text(table: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String, String> {
+fn table_text(
+    table: Node<'_, '_>,
+    warnings: &mut Vec<String>,
+    styles: &Styles,
+) -> Result<String, String> {
     warn(warnings, "Tables become text rows with cells separated by | and paragraphs by /. Table layout is omitted.");
     let mut text = String::new();
     for row in table.children().filter(Node::is_element) {
@@ -352,7 +365,7 @@ fn table_text(table: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String,
                     continue;
                 }
             }
-            cells.push(cell_text(cell, warnings)?);
+            cells.push(cell_text(cell, warnings, styles)?);
         }
         // Separators alone must never turn a blank or fully hidden document into prose.
         if cells.iter().any(|cell| !cell.is_empty()) {
@@ -372,6 +385,14 @@ fn table_text(table: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<String,
 
 /// Read only the main Word part after checking both the content type and primary relationship.
 pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, String> {
+    Ok(read_docx_with_headings(bytes, warnings)?.0)
+}
+
+/// Keep byte offsets of genuine Word headings separate from user-authored Markdown-like text.
+pub(crate) fn read_docx_with_headings(
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) -> Result<(String, HashSet<usize>), String> {
     if bytes.len() > 32 * 1024 * 1024 {
         return Err(LIMIT.into());
     }
@@ -400,6 +421,11 @@ pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, Str
     if !is_document || !main {
         return Err(BAD.into());
     }
+    let styles = if zip.file_names().any(|name| name == "word/styles.xml") {
+        Styles::parse(&part(&mut zip, "word/styles.xml", PROPERTIES_LIMIT)?)?
+    } else {
+        Styles::default()
+    };
     let xml = part(&mut zip, "word/document.xml", BODY_LIMIT)?;
     let doc = parse(&xml)?;
     let root = doc.root_element();
@@ -407,20 +433,25 @@ pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, Str
         return Err(BAD.into());
     }
     let body = child(root, "body").ok_or(BAD)?;
+    let mut headings = HashSet::new();
+    let mut offset = 0;
     let mut paragraphs = Vec::new();
     for node in body.children().filter(Node::is_element) {
         match word_name(node) {
             "p" => {
                 let level = heading(node, warnings);
-                let mut text = paragraph(node, warnings)?;
+                let mut text = paragraph(node, warnings, &styles)?;
                 if level > 0 && !text.trim().is_empty() {
+                    headings.insert(offset);
                     text = format!("{} {text}", "#".repeat(level));
                 }
+                offset += text.len() + 2;
                 paragraphs.push(text);
             }
             "tbl" => {
-                let text = table_text(node, warnings)?;
+                let text = table_text(node, warnings, &styles)?;
                 if !text.is_empty() {
+                    offset += text.len() + 2;
                     paragraphs.push(text);
                 }
             }
@@ -437,5 +468,5 @@ pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, Str
         "Word import keeps paragraph text, standard headings and direct bold/italic emphasis. \
          Page layout and other formatting are omitted.",
     );
-    Ok(text)
+    Ok((text, headings))
 }

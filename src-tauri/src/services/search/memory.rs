@@ -34,10 +34,17 @@ fn selected(filters: &[String], value: &str) -> bool {
     filters.is_empty() || filters.iter().any(|s| s == value)
 }
 
+/// Recheck every approved policy against one inventory without reopening the workspace per hit.
+#[derive(Default)]
+struct ReviewSnapshot {
+    facts: HashMap<SourceKey, Vec<WorldFact>>,
+    workspace: Option<crate::models::project_workspace::ProjectWorkspace>,
+}
+
 /// Build a source inventory once. Validation requests include metadata digests without making them searchable.
 fn collect(
     request: &StoryMemoryRequest,
-    mut reviewed: Option<&mut HashMap<SourceKey, Vec<WorldFact>>>,
+    mut reviewed: Option<&mut ReviewSnapshot>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(Vec<Field>, SearchCoverage), String> {
     let root = Path::new(&request.project_path);
@@ -53,6 +60,10 @@ fn collect(
     let mut fields = vec![];
     let mut coverage = SearchCoverage::default();
     let scene = request.temporal.as_ref().is_some_and(|s| s.mode != "research");
+    // A strict scene request authorizes only verified prose and eligible structured records.
+    // Filter before indexing or scoring so even a title, failure label or embedding cannot
+    // reveal an excluded source. Research and legacy requests keep their broader scope.
+    let strict = request.temporal.as_ref().filter(|p| request.strict_scene && p.mode == "scene");
     let key = |kind: &str, story: Option<String>, id: &str| SourceKey {
         project_id: workspace.project_id.clone(),
         kind: kind.into(),
@@ -91,6 +102,22 @@ fn collect(
             }
             let draft = open.get(&owner);
             let title = draft.map_or(&doc.title, |d| &d.title);
+            // An open tab wins even on read failure. Only use a saved vector namespace
+            // when the complete disk text and title are identical, never on a dirty flag,
+            // timestamps or matching lengths. Literal search still overlays every open tab.
+            let saved = draft
+                .filter(|d| {
+                    request.semantic
+                        && request.verify_open_chapters
+                        && !d.content.is_empty()
+                        && d.title == doc.title
+                })
+                .and_then(|d| {
+                    read_owned_text(root, &doc.content_path, &doc.story_id, &doc.id)
+                        .ok()
+                        .filter(|bytes| bytes == &d.content)
+                });
+            let overlay = draft.is_some() && saved.is_none();
             let story =
                 workspace.stories.iter().find(|s| s.id == doc.story_id).map(|s| s.name.clone());
             let mut add = |field: &str, text: String, score| {
@@ -102,13 +129,26 @@ fn collect(
                     story: story.clone(),
                     reason: format!("Manuscript {field}"),
                     score,
-                    overlay: draft.is_some(),
+                    overlay,
                 })
             };
-            let content = draft.map_or_else(
-                || read_owned_text(root, &doc.content_path, &doc.story_id, &doc.id),
-                |d| Ok(d.content.clone()),
-            );
+            let content = match (draft, saved) {
+                (_, Some(text)) => Ok(text),
+                (Some(d), None) => Ok(d.content.clone()),
+                (None, None) => read_owned_text(root, &doc.content_path, &doc.story_id, &doc.id),
+            };
+            if let Some(policy) = strict {
+                if title != &doc.title
+                    || !content.as_ref().is_ok_and(|text| {
+                        crate::services::ai_harness::scene_scope::verified_chapter(
+                            root, &workspace, doc, text, policy,
+                        )
+                        .is_ok()
+                    })
+                {
+                    continue;
+                }
+            }
             match content {
                 Ok(text) => {
                     add("body", text, 100);
@@ -151,8 +191,12 @@ fn collect(
                 continue;
             }
             let draft = open.get(&owner);
-            let title = draft.map_or(&entry.name, |d| &d.title);
-            if permitted(&owner) && selected(&filters.statuses, &entry.status) {
+            let title = if strict.is_some() {
+                String::from("World fact")
+            } else {
+                draft.map_or(&entry.name, |d| &d.title).clone()
+            };
+            if strict.is_none() && permitted(&owner) && selected(&filters.statuses, &entry.status) {
                 let mut add = |field: &str, text: String, score| {
                     fields.push(Field {
                         owner: owner.clone(),
@@ -251,7 +295,7 @@ fn collect(
             if let Some(records) = reviewed.as_deref_mut() {
                 // Keep complete sibling sets only for this validation call. A second disk read
                 // could pair a fresh classification with metadata from a different save.
-                records.insert(facts_key, facts);
+                records.facts.insert(facts_key, facts);
             }
         }
         if filters.category_ids.is_empty() {
@@ -304,6 +348,9 @@ fn collect(
                 }
             }
         }
+    }
+    if let Some(snapshot) = reviewed {
+        snapshot.workspace = Some(workspace);
     }
     Ok((fields, coverage))
 }
@@ -558,7 +605,7 @@ pub fn validate_groups(
         allowed_sources: Some(keys.into_iter().collect()),
         ..Default::default()
     };
-    let mut reviewed = HashMap::new();
+    let mut reviewed = ReviewSnapshot::default();
     let (fields, _) = match collect(&request, Some(&mut reviewed), &checkpoint) {
         Ok(value) => value,
         // A duplicate overlay on one source must not poison another independent group.
@@ -593,6 +640,7 @@ pub fn validate_groups(
     }
     let mut versions = HashMap::new();
     let mut authorities = HashMap::new();
+    let mut chapters = HashMap::new();
     let root = Path::new(&request.project_path);
     Ok(groups
         .iter()
@@ -616,13 +664,34 @@ pub fn validate_groups(
                     {
                         return false;
                     }
+                    // A supporting chapter can be retimed without moving the quote. A
+                    // missing viewpoint or changed overlay also revokes strict eligibility.
+                    if f.owner.kind == "manuscript" && f.field == "scene_structure" {
+                        if let Some(policy) = &dep.authority {
+                            return *chapters.entry((&f.owner, policy)).or_insert_with(|| {
+                                let Some(workspace) = &reviewed.workspace else { return false };
+                                let Some(doc) = workspace.documents.iter().find(|doc| {
+                                    Some(&doc.story_id) == f.owner.story_id.as_ref()
+                                        && doc.id == f.owner.document_id
+                                }) else {
+                                    return false;
+                                };
+                                let Ok(body) = lookup(&f.owner, "body") else { return false };
+                                body.title == doc.title
+                                    && crate::services::ai_harness::scene_scope::verified_chapter(
+                                        root, workspace, doc, &body.text, policy,
+                                    )
+                                    .is_ok_and(|binding| binding == f.text)
+                            });
+                        }
+                    }
                     // Quotes remain navigable when authority expires. A fact metadata
                     // dependency must also still be eligible under its own approval policy.
                     if f.owner.kind != "world_fact" {
                         return true;
                     }
                     let Some(id) = dep.field.strip_prefix("metadata:") else { return true };
-                    let Some(facts) = reviewed.get(&f.owner) else { return false };
+                    let Some(facts) = reviewed.facts.get(&f.owner) else { return false };
                     let policy = dep.authority.clone().unwrap_or_default();
                     let eligible =
                         authorities.entry((&f.owner, policy.clone())).or_insert_with(|| {

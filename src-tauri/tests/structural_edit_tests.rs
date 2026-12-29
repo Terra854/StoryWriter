@@ -283,3 +283,88 @@ fn changed_body_during_metadata_publication_keeps_retries_available() {
         }
     }
 }
+
+/// Byte-identical chapters do not authorize actions in a replacement or relocated project.
+/// A pending write remains untouched until deliberate recovery, even for the correct owner.
+#[test]
+fn desktop_chapter_actions_require_the_opened_owner_before_recovery() {
+    use storytelling_ai_canvas_lib::cmd::document_store_chapter_organization::ipc;
+    let temp = tempfile::tempdir().unwrap();
+    let project = create_project(temp.path(), "Opened chapter").unwrap();
+    let root = Path::new(&project.path);
+    let resolved = fs::canonicalize(root).unwrap();
+    let guard = guard(&project.path, "chapter-1");
+    let path = root.join("stories/story-main/manuscript/chapter-1.json");
+    let original = fs::read(&path).unwrap();
+    let journal = root.join("revisions/.pending-editor-save");
+    let proposed = RenameChapterRequest {
+        project_path: project.path.clone(), story_id: "story-main".into(),
+        document_id: "chapter-1".into(), title: "Reviewed title".into(),
+    };
+    let order = ReorderChaptersRequest {
+        project_path: project.path.clone(), story_id: "story-main".into(),
+        ordered_document_ids: vec!["chapter-1".into()],
+    };
+    let check_rejected = |id: &str, location: &Path| {
+        assert!(ipc::rename_chapter(proposed.clone(), vec![guard.clone()], id.into(), location.into())
+            .unwrap_err().contains("save_conflict"));
+        assert!(ipc::reorder_chapters(order.clone(), vec![guard.clone()], id.into(), location.into())
+            .unwrap_err().contains("save_conflict"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    };
+    check_rejected("replacement", &resolved);
+    check_rejected(&project.id.to_string(), temp.path());
+    fs::write(&journal, "pending").unwrap();
+    check_rejected("replacement", &resolved);
+    check_rejected(&project.id.to_string(), &resolved);
+    assert_eq!(fs::read_to_string(&journal).unwrap(), "pending");
+    fs::remove_file(&journal).unwrap();
+    let renamed = ipc::rename_chapter(proposed, vec![guard], project.id.to_string(), resolved.clone()).unwrap();
+    assert_eq!(renamed.result.document.title, "Reviewed title");
+    ipc::reorder_chapters(order, vec![self::guard(&project.path, "chapter-1")], project.id.to_string(), resolved).unwrap();
+}
+
+/// Absent and empty companions are distinct. Test both interruption points, an
+/// independent disk edit, and rejection of removals from legacy unbound journals.
+#[test]
+fn only_bound_optional_facts_can_be_removed_or_replayed() {
+    use storytelling_ai_canvas_lib::services::project_store::atomic_write::SaveTransaction;
+    let temp = tempfile::tempdir().unwrap();
+    let project = create_project(temp.path(), "Absent facts").unwrap();
+    let root = Path::new(&project.path);
+    let facts = root.join("world/entries/owner.facts.jsonl");
+    let body = root.join("stories/story-main/manuscript/chapter-1.md");
+    let journal = root.join("revisions/.pending-editor-save");
+    for already_removed in [false, true] {
+        fs::write(&facts, "original").unwrap();
+        let mut tx = SaveTransaction::begin(root).unwrap();
+        assert!(tx.remove_facts(&body, String::new()).is_err());
+        tx.remove_facts(&facts, "original".into()).unwrap();
+        tx.prepare().unwrap();
+        drop(tx);
+        if already_removed {
+            fs::remove_file(&facts).unwrap();
+        }
+        drop(SaveTransaction::begin(root).unwrap());
+        assert!(!facts.exists() && !journal.exists());
+    }
+    // A concurrently created companion must never be mistaken for a removable file.
+    let mut guard = SaveTransaction::begin(root).unwrap();
+    guard.expect_absent_facts(&facts).unwrap();
+    guard.prepare().unwrap();
+    fs::write(&facts, "new facts").unwrap();
+    assert!(guard.commit().is_err());
+    assert_eq!(fs::read_to_string(&facts).unwrap(), "new facts");
+    fs::write(&facts, "").unwrap();
+    let mut tx = SaveTransaction::begin(root).unwrap();
+    tx.remove_facts(&facts, String::new()).unwrap();
+    tx.prepare().unwrap();
+    fs::write(&facts, "external").unwrap();
+    assert!(tx.commit().is_err());
+    assert_eq!(fs::read_to_string(&facts).unwrap(), "external");
+    let forged = serde_json::json!([{"relative":"world/entries/owner.facts.jsonl","before":"external","after":null}]);
+    fs::write(&journal, forged.to_string()).unwrap();
+    assert!(SaveTransaction::begin(root).is_err());
+    assert_eq!(fs::read_to_string(&facts).unwrap(), "external");
+    assert!(journal.exists() && body.exists());
+}

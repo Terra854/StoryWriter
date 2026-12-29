@@ -4,7 +4,7 @@
  */
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { undo, redo } from '@codemirror/commands';
-import { EditorSelection, Transaction } from '@codemirror/state';
+import { EditorSelection, EditorState, Transaction } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { useState } from 'react';
 import { expect, it, vi } from 'vitest';
@@ -550,4 +550,65 @@ it('preserves untouched separators on multi-range edits, undo, redo and identica
   const doc = view.state.doc;
   view.dispatch({ changes: { from: 0, to: doc.length, insert: doc.toString() } });
   expect(onChange).toHaveBeenLastCalledWith(edited);
+});
+
+/** Synthetic beforeinput does not perform a browser edit. Only the bulk handler can
+ * change the buffer, so these checks distinguish a safe fallback from a double write. */
+it('preserves source separators and respects native composition during large input', () => {
+  const onChange = vi.fn();
+  const { container } = render(
+    <ManuscriptEditor documentKey="bulk" value={'Before\r\nAfter'} onChange={onChange} />,
+  );
+  const view = editorView(container);
+  act(() => view.dispatch({ selection: EditorSelection.single(7, 12) }));
+  const data = 'A lantern 🌊\n'.repeat(3500);
+  const send = (options: ConstructorParameters<typeof window.InputEvent>[1]) =>
+    fireEvent(
+      view.contentDOM,
+      new window.InputEvent('beforeinput', {
+        inputType: 'insertText',
+        bubbles: true,
+        cancelable: true,
+        data,
+        ...options,
+      }),
+    );
+  send({ isComposing: true });
+  send({ cancelable: false });
+  send({ data: 'small' });
+  send({ inputType: 'insertCompositionText' });
+  expect(onChange).not.toHaveBeenCalled();
+  expect(send({})).toBe(false);
+  expect(onChange).toHaveBeenCalledExactlyOnceWith('Before\r\n' + data.replace(/\n/g, '\r\n'));
+  act(() => {
+    undo(view);
+  });
+  expect(onChange).toHaveBeenLastCalledWith('Before\r\nAfter');
+  expect(view.state.selection.main.from).toBe(7);
+  expect(view.state.selection.main.to).toBe(12);
+});
+
+/** A text event from a platform input service cannot bypass a locked review editor. */
+it('does not dispatch a bulk insert into a read-only editor', () => {
+  const onChange = vi.fn();
+  const { container } = render(
+    <ManuscriptEditor
+      documentKey="locked"
+      value="Keep"
+      onChange={onChange}
+      extensions={[EditorState.readOnly.of(true)]}
+    />,
+  );
+  const view = editorView(container);
+  fireEvent(
+    view.contentDOM,
+    new window.InputEvent('beforeinput', {
+      inputType: 'insertText',
+      bubbles: true,
+      cancelable: true,
+      data: 'a'.repeat(40000),
+    }),
+  );
+  expect(onChange).not.toHaveBeenCalled();
+  expect(view.state.doc.toString()).toBe('Keep');
 });

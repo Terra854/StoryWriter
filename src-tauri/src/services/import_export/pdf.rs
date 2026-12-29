@@ -400,7 +400,7 @@ mod tests {
                 heading: 0,
                 runs: vec![
                     Run { text: "Chapter one.\n".into(), ..Run::default() },
-                    Run { text: "Winter".into(), bold: true, italic: true },
+                    Run { text: "Winter".into(), bold: true, italic: true, ..Run::default() },
                 ],
             }],
         });

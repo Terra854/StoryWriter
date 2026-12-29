@@ -52,9 +52,23 @@ export interface SavedProfile {
   version: string;
 }
 
+/** UTF-16 positions in the public proof, independent of the author's raw Markdown offsets. */
+export interface ProofSpan {
+  start: number;
+  end: number;
+  heading: number;
+  bold: boolean;
+  italic: boolean;
+  strike: boolean;
+  code: boolean;
+}
+
 /** The token points to short-lived, reviewed bytes, including the precise PDF shown in preview. */
 export interface Review {
   token: string;
+  /** Only the native public projection may supply a suggested file name. */
+  public_title: string;
+  styles: ProofSpan[];
   preview: string;
   pdf: string | null;
   warnings: string[];

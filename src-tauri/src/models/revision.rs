@@ -65,11 +65,20 @@ pub struct WorldRevisionSnapshot {
 /// Carries Preview Revision Response data across the Revision backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PreviewRevisionResponse {
+    /// Fingerprints even legacy rows, the original snapshot and optional companion.
+    pub preview_token: String,
     /// Absent on historical notes-only world revisions and manuscript snapshots.
     #[serde(default)]
     pub world_snapshot: Option<WorldRevisionSnapshot>,
     pub revision: Revision,
     pub content: String,
+}
+
+/// Renderer actions carry the project identity from the workspace that initiated review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevisionOwner {
+    pub project_id: String,
+    pub resolved_root: String,
 }
 
 /// Carries Restore Revision Request data across the Revision backend boundary.

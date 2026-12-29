@@ -1,7 +1,7 @@
 /** Edit private planning fields independently of prose and optional model context. */
 import { useState } from 'react';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
-import { sceneYear, type SceneDate } from './scene-time';
+import { ownedSceneReferences, sceneYear, type SceneDate } from './scene-time';
 
 /** A reference can outlive a deleted world entry or timeline event. */
 export interface ScenePlan extends SceneDate {
@@ -46,8 +46,8 @@ export function ScenePlanForm({
     event: plan.event ?? null,
     offset: plan.offset ?? 0,
   }));
-  const entries = workspace.world_entries ?? [];
-  const events = workspace.timeline_events ?? [];
+  const entries = ownedSceneReferences(workspace.world_entries, workspace.project_id);
+  const events = ownedSceneReferences(workspace.timeline_events, workspace.project_id);
   const linked = [draft.pov, draft.location, ...(draft.participants ?? [])].filter(
     (v): v is string => !!v,
   );

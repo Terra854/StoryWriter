@@ -33,6 +33,7 @@ it('keeps old records visible while preserving a copy of damaged history', async
     .mockRejectedValueOnce('offline');
   render(
     <RevisionHistoryView
+      owner={{ project_id: 'uuid', resolved_root: '/resolved' }}
       projectPath="project"
       target={target}
       dirty={false}
@@ -46,6 +47,7 @@ it('keeps old records visible while preserving a copy of damaged history', async
   fireEvent.click(screen.getByRole('button', { name: 'Preserve original and repair history' }));
   await waitFor(() =>
     expect(invokeCommand).toHaveBeenCalledWith('repair_revision_history', {
+      owner: { project_id: 'uuid', resolved_root: '/resolved' },
       projectPath: 'project',
       expectedManifestVersion: 'fingerprint',
     }),

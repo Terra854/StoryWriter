@@ -31,7 +31,13 @@ impl Batch<'_> {
     /// Once the journal is prepared, recovery must finish these exact bytes as a single unit.
     pub fn write(&mut self, groups: &[Group], job: &Job) -> Result<Vec<ImportedItem>, String> {
         let root = Path::new(&self.req.project_path);
-        let mut tx = SaveTransaction::begin(root)?;
+        // A pending editor or trash journal requires reopen and a fresh approval. Never
+        // replay somebody else's transaction as a side effect of accepting this review.
+        let mut tx = SaveTransaction::begin_review(
+            root,
+            &self.req.project_id,
+            Path::new(&self.req.resolved_root),
+        )?;
         let ws = read_workspace_with_check(root, &|| job.check())?;
         let mut req = self.req.clone();
         if req.import_as == "world_entry" && !self.target.new_category {
@@ -106,12 +112,14 @@ impl Batch<'_> {
                 stage_entry(&mut tx, root, &req.project_id, &request, &row.body, &reserved)?.id
             };
             reserved.insert(id.clone());
-            for (receipt, equivalent, _) in &group.members {
-                let prior = self
-                    .history
-                    .0
-                    .entry(receipt.clone())
-                    .or_insert_with(|| Receipt { equivalent: equivalent.clone(), created: vec![] });
+            for member in &group.members {
+                let prior =
+                    self.history.0.entry(member.receipt.clone()).or_insert_with(|| Receipt {
+                        identity: None,
+                        equivalent: member.equivalent.clone(),
+                        created: vec![],
+                    });
+                prior.identity = Some(member.identity.clone());
                 prior.created.push(id.clone());
             }
             imported.push(ImportedItem {

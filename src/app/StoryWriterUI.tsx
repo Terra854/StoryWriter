@@ -4,7 +4,7 @@
  */
 /* eslint-disable */
 // @ts-nocheck
-import { useOpenEditorHistory } from '../shared/components/editor-state-cache';
+import { useOpenEditorHistory, undoScope } from '../shared/components/editor-state-cache';
 import * as React from 'react';
 import './theme.css';
 import { storyAnchorYear } from '../features/editor/scene-time';
@@ -1747,6 +1747,7 @@ function ProjectPaper({
   externalValueRevision,
   externalValueAddsToHistory,
   editorHistoryScopeKey,
+  undoScopeKey,
   sourceMode,
   onSourceModeChange,
   onEditorViewChange,
@@ -1852,6 +1853,7 @@ function ProjectPaper({
             externalValueRevision={externalValueRevision}
             externalValueAddsToHistory={externalValueAddsToHistory}
             historyScopeKey={editorHistoryScopeKey}
+            undoScopeKey={undoScopeKey}
             extensions={editorExtensions}
             toolbarPlacement="none"
             sourceMode={sourceMode}
@@ -1913,6 +1915,7 @@ function Paper({
   externalValueRevision,
   externalValueAddsToHistory,
   editorHistoryScopeKey,
+  undoScopeKey,
   sourceMode,
   onSourceModeChange,
   onEditorViewChange,
@@ -1945,6 +1948,7 @@ function Paper({
         externalValueRevision={externalValueRevision}
         externalValueAddsToHistory={externalValueAddsToHistory}
         editorHistoryScopeKey={editorHistoryScopeKey}
+        undoScopeKey={undoScopeKey}
         sourceMode={sourceMode}
         onSourceModeChange={onSourceModeChange}
         onEditorViewChange={onEditorViewChange}
@@ -1998,6 +2002,7 @@ function Editor({
   externalValueRevision,
   externalValueAddsToHistory,
   editorHistoryScopeKey,
+  undoScopeKey,
   focusMode,
   responsivePanelMode,
 }) {
@@ -2100,6 +2105,7 @@ function Editor({
         externalValueRevision={externalValueRevision}
         externalValueAddsToHistory={externalValueAddsToHistory}
         editorHistoryScopeKey={editorHistoryScopeKey}
+        undoScopeKey={undoScopeKey}
         sourceMode={markdownSourceMode}
         onSourceModeChange={setMarkdownSourceMode}
         onEditorViewChange={setMarkdownEditorView}
@@ -5600,7 +5606,9 @@ export function StoryWriterWorkspace({
   const isRealProject = Boolean(project || workspace);
   const projectName = workspace?.project_name || project?.name || 'No project';
   const editorHistoryScopeKey = workspace?.root_path || project?.path || projectName;
-  useOpenEditorHistory(editorHistoryScopeKey, openDocumentTabs);
+  // Keep physical file paths intact for navigation, AI and publication requests.
+  const undoProject = JSON.stringify([project?.id ?? workspace?.project_id, workspace?.resolved_root ?? editorHistoryScopeKey]);
+  useOpenEditorHistory(undoProject, openDocumentTabs);
   const activeStoryForProject =
     workspace?.stories?.find((s) => s.id === workspace?.active_story_id) || workspace?.stories?.[0];
   const storyName = activeStoryForProject?.name || 'Draft';
@@ -6197,7 +6205,7 @@ export function StoryWriterWorkspace({
 
   // A reused title or identical passage in another document cannot authorize an edit.
   const reviewTargetId = activeProjectDocumentKey
-    ? JSON.stringify([aiSession.id, activeProjectDocumentKey])
+    ? JSON.stringify([aiSession.id, activeProjectDocumentKey, undoScope(undoProject, activeOpenDocumentTab)])
     : null;
   const reviewTargetRef = useRef(reviewTargetId);
   reviewTargetRef.current = reviewTargetId;
@@ -8343,6 +8351,7 @@ export function StoryWriterWorkspace({
           activity === 'history' &&
           (isRealProject ? (
             <RevisionHistoryView
+              owner={{project_id: project?.id ?? workspace?.project_id, resolved_root: workspace?.resolved_root}}
               projectPath={project?.path || workspace?.root_path || ''}
               target={activeRevisionTarget}
               dirty={!!documentDirty}
@@ -8397,6 +8406,7 @@ export function StoryWriterWorkspace({
           externalValueRevision={editorExternalValueRevision}
           externalValueAddsToHistory
           editorHistoryScopeKey={editorHistoryScopeKey}
+          undoScopeKey={undoScope(undoProject, activeOpenDocumentTab)}
           focusMode={focusMode}
           responsivePanelMode={responsivePanelMode}
         />
@@ -8964,6 +8974,7 @@ function ProjectWorldContextPanel({
       {activeDocument && activeTab?.kind === 'manuscript' && (
         <EntityMentionChoices
           projectPath={workspace.root_path}
+          owner={{ project_id: workspace.project_id, resolved_root: workspace.resolved_root }}
           document={activeDocument}
           text={activeDocumentContent ?? activeDocument.content}
           dirty={documentDirty || activeTab.saving}

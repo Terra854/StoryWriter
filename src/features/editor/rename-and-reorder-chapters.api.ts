@@ -9,7 +9,6 @@ import type {
   WorkspaceDocument,
 } from '../workspace/projectWorkspace.types';
 
-import { readProjectDocument } from '../workspace/projectWorkspace.api';
 import type { OpenDocumentTab } from './multiple-document-tabs.types';
 import type {
   ChapterVersionChange,
@@ -48,6 +47,8 @@ export async function renameChapter(
   tabs: OpenDocumentTab[],
 ): Promise<RenameChapterResult> {
   const response = await invokeCommand<RenameChapterResponse>('rename_chapter', {
+    projectId: workspace.project_id,
+    resolvedRoot: workspace.resolved_root,
     guards: [await chapterGuard(projectPath, workspace, tabs, input.storyId, input.documentId)],
     request: {
       project_path: projectPath,
@@ -73,6 +74,8 @@ export async function reorderChapters(
   tabs: OpenDocumentTab[],
 ): Promise<ReorderChaptersResult> {
   const response = await invokeCommand<ReorderChaptersResponse>('reorder_chapters', {
+    projectId: workspace.project_id,
+    resolvedRoot: workspace.resolved_root,
     guards: await Promise.all(
       input.orderedDocumentIds.map((id) =>
         chapterGuard(projectPath, workspace, tabs, input.storyId, id),
@@ -111,10 +114,13 @@ async function chapterGuard(
   if (!reviewed) throw new Error('Refresh the chapter list before editing.');
   let version = tab?.diskVersion;
   if (!tab) {
-    const current = await readProjectDocument(projectPath, storyId, documentId);
-    if (current.story_id !== storyId || current.document_id !== documentId)
-      throw new Error('Unexpected chapter identity.');
-    version = current.disk_version;
+    version = await invokeCommand<string>('chapter_review_version', {
+      path: projectPath,
+      projectId: workspace.project_id,
+      resolvedRoot: workspace.resolved_root,
+      storyId,
+      documentId,
+    });
   }
   if (!version) throw new Error('Reopen the chapter to check its saved version before editing.');
   return {

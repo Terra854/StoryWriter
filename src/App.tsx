@@ -41,6 +41,7 @@ import { createChapter } from './features/editor/create-chapters.api';
 import type { CreateChapterInput } from './features/editor/create-chapters.types';
 import { updateStoryMetadata } from './features/editor/edit-story-metadata.api';
 import type { EditStoryMetadataInput } from './features/editor/edit-story-metadata.types';
+import { linksForSource } from './features/context/inline-entity-links.store';
 import { renameChapter, reorderChapters } from './features/editor/rename-and-reorder-chapters.api';
 import type {
   RenameChapterInput,
@@ -280,7 +281,7 @@ function documentContentFromTab(tab: OpenDocumentTab): ProjectDocumentContent {
     scene_count: tab.sceneCount,
     disk_version: tab.diskVersion,
     reloadEpoch: tab.reloadEpoch,
-    entity_links: tab.entityLinks,
+    entity_links: linksForSource(tab.entityLinks, tab.savedContent),
     last_saved_at: tab.lastSavedAt,
   };
 }
@@ -563,16 +564,12 @@ function App() {
                 sceneCount: countScenes(draft.content),
                 diskVersion: draft.diskVersion ?? tab.diskVersion,
                 ...recoveryAncestor(tab, draft, saved),
-                ...(saved
-                  ? {
-                      savedContent: saved.content,
-                      savedTitle: saved.title,
-                      historyUndoDepth: 0,
-                      savedUndoDepth: 0,
-                      reloadEpoch: (tab.reloadEpoch ?? 0) + 1,
-                      entityLinks: saved.entityLinks,
-                    }
-                  : {}),
+                // Recovery, reload and merge start a fresh editor lifetime even when the
+                // visible text happens to match an existing undo stack.
+                historyUndoDepth: 0,
+                savedUndoDepth: 0,
+                reloadEpoch: (tab.reloadEpoch ?? 0) + 1,
+                entityLinks: saved ? saved.entityLinks : tab.entityLinks,
               },
         ),
       );
@@ -1926,7 +1923,7 @@ function App() {
   const synchronizeEntityLinks = useCallback(
     (
       result: {
-        workspace: ProjectWorkspace;
+        workspace: Pick<ProjectWorkspace, 'root_path' | 'project_id'>;
         story_id: string;
         document_id: string;
         links: WorkspaceEntityLink[];
@@ -1937,6 +1934,7 @@ function App() {
       if (
         !project ||
         useAppStore.getState().project !== project ||
+        project.id !== result.workspace.project_id ||
         project.path !== result.workspace.root_path
       )
         return;

@@ -8,18 +8,17 @@ import {
   persistedHistorySnapshotFor,
 } from './editor-state-cache';
 import { editorText } from './editor-text';
-import { sourceOffset } from '../../features/editor/scene-boundaries';
+import { manuscriptSource, manuscriptSourceExtensions, replaceSource } from './manuscript-source';
 import { useCallback, useEffect, useRef } from 'react';
 import { markdown } from '@codemirror/lang-markdown';
 import {
-  Annotation,
   Compartment,
   EditorSelection,
   EditorState,
   Transaction,
   type Extension,
 } from '@codemirror/state';
-import { EditorView, keymap, type ViewUpdate } from '@codemirror/view';
+import { EditorView, keymap } from '@codemirror/view';
 import {
   defaultKeymap,
   history,
@@ -29,6 +28,70 @@ import {
   redoDepth,
   undoDepth,
 } from '@codemirror/commands';
+
+/**
+ * A single long paragraph is one unit of work for the Markdown parser. When it
+ * contains only ordinary prose there are no inline nodes to emit. Leave all
+ * block parsing and any text with possible markup or line breaks to CommonMark.
+ */
+const manuscriptMarkdown = markdown({
+  extensions: {
+    parseInline: [
+      {
+        name: 'LongPlainParagraph',
+        before: 'Escape',
+        parse(context, _next, position) {
+          if (
+            position === context.offset &&
+            context.text.length >= 32_768 &&
+            !/[\\`&<*_\n\r[\]!~]/.test(context.text)
+          ) {
+            return context.end;
+          }
+          return -1;
+        },
+      },
+    ],
+  },
+});
+
+/**
+ * Large dictation and automation inserts can make Chromium build a DOM node for
+ * every paragraph before CodeMirror can virtualize them. Use the same selection
+ * and source projection as normal typing, but keep this replacement one undo step.
+ */
+const bulkTextInput = EditorView.domEventHandlers({
+  beforeinput(event, view) {
+    const { state } = view;
+    if (
+      event.inputType !== 'insertText' ||
+      !event.cancelable ||
+      event.isComposing ||
+      view.composing ||
+      !event.data ||
+      event.data.length < 32_768 ||
+      state.readOnly ||
+      !state.facet(EditorView.editable)
+    )
+      return false;
+
+    const { from, to } = state.selection.main;
+    const text = event.data;
+    const insert = () =>
+      state.update({
+        ...state.replaceSelection(text),
+        scrollIntoView: true,
+        userEvent: 'input.type',
+        annotations: isolateHistory.of('full'),
+      });
+    if (
+      !state.facet(EditorView.inputHandler).some((handler) => handler(view, from, to, text, insert))
+    ) {
+      view.dispatch(insert());
+    }
+    return true;
+  },
+});
 
 /**
  * Describes the Manuscript Selection Rect shape used by the Manuscript Editor workflow.
@@ -90,6 +153,8 @@ interface ManuscriptEditorProps {
   externalValueRevision?: number;
   externalValueAddsToHistory?: boolean;
   historyScopeKey?: string | null;
+  /** The navigation scope stays the project path. Undo additionally binds the tab lifetime. */
+  undoScopeKey?: string | null;
   ariaLabel?: string;
   className?: string;
   extensions?: Extension[];
@@ -113,6 +178,7 @@ export function ManuscriptEditor({
   externalValueRevision = 0,
   externalValueAddsToHistory = false,
   historyScopeKey,
+  undoScopeKey = historyScopeKey,
   ariaLabel = 'Manuscript editor',
   className,
   extensions = NO_EXTENSIONS,
@@ -123,7 +189,7 @@ export function ManuscriptEditor({
   const viewRef = useRef<EditorView | null>(null);
   const contentAttributesCompartmentRef = useRef(new Compartment());
   const externalExtensionsCompartmentRef = useRef(new Compartment());
-  const documentKeyRef = useRef(editorStateCacheKey(historyScopeKey, documentKey));
+  const documentKeyRef = useRef(editorStateCacheKey(undoScopeKey, documentKey));
   const onChangeRef = useRef(onChange);
   const onCursorPositionChangeRef = useRef(onCursorPositionChange);
   const onEditorViewChangeRef = useRef(onEditorViewChange);
@@ -172,18 +238,27 @@ export function ManuscriptEditor({
         doc,
         selection: snapshot?.selection,
         extensions: [
+          ...manuscriptSourceExtensions(doc),
           ...historyExtensions,
           keymap.of([...defaultKeymap, ...historyKeymap]),
-          markdown(),
+          manuscriptMarkdown,
           EditorView.lineWrapping,
+          bulkTextInput,
           contentAttributesCompartmentRef.current.of(
             EditorView.contentAttributes.of({ 'aria-label': ariaLabelRef.current }),
           ),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              const nextValue = editedSource(valueRef.current, update);
-              valueRef.current = nextValue;
-              onChangeRef.current(nextValue);
+            if (
+              update.docChanged ||
+              manuscriptSource(update.state) !== manuscriptSource(update.startState)
+            ) {
+              const nextValue = manuscriptSource(update.state);
+              if (update.docChanged || nextValue !== valueRef.current) {
+                valueRef.current = nextValue;
+                onChangeRef.current(nextValue);
+              }
+              // A line-ending-only revision has an undo step even when CodeMirror's
+              // normalized visible text did not change.
               reportHistoryDepth(update.view);
             }
             if (update.docChanged || update.selectionSet) {
@@ -205,10 +280,6 @@ export function ManuscriptEditor({
       // CodeMirror normalizes existing line endings at construction. Comparing a raw CRLF
       // prop to that document would insert another line break and dirty it on open.
       const nextValue = rawValue.replace(/\r\n?/g, '\n');
-      if (editorText(view.state.doc) === nextValue) {
-        valueRef.current = rawValue;
-        return;
-      }
       const currentValue = editorText(view.state.doc);
       const change = minimalTextChange(currentValue, nextValue);
       valueRef.current = rawValue;
@@ -219,8 +290,8 @@ export function ManuscriptEditor({
           insert: change.insert,
         },
         selection: EditorSelection.cursor(change.from + change.insert.length),
+        effects: replaceSource.of(rawValue),
         annotations: [
-          externalReplacement.of(true),
           Transaction.addToHistory.of(addToHistory),
           ...(addToHistory ? [isolateHistory.of('full')] : []),
         ],
@@ -296,14 +367,14 @@ export function ManuscriptEditor({
     const view = viewRef.current;
     if (!view) return;
 
-    const nextKey = editorStateCacheKey(historyScopeKey, documentKey);
+    const nextKey = editorStateCacheKey(undoScopeKey, documentKey);
     if (documentKeyRef.current !== nextKey) {
       // Save just history and selection. EditorState also retains plugins and closed workspace callbacks.
       persistHistorySnapshot(documentKeyRef.current, view.state);
       view.setState(createEditorState(value, nextKey));
       documentKeyRef.current = nextKey;
       lastExternalValueRevisionRef.current = externalValueRevision;
-      updateEditorValueFromProp(view, value, false);
+      valueRef.current = value;
       reconfigureActiveView(view);
       onEditorViewChangeRef.current?.(view);
       reportCursorPosition(view);
@@ -321,7 +392,7 @@ export function ManuscriptEditor({
     documentKey,
     externalValueAddsToHistory,
     externalValueRevision,
-    historyScopeKey,
+    undoScopeKey,
     reconfigureActiveView,
     reportCursorPosition,
     reportHistoryDepth,
@@ -371,33 +442,6 @@ export function ManuscriptEditor({
   }, [documentKey, historyScopeKey, scrollTarget, value]);
 
   return <div ref={hostRef} className={className} />;
-}
-
-/** Parent replacements already carry the intended raw separators in the value ref. */
-const externalReplacement = Annotation.define<boolean>();
-
-/** Project edits back onto the raw text. CodeMirror counts every line separator as one unit. */
-function editedSource(raw: string, update: ViewUpdate): string {
-  if (update.transactions.some((tr) => tr.annotation(externalReplacement))) return raw;
-  if (!raw.includes('\r')) return editorText(update.state.doc);
-  const separator = raw.match(/\r\n?|\n/)?.[0] ?? '\n';
-  let at = 0;
-  let result = '';
-  // All ranges are in the same pre-edit document. Unchanged slices retain mixed endings.
-  update.changes.iterChanges((from, to, _start, _end, inserted) => {
-    const start = sourceOffset(raw, from);
-    const end = sourceOffset(raw, to);
-    // Pasting back the same visible text must not normalize its mixed separators.
-    const unchanged =
-      to > from &&
-      inserted.length === to - from &&
-      raw.slice(start, end).replace(/\r\n?/g, '\n') === inserted.toString();
-    result +=
-      raw.slice(at, start) +
-      (unchanged ? raw.slice(start, end) : inserted.sliceString(0, inserted.length, separator));
-    at = end;
-  });
-  return result + raw.slice(at);
 }
 
 /**

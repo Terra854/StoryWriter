@@ -79,15 +79,24 @@ export interface RevisionAttributionResult {
  * Describes the Preview Revision Result shape used by the Revision history workflow.
  */
 export interface PreviewRevisionResult {
+  preview_token: string;
   world_snapshot?: { metadata: string; raw_facts: string | null } | null;
   revision: RevisionRecord;
   content: string;
+}
+
+/** Carry the UUID and canonical directory originally opened in this workspace. */
+export interface RevisionOwner {
+  project_id: string;
+  resolved_root: string;
 }
 
 /**
  * Describes the Restore Revision Input shape used by the Revision history workflow.
  */
 export interface RestoreRevisionInput {
+  owner: RevisionOwner;
+  previewToken: string;
   revisionId: string;
   expectedCurrentContent?: string | null;
   expectedDiskVersion?: string | null;

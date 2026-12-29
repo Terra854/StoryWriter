@@ -48,6 +48,10 @@ pub struct Request {
 #[derive(Serialize, Debug)]
 pub struct Review {
     pub token: String,
+    /// Reuse the same public label for the suggested filename and the published book.
+    pub public_title: String,
+    /// Only approved public ranges are exposed. No manuscript or file paths are embedded.
+    pub styles: Vec<prose::ProofSpan>,
     pub preview: String,
     pub pdf: Option<String>,
     pub warnings: Vec<String>,
@@ -249,7 +253,7 @@ pub fn review(request: Request, job: &Job) -> Result<Review, String> {
     warnings.extend(notes.into_iter().map(String::from));
     let book = Edition { profile, sections };
     job.progress("Preparing reading copy", 0, 1)?;
-    let preview = prose::text(&book, request.format == "md");
+    let (preview, styles) = prose::text(&book, &request.format, &mut warnings);
     let words = book
         .sections
         .iter()
@@ -286,7 +290,16 @@ pub fn review(request: Request, job: &Job) -> Result<Review, String> {
     let mut files = REVIEWS.lock().map_err(|_| EXPIRED)?;
     files.push_back(Arc::new(file));
     prune(&mut files);
-    Ok(Review { token, preview, pdf, warnings, words, chapters: request.chapters.len() })
+    Ok(Review {
+        token,
+        public_title: book.profile.title,
+        styles,
+        preview,
+        pdf,
+        warnings,
+        words,
+        chapters: request.chapters.len(),
+    })
 }
 
 /// Reject names that would be ambiguous devices or invalid components on another desktop.

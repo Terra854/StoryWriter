@@ -99,6 +99,7 @@ use storytelling_ai_canvas_lib::services::import_export::{
 fn selection(root: &str, folder: &std::path::Path) -> Request {
     Request {
         project_path: root.to_owned(),
+        resolved_root: project_lifecycle::read_workspace(root).unwrap().resolved_root,
         project_id: project_lifecycle::read_workspace(root).unwrap().project_id,
         source_paths: vec![folder.to_string_lossy().into_owned()],
         import_as: "manuscript".into(),
@@ -342,3 +343,7 @@ fn portable_storage_names_keep_the_original_heading() -> Result<(), String> {
     assert!(added[2].item_id.len() < 100);
     Ok(())
 }
+
+/// Review fixtures exercise retry, provenance and owner checks against real temporary projects.
+#[path = "review-recovery.rs"]
+mod recovery;

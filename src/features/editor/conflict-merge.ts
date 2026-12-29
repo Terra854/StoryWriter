@@ -16,8 +16,22 @@ export function recoveryAncestor(tab: OpenDocumentTab, draft: EditorDraft, revie
       typeof draft.savedTitle === 'string');
   return {
     baselineVersion: trusted ? undefined : null,
-    savedTitle: reviewed?.title ?? (trusted ? source.savedTitle! : tab.savedTitle),
-    savedContent: reviewed?.content ?? (trusted ? source.savedContent! : tab.savedContent),
+    // Cleanliness is always measured against the latest disk snapshot. An older base
+    // belongs only to the merge algorithm and the next private checkpoint.
+    savedTitle: reviewed?.title ?? tab.savedTitle,
+    savedContent: reviewed?.content ?? tab.savedContent,
+    mergeAncestor:
+      trusted && source === draft && !reviewed
+        ? { title: draft.savedTitle!, content: draft.savedContent! }
+        : undefined,
+    recoveryDisk:
+      !reviewed && draft.diskVersion !== tab.diskVersion
+        ? {
+            diskVersion: tab.diskVersion,
+            metadataVersion: tab.metadataVersion,
+            factsVersion: tab.factsVersion,
+          }
+        : undefined,
     metadataVersion: source.metadataVersion ?? undefined,
     factsVersion: source.factsVersion ?? undefined,
   };
@@ -118,6 +132,9 @@ function lines(text: string) {
 /** Merge only an identified, versioned pair. Linked offsets and chapter renames still
  * require separate review because a text choice cannot establish a new link position. */
 export function buildMergePlan(tab: OpenDocumentTab, disk: EditorDraft): MergePlan | null {
+  if (tab.mergeAncestor) {
+    tab = { ...tab, savedContent: tab.mergeAncestor.content, savedTitle: tab.mergeAncestor.title };
+  }
   const world = tab.kind === 'worldEntry';
   if (
     (world

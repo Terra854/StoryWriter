@@ -56,3 +56,36 @@ it('cancels stale work after switching mode, discarding or disposing a project',
   expect(save).not.toHaveBeenCalled();
   expect(protect).toHaveBeenCalledTimes(1);
 });
+
+it.each(['after-delay', 'focus-change'] as const)(
+  'replays one due %s save after the batch without another edit',
+  (mode) => {
+    const { save, protect, timers } = fixture();
+    timers.pause();
+    timers.sync('a', 2, mode);
+    timers.blur('a');
+    timers.blur('a');
+    vi.advanceTimersByTime(1500);
+    expect(protect).toHaveBeenCalledExactlyOnceWith('a', 2);
+    expect(save).not.toHaveBeenCalled();
+    timers.resume();
+    timers.resume();
+    expect(save).toHaveBeenCalledExactlyOnceWith('a', 2);
+  },
+);
+
+it('forgets deferred events when their generation, mode, or owner changes', () => {
+  const { save, timers } = fixture();
+  timers.pause();
+  for (const id of ['edited', 'disabled', 'closed']) {
+    timers.sync(id, 1, 'after-delay');
+  }
+  vi.advanceTimersByTime(1100);
+  timers.sync('edited', 2, 'after-delay');
+  timers.sync('disabled', 1, 'manual');
+  timers.remove('closed');
+  timers.resume();
+  expect(save).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1000);
+  expect(save).toHaveBeenCalledExactlyOnceWith('edited', 2);
+});

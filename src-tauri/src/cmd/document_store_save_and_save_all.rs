@@ -1,19 +1,17 @@
-// Exposes Document store save and save all operations as Tauri commands. Command functions
-// deserialize renderer payloads, delegate to services, and return frontend-safe errors.
+//! In-process bulk save compatibility. The desktop records individual guarded acknowledgements.
 use crate::models::document_store_save_and_save_all::{
     SaveAllDocumentsRequest, SaveAllDocumentsResponse,
 };
 
-/// Handles the save all documents Tauri command by validating inputs and delegating to backend
-/// services.
+/// Support old in-process fixture builders without exposing an unguarded desktop command.
 pub fn save_all_documents(
     request: SaveAllDocumentsRequest,
 ) -> Result<SaveAllDocumentsResponse, String> {
     crate::services::document_store::save_and_save_all::save_all_documents(request)
 }
 
-/// Forward ordered editor preconditions without changing the underlying request literal.
-#[tauri::command(rename = "save_all_documents")]
+/// Retain the old ordered validation for native callers only. A partial bulk error cannot
+/// describe the completed items and must never be exposed as a desktop Save All operation.
 pub fn save_all_documents_checked(
     request: SaveAllDocumentsRequest,
     guards: Option<crate::models::document_store_save_and_save_all::SaveAllGuards>,

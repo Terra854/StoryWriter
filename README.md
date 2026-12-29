@@ -127,7 +127,7 @@ npm run test:perf
 npm run bench:editor
 ```
 
-`npm run bench:editor` builds a production preview on port 14345 and runs three sets of 100 measured keys per case using synthetic chapters in Chromium. It prints p50, p95 and maximum intervals for straight and curly punctuation at 50,000 and 200,000 words and a 500-entry catalog case. Close other heavy workloads first. These are local observations. See the [performance audit](docs/performance-and-scalability-audit.md) for the method and limits.
+`npm run bench:editor` builds a production preview on port 14345 and runs three repetitions in Chromium with an offline desktop bridge. The opening test holds 79 reads until the first keystroke lands, then measures when all 80 tabs appear. Typing tests measure 100 keys in the original 50,000 and 200,000 word cases and 30 keys in each additional start/end, LF/CRLF and dense-alias case. Output includes p50, p95, maximum time to the second animation frame and the first-frame and long-task timings for the slowest sample. Close other heavy workloads first. See the [performance audit](docs/performance-and-scalability-audit.md) for the original method and limits.
 
 `npm run build` may emit a Vite large-chunk warning for the main app bundle.
 That warning is currently tracked as a follow-up and does not mean the build

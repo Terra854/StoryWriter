@@ -4442,6 +4442,7 @@ dependencies = [
  "imara-diff",
  "keyring",
  "krilla",
+ "libc",
  "lopdf",
  "pulldown-cmark",
  "regex",

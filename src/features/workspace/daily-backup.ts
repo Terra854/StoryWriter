@@ -8,12 +8,38 @@ interface BackupStatus {
     parent: string;
     last_success: number;
     last_folder: string;
+    last_bytes?: number | null;
+    schedule_id?: string | null;
   } | null;
   error: string | null;
+  available_bytes?: number | null;
+  retired_folder?: string | null;
+  review?: {
+    minimum: number | null;
+    token: string;
+    verified: number;
+    protected: number;
+    bytes: number;
+    recoverable: number;
+    candidates: { name: string; bytes: number }[];
+  } | null;
 }
 
 /** Enabling always requires the writer's explicit destination choice. */
-type BackupAction = { action: 'check' | 'disable' } | { action: 'enable'; parent: string };
+type BackupAction =
+  | { action: 'check' | 'disable' }
+  | { action: 'enable'; parent: string }
+  | { action: 'preview_cleanup'; minimum: number | null }
+  | { action: 'apply_cleanup'; minimum: number; token: string };
+
+/** The storage preview reports file lengths, which exclude allocation and filesystem overhead. */
+export function backupSize(bytes: number | null | undefined) {
+  if (bytes == null || !Number.isFinite(bytes)) return 'unknown';
+  if (bytes < 1024) return bytes.toLocaleString() + ' bytes';
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(1) + ' KiB';
+  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + ' MiB';
+  return (bytes / 1024 ** 3).toFixed(1) + ' GiB';
+}
 
 /** Ignore stale responses after navigation and avoid overlapping polls during a slow copy. */
 export function useDailyBackup(

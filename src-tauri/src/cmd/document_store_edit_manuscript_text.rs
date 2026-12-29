@@ -29,7 +29,15 @@ pub fn edit_manuscript_text_checked(
     let expected = super::project::reviewed_write_version(
         guard.as_ref().and_then(|g| g.expected_disk_version.as_deref()),
     )?;
-    crate::services::document_store::edit_manuscript_text::edit_checked(request, Some(expected))
+    let owner = guard
+        .as_ref()
+        .and_then(|g| g.expected_project_id.as_deref().zip(g.expected_root.as_deref()))
+        .ok_or("save_conflict: Reopen the project before saving this document.")?;
+    crate::services::document_store::edit_manuscript_text::edit_bound(
+        request,
+        Some(expected),
+        Some((owner.0, std::path::Path::new(owner.1))),
+    )
 }
 
 /// Manage only editor recovery data under the private application data directory.

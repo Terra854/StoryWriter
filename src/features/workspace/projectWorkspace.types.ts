@@ -124,6 +124,8 @@ export interface WorkspaceTimelineEvent {
  * Describes the Project Workspace shape used by the Project Workspace workflow.
  */
 export interface ProjectWorkspace {
+  /** Native canonical path pinned at open, independent of the selected path's spelling. */
+  resolved_root?: string;
   project_id: string;
   project_name: string;
   root_path: string;

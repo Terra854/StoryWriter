@@ -35,58 +35,74 @@ pub fn default_app_data_dir() -> PathBuf {
     std::env::temp_dir().join("storywriter")
 }
 
-/// Implements the list recent projects operation for Recent projects.
-pub fn list_recent_projects(app_data_dir: impl AsRef<Path>) -> Result<Vec<RecentProject>, String> {
-    let path = recent_projects_path(app_data_dir.as_ref().to_path_buf());
-    if !path.exists() {
-        return Ok(Vec::new());
+/// Never probe unrelated drives while recording a selection or removing a stale shortcut.
+fn stored_projects(base: &Path) -> Result<Vec<RecentProject>, String> {
+    let path = recent_projects_path(base.to_path_buf());
+    match fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str(&content).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
     }
+}
 
-    let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    let mut projects: Vec<RecentProject> = serde_json::from_str(&contents).unwrap_or_default();
-    let mut refreshed = false;
-    for project in &mut projects {
-        let project_root = Path::new(&project.root_path);
-        let missing = !project_root.join("storywriter.project.json").exists();
-        if project.missing != missing {
-            project.missing = missing;
-            refreshed = true;
-        }
-        if !missing {
-            if let Ok(manifest) = read_manifest(project_root) {
-                let (word_count, story_count) = project_stats_for_root(project_root, &manifest);
-                if project.name != recent_display_name(&manifest) {
-                    project.name = recent_display_name(&manifest);
-                    refreshed = true;
-                }
-                if project.project_id != manifest.id {
-                    project.project_id = manifest.id.clone();
-                    refreshed = true;
-                }
-                if project.last_active_story_id != manifest.active_story_id {
-                    project.last_active_story_id = manifest.active_story_id.clone();
-                    refreshed = true;
-                }
-                if project.last_active_document_id != manifest.active_document_id {
-                    project.last_active_document_id = manifest.active_document_id.clone();
-                    refreshed = true;
-                }
-                if project.word_count != word_count {
-                    project.word_count = word_count;
-                    refreshed = true;
-                }
-                if project.story_count != story_count {
-                    project.story_count = story_count;
-                    refreshed = true;
+/// Serialize only local list mutations. A slow drive must not block a concurrent open.
+static RECENTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Refresh availability and labels from manifests. Never write back an old list after slow I/O.
+pub fn list_recent_projects(app_data_dir: impl AsRef<Path>) -> Result<Vec<RecentProject>, String> {
+    let mut projects = stored_projects(app_data_dir.as_ref())?;
+    for (index, project) in projects.iter_mut().enumerate() {
+        let root = Path::new(&project.root_path);
+        project.missing = !root.join("storywriter.project.json").exists();
+        if let Ok(manifest) = read_manifest(root) {
+            if project.project_id != manifest.id {
+                project.word_count = 0;
+                project.story_count = 0;
+            }
+            // Only the last opened project needs live counts as the author saves. This runs
+            // in the background, without world entries, chapter bodies or session restoration.
+            if index == 0 {
+                if let Ok((words, stories)) = project_stats_for_root(root) {
+                    project.word_count = words;
+                    project.story_count = stories;
+                    let _ = cache_counts(app_data_dir.as_ref(), root, &manifest.id, words, stories);
                 }
             }
+            project.name = recent_display_name(&manifest);
+            project.project_id = manifest.id;
+            project.last_active_story_id = manifest.active_story_id;
+            project.last_active_document_id = manifest.active_document_id;
         }
     }
     projects.sort_by(|left, right| right.last_opened_at.cmp(&left.last_opened_at));
-    if refreshed {
-        write_recent_projects(app_data_dir, &projects)?;
-    }
     Ok(projects)
+}
+
+/// Merge only the refreshed fields into the latest list. Never recreate a removed row.
+fn cache_counts(
+    base: &Path,
+    root: &Path,
+    id: &str,
+    words: u32,
+    stories: u32,
+) -> Result<(), String> {
+    let _lock = RECENTS.lock().map_err(|_| "Recent projects are busy.")?;
+    let mut projects = stored_projects(base)?;
+    if let Some(item) =
+        projects.iter_mut().find(|p| p.project_id == id && Path::new(&p.root_path) == root)
+    {
+        if (item.word_count, item.story_count) != (words, stories) {
+            item.word_count = words;
+            item.story_count = stories;
+            write_recent_projects(base, &projects)?;
+        }
+    }
+    Ok(())
+}
+
+/// Opening a project leaves optional counts to the background Home refresh.
+pub fn remember_for_open(base: &Path, root: &Path) -> Result<Vec<RecentProject>, String> {
+    remember(base, root, &read_manifest(root)?, None)
 }
 
 /// Implements the remember project operation for Recent projects.
@@ -95,17 +111,32 @@ pub fn remember_project(
     root_path: impl AsRef<Path>,
     manifest: &ProjectManifest,
 ) -> Result<Vec<RecentProject>, String> {
-    let app_data_dir = app_data_dir.as_ref();
-    fs::create_dir_all(app_data_dir).map_err(|error| error.to_string())?;
+    let root = root_path.as_ref();
+    remember(app_data_dir.as_ref(), root, manifest, project_stats_for_root(root).ok())
+}
 
+/// Preserve cached counts only while the path and immutable identity both match.
+fn remember(
+    app_data_dir: &Path,
+    root_path: &Path,
+    manifest: &ProjectManifest,
+    stats: Option<(u32, u32)>,
+) -> Result<Vec<RecentProject>, String> {
     // Opening a generated fixture must never promote it into an author's recent projects.
     if manifest.is_test_artifact {
         return remove_recent_project(app_data_dir, root_path);
     }
-    let root_path_ref = root_path.as_ref();
-    let (word_count, story_count) = project_stats_for_root(root_path_ref, manifest);
-    let root_path = root_path_ref.to_string_lossy().to_string();
-    let mut projects = list_recent_projects(app_data_dir)?;
+    let _lock = RECENTS.lock().map_err(|_| "Recent projects are busy.")?;
+    let root_path = root_path.to_string_lossy().to_string();
+    let mut projects = stored_projects(app_data_dir)?;
+    let (word_count, story_count) = stats
+        .or_else(|| {
+            projects
+                .iter()
+                .find(|p| p.root_path == root_path && p.project_id == manifest.id)
+                .map(|p| (p.word_count, p.story_count))
+        })
+        .unwrap_or((0, u32::from(manifest.active_story_id.is_some())));
     projects.retain(|project| project.root_path != root_path);
     projects.insert(
         0,
@@ -144,7 +175,8 @@ pub fn remove_recent_project(
 ) -> Result<Vec<RecentProject>, String> {
     let app_data_dir = app_data_dir.as_ref();
     let root_path = root_path.as_ref().to_string_lossy().to_string();
-    let mut projects = list_recent_projects(app_data_dir)?;
+    let _lock = RECENTS.lock().map_err(|_| "Recent projects are busy.")?;
+    let mut projects = stored_projects(app_data_dir)?;
     projects.retain(|project| project.root_path != root_path);
     write_recent_projects(app_data_dir, &projects)?;
     Ok(projects)
@@ -163,15 +195,60 @@ fn write_recent_projects(
     super::atomic_write::write_atomic(path, format!("{contents}\n").as_bytes())
 }
 
-/// Implements the project stats for root operation for Recent projects.
-fn project_stats_for_root(root: &Path, manifest: &ProjectManifest) -> (u32, u32) {
-    match super::project_lifecycle::read_workspace(root) {
-        Ok(workspace) => {
-            let word_count =
-                workspace.documents.iter().map(|document| document.word_count as u32).sum();
-            let story_count = workspace.stories.len() as u32;
-            (word_count, story_count)
+/// Count saved chapter metadata only. Damaged optional statistics leave the last count intact.
+fn project_stats_for_root(root: &Path) -> Result<(u32, u32), String> {
+    #[derive(serde::Deserialize)]
+    struct Count {
+        word_count: u64,
+    }
+    let mut words = 0u32;
+    let mut stories = 0u32;
+    for entry in fs::read_dir(root.join("stories")).map_err(|e| e.to_string())? {
+        let story = entry.map_err(|e| e.to_string())?.path();
+        if !story.join("story.json").is_file() {
+            continue;
         }
-        Err(_) => (0, u32::from(manifest.active_story_id.is_some())),
+        stories += 1;
+        let folder = story.join("manuscript");
+        if !folder.is_dir() {
+            continue;
+        }
+        for count in super::json_store::read_metadata_folder(&folder, &|| Ok(()), |path| {
+            super::json_store::read_json::<Count>(path).map(Some)
+        })? {
+            words = words.saturating_add(count.word_count.try_into().unwrap_or(u32::MAX));
+        }
+    }
+    Ok((words, stories))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::project_store::project_lifecycle::{create_project, save_document};
+
+    /// Background refresh touches only the latest project's counts. Choosing a project must
+    /// not depend on the health, existence or current word count of a different project.
+    #[test]
+    fn deferred_counts_are_bound_to_the_selected_project() {
+        let home = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let first = create_project(base.path(), "Earlier").unwrap();
+        let second = create_project(base.path(), "Latest").unwrap();
+        save_document(&first.path, "story-main", "chapter-1", "one two").unwrap();
+        remember_project_from_root(home.path(), &first.path).unwrap();
+        save_document(&first.path, "story-main", "chapter-1", "one two three").unwrap();
+        save_document(&second.path, "story-main", "chapter-1", "four").unwrap();
+        let opened = remember_for_open(home.path(), Path::new(&second.path)).unwrap();
+        assert_eq!((opened[0].word_count, opened[1].word_count), (0, 2));
+        let background = list_recent_projects(home.path()).unwrap();
+        assert_eq!((background[0].word_count, background[1].word_count), (1, 2));
+        remember_for_open(home.path(), Path::new(&first.path)).unwrap();
+        let reopened = list_recent_projects(home.path()).unwrap();
+        assert_eq!((reopened[0].word_count, reopened[1].word_count), (3, 1));
+        // A late refresh cannot put back a removed shortcut.
+        remove_recent_project(home.path(), &first.path).unwrap();
+        cache_counts(home.path(), Path::new(&first.path), &first.id.to_string(), 9, 1).unwrap();
+        assert_eq!(stored_projects(home.path()).unwrap().len(), 1);
     }
 }

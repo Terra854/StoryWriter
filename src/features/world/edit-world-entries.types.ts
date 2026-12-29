@@ -33,6 +33,8 @@ export interface WorldEntryFactDraft {
  */
 export interface WorldEntryDetails {
   disk_version?: string;
+  metadata_version?: string;
+  facts_version?: string;
   assessments?: {
     classification: string;
     eligible: boolean;
@@ -43,6 +45,17 @@ export interface WorldEntryDetails {
   notes: string;
   facts: WorldEntryFactDraft[];
   workspace: ProjectWorkspace;
+}
+
+/** Single-entry acknowledgement, independent of workspace and fact projections. */
+export interface WorldTabSnapshot {
+  disk_version: string;
+  metadata_version: string;
+  facts_version: string;
+  entry: WorkspaceWorldEntry;
+  notes: string;
+  fact_count: number;
+  citation_count: number;
 }
 
 /**
@@ -63,6 +76,8 @@ export interface WorldEntryDraft {
  */
 export interface SaveWorldEntryInput extends WorldEntryDraft {
   entryId: string;
+  projectId?: string;
+  resolvedRoot?: string;
   diskVersion?: string | null;
   revisionSource?: string | null;
   revisionSummary?: string | null;

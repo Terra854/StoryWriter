@@ -2,6 +2,8 @@
  * Connects the root React component to the StoryWriter shell. It keeps the entry point stable
  * while the workspace implementation evolves underneath.
  */
+import { SaveBatchRecovery } from './features/editor/save-batch-recovery';
+import { beginSaveBatch } from './features/editor/save-batch';
 import { readSessionTabs } from './features/editor/session-reads';
 import {
   countManuscriptWords as countWords,
@@ -20,6 +22,7 @@ import { useAcknowledgedAutosave } from './features/settings/settings-management
 import { createAutosaveTimers } from './features/editor/autosave';
 import { applyScene, checkSceneTabs, type SceneRequest } from './features/editor/scene-change';
 import { useDraftProtection } from './features/editor/use-draft-protection';
+import { recoveryAncestor } from './features/editor/conflict-merge';
 import type { EditorDraft } from './features/editor/edit-manuscript-text.api';
 import { open } from '@tauri-apps/plugin-dialog';
 import { AppShell } from './app/AppShell';
@@ -65,6 +68,8 @@ import {
   acceptWorldEntryEditProposal,
   proposeWorldEntryEdit,
   readWorldEntry,
+  readWorldTab,
+  saveWorldNotes,
   rejectWorldEntryEditProposal,
   updateWorldEntry,
 } from './features/world/edit-world-entries.api';
@@ -120,7 +125,6 @@ import {
   documentTabId,
   acknowledgeWorldMemory,
   markOpenDocumentTabSaved,
-  openDocumentTabPersistenceInput,
   applyChapterVersionChanges,
   updateOpenDocumentTab,
   upsertOpenDocumentTab,
@@ -173,6 +177,7 @@ interface UnavailableTab {
   index: number;
   reason: string;
   preferred: boolean;
+  loading?: boolean;
 }
 
 /** One result per tab at the start of Save All, even after an early failure. */
@@ -181,6 +186,32 @@ interface BatchOutcome {
   title: string;
   status: 'saved' | 'failed' | 'conflicted' | 'skipped';
   reason?: string;
+}
+
+/** The close prompt and Save All each own an exclusive set of permitted writes. */
+type SaveIntent = 'manual' | 'automatic' | 'close' | 'batch';
+
+/** A committed document stays committed even if its private recovery update fails. */
+interface SaveResult {
+  status: 'saved' | 'skipped' | 'failed';
+  committedVersion?: string;
+  reason?: string;
+}
+
+/** Compare all open tabs with the submitted snapshots after the last asynchronous step. */
+function reconcileBatch(results: BatchOutcome[], tabs: OpenDocumentTab[]) {
+  const rows = new Map(results.map((row) => [row.id, row]));
+  const warning = 'Newer changes are still unsaved.';
+  for (const { id, title, dirty } of tabs) {
+    if (!dirty) continue;
+    const row = rows.get(id);
+    if (!row) {
+      rows.set(id, { id, title, status: 'skipped', reason: warning });
+    } else if (row.status === 'saved' && !row.reason?.includes(warning)) {
+      rows.set(id, { ...row, reason: [row.reason, warning].filter(Boolean).join(' ') });
+    }
+  }
+  return [...rows.values()];
 }
 
 /**
@@ -214,7 +245,12 @@ function documentInputFromContent(document: ProjectDocumentContent): OpenDocumen
 /**
  * Renders or coordinates document Input From World Entry Details for the App UI flow.
  */
-function documentInputFromWorldEntryDetails(details: WorldEntryDetails): OpenDocumentTabInput {
+function documentInputFromWorldEntryDetails(
+  details: Pick<
+    WorldEntryDetails,
+    'entry' | 'notes' | 'disk_version' | 'metadata_version' | 'facts_version'
+  >,
+): OpenDocumentTabInput {
   return {
     kind: 'worldEntry',
     storyId: null,
@@ -223,6 +259,8 @@ function documentInputFromWorldEntryDetails(details: WorldEntryDetails): OpenDoc
     title: details.entry.name,
     content: details.notes,
     diskVersion: details.disk_version,
+    metadataVersion: details.metadata_version,
+    factsVersion: details.facts_version,
     wordCount: countWords(details.notes),
     sceneCount: countScenes(details.notes),
     lastSavedAt: null,
@@ -283,10 +321,16 @@ function assistantLoadedDocumentKey(document: AssistantLoadedDocumentInput): str
 }
 
 /** Read a qualified tab without touching workspace state until the entire replacement is ready. */
-async function readSessionTab(path: string, tab: WorkspaceOpenDocumentTab) {
+async function readSessionTab(
+  path: string,
+  tab: WorkspaceOpenDocumentTab,
+  scope: Pick<ProjectWorkspace, 'project_id' | 'resolved_root'>,
+) {
   let input: OpenDocumentTabInput;
   if (tab.kind === 'world_entry' && tab.entry_id) {
-    input = documentInputFromWorldEntryDetails(await readWorldEntry(path, tab.entry_id));
+    input = documentInputFromWorldEntryDetails(
+      await readWorldTab(path, tab.entry_id, scope.project_id, scope.resolved_root),
+    );
   } else if (tab.story_id && tab.document_id) {
     input = documentInputFromContent(
       await readProjectDocument(path, tab.story_id, tab.document_id),
@@ -324,31 +368,32 @@ function projectTabSession(
   return JSON.stringify({ identities, activeTabId });
 }
 
-/** Stage all reads off-screen. Missing persisted tabs remain individually retryable. */
-async function loadProjectWorkspace(path: string) {
+/** Stage only the preferred body. Reserve every other identity in the persisted order. */
+async function loadProjectWorkspace(path: string, expectedId: string) {
   const workspace = await getWorkspaceSummary(path);
+  if (workspace.project_id !== expectedId) {
+    throw new Error('The selected project changed while opening. Choose its folder again.');
+  }
   const unavailable: UnavailableTab[] = [];
   let tabs: OpenDocumentTab[];
   if (workspace.tabs_initialized) {
-    const reads = await readSessionTabs(
-      workspace.open_tabs ?? [],
-      workspace.active_tab_id,
-      async (tab, index) => {
-        try {
-          return await readSessionTab(path, tab);
-        } catch (error) {
-          unavailable.push({
-            tab,
-            index,
-            reason: String(error),
-            preferred: tab.id === workspace.active_tab_id,
-          });
-          return null;
-        }
-      },
+    const saved = workspace.open_tabs ?? [];
+    const first = Math.max(
+      0,
+      saved.findIndex((tab) => tab.id === workspace.active_tab_id),
     );
-    unavailable.sort((a, b) => a.index - b.index);
-    tabs = reads.filter((tab): tab is OpenDocumentTab => tab !== null);
+    tabs = [];
+    for (const [index, tab] of saved.entries()) {
+      if (index !== first) {
+        unavailable.push({ tab, index, reason: '', preferred: false, loading: true });
+        continue;
+      }
+      try {
+        tabs.push(await readSessionTab(path, tab, workspace));
+      } catch (error) {
+        unavailable.push({ tab, index, reason: String(error), preferred: true });
+      }
+    }
   } else {
     try {
       const document = await readActiveDocument(path);
@@ -397,17 +442,35 @@ function App() {
     },
     [],
   );
-  const savingTargets = useRef(new Map<string, Promise<OpenDocumentTabInput | null>>());
+  const savingTargets = useRef(new Map<string, Promise<SaveResult>>());
   const saveFailures = useRef(new Map<string, string>());
-  const restoredGeneration = useRef(new Map<string, number>());
+  // Recovered drafts and unsuccessful batch rows require an explicit save or a fresh edit.
+  const reviewGeneration = useRef(new Map<string, number>());
   const closeDecisions = useRef(new Map<string, number>());
   const transitionEpoch = useRef(0);
   const pendingOpen = useRef(false);
   const [workspaceGeneration, setWorkspaceGeneration] = useState(0);
   const batchBusy = useRef(false);
+  // A synchronous guard also covers calls between a close decision and the next React render.
+  const closeBusy = useRef(false);
+  const canSave = useCallback((intent: SaveIntent) => {
+    return closeBusy.current === (intent === 'close') && batchBusy.current === (intent === 'batch');
+  }, []);
   const [batchReport, setBatchReport] = useState<BatchOutcome[]>([]);
   const [rescuePath, setRescuePath] = useState<string | null>(null);
-  const [unavailableTabs, setUnavailableTabs] = useState<UnavailableTab[]>([]);
+  const [unavailableTabs, renderMissing] = useState<UnavailableTab[]>([]);
+  // Hydration can settle several reads between renders. Resolve each against the current slots,
+  // including any position changes caused by the author closing or deleting a tab.
+  const missingSlots = useRef<UnavailableTab[]>([]);
+  const setUnavailableTabs = useCallback(
+    (change: UnavailableTab[] | ((rows: UnavailableTab[]) => UnavailableTab[])) => {
+      const next = typeof change === 'function' ? change(missingSlots.current) : change;
+      missingSlots.current = next;
+      renderMissing(next);
+    },
+    [],
+  );
+  const hydrationScope = useRef<ProjectWorkspace | null>(null);
   const [sessionWarning, setSessionWarning] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const persistedSession = useRef<string | null>(null);
@@ -481,7 +544,7 @@ function App() {
     (current: OpenDocumentTab, draft: EditorDraft, reload: boolean, baseline?: EditorDraft) => {
       const saved = reload ? draft : baseline;
       // Restore is a review action. Leave the recovered generation unsaved until save or another edit.
-      if (!reload) restoredGeneration.current.set(current.id, current.generation + 1);
+      if (!reload) reviewGeneration.current.set(current.id, current.generation + 1);
       if (saved) setLaunchError(null);
       setOpenDocumentTabs((tabs) =>
         tabs.map((tab) =>
@@ -499,6 +562,7 @@ function App() {
                 wordCount: countWords(draft.content),
                 sceneCount: countScenes(draft.content),
                 diskVersion: draft.diskVersion ?? tab.diskVersion,
+                ...recoveryAncestor(tab, draft, saved),
                 ...(saved
                   ? {
                       savedContent: saved.content,
@@ -517,6 +581,7 @@ function App() {
   );
   const {
     checkpointTab,
+    sessionFor,
     clearCheckpoint,
     dialog: recoveryDialog,
     status: recoveryStatus,
@@ -528,6 +593,7 @@ function App() {
     adoptDraft,
     setLaunchError,
     saveFailures,
+    workspace?.resolved_root,
   );
 
   const activeOpenTab = openDocumentTabs.find((tab) => tab.id === activeDocumentTabId) ?? null;
@@ -581,15 +647,18 @@ function App() {
 
   // A deliberate new selection supersedes a missing tab's preferred selection, while
   // its saved position and retry action survive until the document can be opened.
-  const acknowledgeTabChoice = useCallback((id: string) => {
-    setUnavailableTabs((missing) =>
-      missing.length
-        ? missing
-            .filter((row) => row.tab.id !== id)
-            .map((row) => (row.preferred ? { ...row, preferred: false } : row))
-        : missing,
-    );
-  }, []);
+  const acknowledgeTabChoice = useCallback(
+    (id: string) => {
+      setUnavailableTabs((missing) =>
+        missing.length
+          ? missing
+              .filter((row) => row.tab.id !== id)
+              .map((row) => (row.preferred ? { ...row, preferred: false } : row))
+          : missing,
+      );
+    },
+    [setUnavailableTabs],
+  );
 
   const focusOpenTab = useCallback(
     (tab: OpenDocumentTab) => {
@@ -614,17 +683,74 @@ function App() {
     [acknowledgeTabChoice],
   );
 
+  // Start background reads only after the preferred document has reached the workspace.
+  // A project object is unique even when reopening the same directory in this window.
+  useEffect(() => {
+    const scope = hydrationScope.current;
+    if (!project || !scope) return;
+    const queue = missingSlots.current.filter((slot) => slot.loading).map((slot) => slot.tab);
+    if (!queue.length) return;
+    let disposed = false;
+    const current = () => !disposed && useAppStore.getState().project === project;
+    void readSessionTabs(queue, null, async (tab) => {
+      if (!current()) return;
+      try {
+        const loaded = await readSessionTab(project.path, tab, scope);
+        if (!current()) return;
+        const missing = missingSlots.current;
+        const pos = missing.findIndex((row) => row.tab.id === tab.id && row.loading);
+        if (pos < 0) return;
+        const tabs = latestTabs.current;
+        setUnavailableTabs(missing.filter((row) => row.tab.id !== tab.id));
+        if (tabs.some((open) => open.id === tab.id)) return;
+        const next = [...tabs];
+        next.splice(missing[pos].index - pos, 0, loaded);
+        setOpenDocumentTabs(next);
+        // When the preferred tab was unreadable, leave its selection reserved for retry.
+        if (!tabs.length) {
+          setActiveDocumentTabId(loaded.id);
+          setActiveDocument(documentContentFromTab(loaded));
+          setDocumentTitle(loaded.title);
+          setDocumentContent(loaded.content);
+          setWorkspace(
+            (previous) =>
+              previous && {
+                ...previous,
+                active_tab_id: loaded.id,
+                active_story_id: loaded.storyId,
+                active_document_id: loaded.documentId,
+              },
+          );
+        }
+      } catch (error) {
+        if (current())
+          setUnavailableTabs((rows) =>
+            rows.map((row) =>
+              row.tab.id === tab.id && row.loading
+                ? { ...row, loading: false, reason: String(error) }
+                : row,
+            ),
+          );
+      }
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [project, setOpenDocumentTabs, setUnavailableTabs]);
+
   // A retry inserts only its own identity, using current drafts rather than the original load.
   const retrySessionTab = useCallback(
     async (item: UnavailableTab, activate = false) => {
       if (!project) return;
       try {
-        const loaded = await readSessionTab(project.path, item.tab);
+        const scope = hydrationScope.current;
+        if (!scope) return;
+        const loaded = await readSessionTab(project.path, item.tab, scope);
         if (useAppStore.getState().project !== project) return;
         const existing = latestTabs.current.find((tab) => tab.id === loaded.id);
         if (!existing) {
           const next = [...latestTabs.current];
-          const missingBefore = unavailableTabs.filter(
+          const missingBefore = missingSlots.current.filter(
             (tab) => tab.index < item.index && !next.some((open) => open.id === tab.tab.id),
           ).length;
           next.splice(item.index - missingBefore, 0, loaded);
@@ -641,7 +767,7 @@ function App() {
         );
       }
     },
-    [activeDocumentTabId, focusOpenTab, project, setOpenDocumentTabs, unavailableTabs],
+    [activeDocumentTabId, focusOpenTab, project, setOpenDocumentTabs, setUnavailableTabs],
   );
 
   const activateLoadedDocument = useCallback(
@@ -705,7 +831,7 @@ function App() {
       let failed: UnavailableTab | undefined;
       if (fallback && !latestTabs.current.some((tab) => tab.id === fallback.id)) {
         try {
-          loaded = await readSessionTab(project.path, fallback);
+          loaded = await readSessionTab(project.path, fallback, nextWorkspace);
         } catch (error) {
           failed = {
             tab: fallback,
@@ -756,7 +882,7 @@ function App() {
         setSavingDocument(false);
       }
     },
-    [setOpenDocumentTabs, project],
+    [setOpenDocumentTabs, setUnavailableTabs, project],
   );
 
   const removeRecentProjectFromHome = useCallback(
@@ -851,6 +977,7 @@ function App() {
       if (!project) return null;
 
       if (!tabToSave.title.trim()) {
+        saveFailures.current.set(tabToSave.id, 'Document title is required before saving.');
         setLaunchError('Document title is required before saving.');
         return null;
       }
@@ -871,30 +998,35 @@ function App() {
         if (tabToSave.kind === 'worldEntry') {
           const entryId = tabToSave.entryId;
           if (!entryId) throw new Error('World entry id is required before saving.');
-          const currentDetails = await readWorldEntry(project.path, entryId);
-          const saved = await updateWorldEntry(project.path, {
+          const saved = await saveWorldNotes(project.path, {
+            projectId: project.id,
+            resolvedRoot: workspace?.resolved_root,
             entryId,
-            categoryId: currentDetails.entry.category_id,
             name: tabToSave.title,
-            aliases: currentDetails.entry.aliases ?? [],
-            status: currentDetails.entry.status || 'draft',
-            summary: currentDetails.entry.summary ?? '',
             notes: tabToSave.content,
             diskVersion: tabToSave.diskVersion,
             revisionSource: tabToSave.revisionSource,
             revisionSummary: tabToSave.revisionSummary,
-            facts: currentDetails.facts ?? [],
           });
           if (useAppStore.getState().project !== project) return null;
           savedInput = documentInputFromWorldEntryDetails(saved);
           setWorkspace((current) =>
-            current ? { ...current, world_entries: saved.workspace.world_entries } : current,
+            current
+              ? {
+                  ...current,
+                  world_entries: current.world_entries?.map((entry) =>
+                    entry.id === entryId ? saved.entry : entry,
+                  ),
+                }
+              : current,
           );
         } else {
           if (!tabToSave.storyId || !tabToSave.documentId) {
             throw new Error('Document id is required before saving manuscript text.');
           }
           const saved = await saveManuscriptText(project.path, {
+            projectId: project.id,
+            resolvedRoot: workspace?.resolved_root,
             storyId: tabToSave.storyId,
             documentId: tabToSave.documentId,
             title: tabToSave.title,
@@ -930,9 +1062,18 @@ function App() {
         setOpenDocumentTabs((tabs) => markOpenDocumentTabSaved(tabs, savedInput, tabToSave));
         const current = latestTabs.current.find((tab) => tab.id === tabToSave.id);
         saveFailures.current.delete(tabToSave.id);
-        if (current?.dirty) await checkpointTab(current);
-        else if (current?.diskVersion) await clearCheckpoint(current);
-        return savedInput;
+        const acknowledgement: SaveResult = {
+          status: 'saved',
+          committedVersion: savedInput.diskVersion ?? undefined,
+        };
+        if (current?.dirty) {
+          if (!(await checkpointTab(current)))
+            acknowledgement.reason = 'Could not protect the newer changes. Review recovery.';
+        } else if (current?.diskVersion && !(await clearCheckpoint(current))) {
+          acknowledgement.reason =
+            'Could not clear the private recovery copy. Open this tab and retry the recovery update.';
+        }
+        return acknowledgement;
       } catch (err: unknown) {
         if (useAppStore.getState().project !== project) return null;
         saveFailures.current.set(tabToSave.id, String(err));
@@ -945,34 +1086,56 @@ function App() {
           ),
         );
         const current = latestTabs.current.find((tab) => tab.id === tabToSave.id);
-        if (current?.dirty) await checkpointTab(current);
+        if (current?.dirty && !(await checkpointTab(current)))
+          saveFailures.current.set(tabToSave.id, String(err) + ' Could not protect the draft.');
         return null;
       } finally {
         if (savingActiveTab && useAppStore.getState().project === project) setSavingDocument(false);
       }
     },
-    [activeDocumentTabId, project, setOpenDocumentTabs, checkpointTab, clearCheckpoint],
+    [
+      activeDocumentTabId,
+      project,
+      setOpenDocumentTabs,
+      checkpointTab,
+      clearCheckpoint,
+      workspace?.resolved_root,
+    ],
   );
 
   // Queue only this target. A second save uses the first acknowledgement as its disk precondition.
   const saveOpenDocumentTab = useCallback(
-    async (submitted: OpenDocumentTab, pendingClose = false, automatic = false) => {
-      if (!project) return null;
+    async (submitted: OpenDocumentTab, intent: SaveIntent = 'manual'): Promise<SaveResult> => {
+      if (!project || !canSave(intent))
+        return { status: 'skipped', reason: 'A save or close is pending.' };
       const key = JSON.stringify([project.path, submitted.id]);
       const prior = savingTargets.current.get(key);
-      const work = (async () => {
-        if (prior && !(await prior)) return null;
+      const work = (async (): Promise<SaveResult> => {
+        const previous = prior && (await prior);
+        if (previous?.status === 'failed') return previous;
         const current = latestTabs.current.find((tab) => tab.id === submitted.id);
-        if (!current || useAppStore.getState().project !== project) return null;
-        if (!current.dirty) return openDocumentTabPersistenceInput(current);
-        // Never enqueue a stale snapshot behind a more recent save for the same document.
-        const snapshot =
-          prior || current.diskVersion !== submitted.diskVersion ? current : submitted;
+        // A queued write can inherit an acknowledged baseline, never another generation's text.
+        if (
+          !canSave(intent) ||
+          !current ||
+          current.generation !== submitted.generation ||
+          useAppStore.getState().project !== project
+        )
+          return { status: 'skipped', reason: 'Draft changed during Save All. Review and retry.' };
+        if (!current.dirty)
+          return previous?.status === 'saved'
+            ? previous
+            : { status: 'saved', committedVersion: current.diskVersion ?? undefined };
         const source =
-          automatic && !snapshot.revisionSource
-            ? { ...snapshot, revisionSource: 'autosave', revisionSummary: 'Automatic save' }
-            : snapshot;
-        return writeSubmittedTab(source, pendingClose);
+          intent === 'automatic' && !current.revisionSource
+            ? { ...current, revisionSource: 'autosave', revisionSummary: 'Automatic save' }
+            : current;
+        return (
+          (await writeSubmittedTab(source, intent === 'close')) ?? {
+            status: 'failed',
+            reason: saveFailures.current.get(submitted.id) ?? 'Could not save the document.',
+          }
+        );
       })();
       savingTargets.current.set(key, work);
       try {
@@ -981,7 +1144,7 @@ function App() {
         if (savingTargets.current.get(key) === work) savingTargets.current.delete(key);
       }
     },
-    [project, writeSubmittedTab],
+    [project, writeSubmittedTab, canSave],
   );
 
   const [finishingClose, setFinishingClose] = useState(false);
@@ -997,15 +1160,13 @@ function App() {
       !tab?.dirty ||
       tab.generation !== generation ||
       !tab.diskVersion ||
-      batchBusy.current ||
-      dirtyCloseFlow ||
-      finishingClose ||
+      !canSave('automatic') ||
       saveFailures.current.has(id) ||
-      restoredGeneration.current.get(id) === generation ||
+      reviewGeneration.current.get(id) === generation ||
       !tab.title.trim()
     )
       return;
-    void saveOpenDocumentTab(tab, false, true);
+    void saveOpenDocumentTab(tab, 'automatic');
   });
   useEffect(() => {
     const clock = createAutosaveTimers(
@@ -1014,7 +1175,7 @@ function App() {
     );
     timers.current = clock;
     saveFailures.current.clear();
-    restoredGeneration.current.clear();
+    reviewGeneration.current.clear();
     return () => {
       clock.dispose();
       timers.current = null;
@@ -1025,7 +1186,7 @@ function App() {
     for (const tab of openDocumentTabs) {
       if (!tab.dirty) {
         saveFailures.current.delete(tab.id);
-        restoredGeneration.current.delete(tab.id);
+        reviewGeneration.current.delete(tab.id);
         continue;
       }
       dirty.add(tab.id);
@@ -1038,8 +1199,8 @@ function App() {
     timers.current?.retain(dirty);
     for (const id of saveFailures.current.keys())
       if (!dirty.has(id)) saveFailures.current.delete(id);
-    for (const id of restoredGeneration.current.keys())
-      if (!dirty.has(id)) restoredGeneration.current.delete(id);
+    for (const id of reviewGeneration.current.keys())
+      if (!dirty.has(id)) reviewGeneration.current.delete(id);
   }, [openDocumentTabs, mode, project, dirtyCloseFlow, finishingClose]);
   useEffect(() => {
     if (!activeDocumentTabId || mode !== 'focus-change') return;
@@ -1061,53 +1222,100 @@ function App() {
 
   const saveActiveDocument = useCallback(async () => {
     if (!activeOpenTab) return false;
-    return Boolean(await saveOpenDocumentTab(activeOpenTab));
+    return (await saveOpenDocumentTab(activeOpenTab)).status === 'saved';
   }, [activeOpenTab, saveOpenDocumentTab]);
 
   // Protect the whole batch before the first project write. Stop after a failure so the author
   // can review its cause, while later tabs remain protected and individually accounted for.
-  const saveAllOpenDocuments = useCallback(async () => {
-    if (!project || batchBusy.current) return false;
-    const submitted = latestTabs.current.filter((tab) => tab.dirty);
-    if (!submitted.length) return true;
-    batchBusy.current = true;
-    setBatchReport([]);
-    try {
-      const protectedTabs = await Promise.all(submitted.map((tab) => checkpointTab(tab)));
-      if (useAppStore.getState().project !== project) return false;
-      const results: BatchOutcome[] = submitted.map(({ id, title }, index) => ({
-        id,
-        title,
-        status: protectedTabs[index] ? 'skipped' : 'failed',
-        reason: protectedTabs[index] ? undefined : 'Could not protect the draft before saving.',
-      }));
-      if (protectedTabs.every(Boolean)) {
-        for (const [index, tab] of submitted.entries()) {
-          const current = latestTabs.current.find((open) => open.id === tab.id);
-          if (!current || current.generation !== tab.generation) {
-            results[index].reason = 'Draft changed during Save All. Review and retry.';
-            continue;
-          }
-          const saved = await saveOpenDocumentTab(current);
-          if (useAppStore.getState().project !== project) return false;
-          if (!saved) {
-            const reason = saveFailures.current.get(tab.id) ?? 'Could not save the document.';
-            results[index].status = /conflict/i.test(reason) ? 'conflicted' : 'failed';
-            results[index].reason = reason;
-            break;
-          }
-          results[index].status = 'saved';
-          if (latestTabs.current.find((open) => open.id === tab.id)?.dirty) {
-            results[index].reason = 'Newer changes are still unsaved.';
+  const saveAllOpenDocuments = useCallback(
+    async (targetId?: string) => {
+      if (!project || !canSave('manual') || useAppStore.getState().project !== project)
+        return false;
+      const submitted = latestTabs.current.filter(
+        (tab) => tab.dirty && (!targetId || tab.id === targetId),
+      );
+      if (!submitted.length) return !latestTabs.current.some((tab) => tab.dirty);
+      batchBusy.current = true;
+      const clock = timers.current;
+      clock?.pause();
+      if (!targetId) setBatchReport([]);
+      try {
+        const protectedTabs = await Promise.all(submitted.map((tab) => checkpointTab(tab)));
+        if (useAppStore.getState().project !== project) return false;
+        const results: BatchOutcome[] = submitted.map(({ id, title }, index) => ({
+          id,
+          title,
+          status: protectedTabs[index] ? 'skipped' : 'failed',
+          reason: protectedTabs[index]
+            ? 'Another draft could not be protected. Review and retry.'
+            : 'Could not protect the draft before saving.',
+        }));
+        let batch: Awaited<ReturnType<typeof beginSaveBatch>> | undefined;
+        if (protectedTabs.every(Boolean)) {
+          try {
+            batch = await beginSaveBatch(workspace, submitted, sessionFor);
+          } catch (error) {
+            for (const row of results)
+              row.reason = 'Could not start the Save All record. ' + String(error);
           }
         }
+        if (batch) {
+          for (const [index, tab] of submitted.entries()) {
+            if (useAppStore.getState().project !== project) return false;
+            const row = results[index];
+            const saved = await saveOpenDocumentTab(tab, 'batch');
+            if (useAppStore.getState().project !== project) return false;
+            row.reason = saved.reason;
+            row.status =
+              saved.status === 'failed' && /conflict/i.test(saved.reason ?? '')
+                ? 'conflicted'
+                : saved.status;
+            try {
+              await batch.record(row, saved.committedVersion);
+            } catch (error) {
+              row.reason = [row.reason, 'Could not update the Save All record.', String(error)]
+                .filter(Boolean)
+                .join(' ');
+            }
+            if (row.status === 'failed' || row.status === 'conflicted') {
+              for (const skipped of results.slice(index + 1))
+                skipped.reason =
+                  'An earlier document could not be saved. Retry this document separately.';
+              break;
+            }
+          }
+          try {
+            await batch.finish(reconcileBatch(results, latestTabs.current));
+          } catch (error) {
+            results[0].reason = [
+              results[0].reason,
+              'Could not finish the Save All record.',
+              String(error),
+            ]
+              .filter(Boolean)
+              .join(' ');
+          }
+        }
+        if (useAppStore.getState().project !== project) return false;
+        // Do not let an unexpired timer silently retry a failed or skipped snapshot.
+        for (const [index, tab] of submitted.entries()) {
+          if (results[index].status !== 'saved')
+            reviewGeneration.current.set(tab.id, tab.generation);
+        }
+        const rows = targetId
+          ? batchReport.map((row) => (row.id === targetId ? results[0] : row))
+          : results;
+        // Recording the final result is asynchronous too. Typing during that write counts.
+        const final = reconcileBatch(rows, latestTabs.current);
+        setBatchReport(final);
+        return final.every((row) => row.status === 'saved' && !row.reason);
+      } finally {
+        batchBusy.current = false;
+        clock?.resume();
       }
-      setBatchReport(results);
-      return results.every((result) => result.status === 'saved' && !result.reason);
-    } finally {
-      batchBusy.current = false;
-    }
-  }, [checkpointTab, project, saveOpenDocumentTab]);
+    },
+    [batchReport, canSave, checkpointTab, project, saveOpenDocumentTab, sessionFor, workspace],
+  );
 
   const createProjectStory = useCallback(
     async (input: CreateStoryInput) => {
@@ -1480,7 +1688,11 @@ function App() {
 
       try {
         setLaunchError(null);
-        const result = await updateWorldEntry(project.path, input);
+        const result = await updateWorldEntry(project.path, {
+          ...input,
+          projectId: project.id,
+          resolvedRoot: workspace?.resolved_root,
+        });
         if (useAppStore.getState().project !== project) return null;
         setWorkspace(result.workspace);
         void loadRecentProjects();
@@ -1490,7 +1702,7 @@ function App() {
         throw err;
       }
     },
-    [loadRecentProjects, project],
+    [loadRecentProjects, project, workspace?.resolved_root],
   );
 
   const setProjectContextEntryPin = useCallback(
@@ -1499,17 +1711,41 @@ function App() {
 
       try {
         setLaunchError(null);
-        const result = await setContextEntryPin(project.path, entryId, pinned);
+        const tab = latestTabs.current.find((item) => item.entryId === entryId);
+        if (tab?.saving || tab?.pendingClose) throw Error('Wait for this entry to finish saving.');
+        const diskVersion = tab
+          ? tab.diskVersion
+          : (await readWorldTab(project.path, entryId, project.id, workspace?.resolved_root))
+              .disk_version;
         if (useAppStore.getState().project !== project) return null;
-        setWorkspace(result.workspace);
-        void loadRecentProjects();
+        const result = await setContextEntryPin(project.path, entryId, pinned, {
+          projectId: project.id,
+          resolvedRoot: workspace?.resolved_root,
+          diskVersion,
+        });
+        if (useAppStore.getState().project !== project) return null;
+        setWorkspace((current) =>
+          current
+            ? {
+                ...current,
+                world_entries: current.world_entries?.map((entry) =>
+                  entry.id === entryId ? result.entry : entry,
+                ),
+              }
+            : current,
+        );
+        // An in-flight author edit belongs to the tab, never to the pin acknowledgement.
+        const input = documentInputFromWorldEntryDetails(result);
+        setOpenDocumentTabs((tabs) =>
+          tabs.map((candidate) => acknowledgeWorldMemory(candidate, input, diskVersion)),
+        );
         return result;
       } catch (err: unknown) {
         if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
-    [loadRecentProjects, project],
+    [project, setOpenDocumentTabs, workspace?.resolved_root],
   );
 
   const attachSelectedOpenSnapshotsToAssistantInput = useCallback(
@@ -1955,6 +2191,7 @@ function App() {
       );
       setOpenDocumentTabs(tabs);
       setActiveDocumentTabId(nextActiveTabId);
+      closeBusy.current = false;
       setDirtyCloseFlow(null);
 
       const nextTab = tabs.find((candidate) => candidate.id === nextActiveTabId) ?? null;
@@ -1978,7 +2215,7 @@ function App() {
         setSavingDocument(false);
       }
     },
-    [setOpenDocumentTabs, activeDocumentTabId, focusOpenTab, openDocumentTabs],
+    [setOpenDocumentTabs, setUnavailableTabs, activeDocumentTabId, focusOpenTab, openDocumentTabs],
   );
 
   // Make project navigation a two-phase operation. Collect decisions without clearing records,
@@ -2008,7 +2245,7 @@ function App() {
               : await openExistingProject(intent.path)
             : null;
         if (!current()) return;
-        const staged = target ? await loadProjectWorkspace(target.path) : null;
+        const staged = target ? await loadProjectWorkspace(target.path, target.id) : null;
         const windowApi = intent === 'quit' ? await import('@tauri-apps/api/window') : null;
         if (!current()) return;
         if (unresolved()) throw new Error('New edits were made. Review them before continuing.');
@@ -2044,6 +2281,7 @@ function App() {
           nextWorkspace?.tabs_initialized || nextWorkspace?.session_warning
             ? projectTabSession(nextTabs, active?.id ?? null, unavailable)
             : null;
+        hydrationScope.current = nextWorkspace;
         setUnavailableTabs(unavailable);
         setSessionWarning(nextWorkspace?.session_warning ?? null);
         setSessionError(null);
@@ -2086,6 +2324,7 @@ function App() {
       } finally {
         if (epoch === transitionEpoch.current) {
           pendingOpen.current = false;
+          closeBusy.current = false;
           setDirtyCloseFlow(null);
           setFinishingClose(false);
         }
@@ -2100,6 +2339,7 @@ function App() {
       persistWorkspaceOpenTabs,
       project,
       setOpenDocumentTabs,
+      setUnavailableTabs,
       setProject,
     ],
   );
@@ -2112,13 +2352,14 @@ function App() {
         typeof intent === 'object' &&
         intent.createName === undefined &&
         !dirtyCloseFlow;
-      if (batchBusy.current || (finishingClose && !supersede) || dirtyCloseFlow) {
+      if (batchBusy.current || (closeBusy.current && !supersede) || dirtyCloseFlow) {
         setLaunchError('Finish the current save or close request first.');
         return;
       }
       transitionEpoch.current++;
       if (supersede) {
         pendingOpen.current = false;
+        closeBusy.current = false;
         setFinishingClose(false);
       }
       closeDecisions.current.clear();
@@ -2132,6 +2373,7 @@ function App() {
         setLaunchError('Wait for the current save to finish, then try again.');
         return;
       }
+      closeBusy.current = true;
       const tabIds = pending.filter((tab) => tab.dirty).map((tab) => tab.id);
       if (!tabIds.length) {
         void completeDirtyCloseIntent(intent, closingId);
@@ -2139,7 +2381,7 @@ function App() {
       }
       setDirtyCloseFlow({ intent, tabIds, index: 0 });
     },
-    [completeDirtyCloseIntent, dirtyCloseFlow, finishingClose, project],
+    [completeDirtyCloseIntent, dirtyCloseFlow, project],
   );
 
   const requestCloseProject = useCallback(
@@ -2204,6 +2446,7 @@ function App() {
 
   const cancelDirtyCloseFlow = useCallback(() => {
     transitionEpoch.current++;
+    closeBusy.current = false;
     closeDecisions.current.clear();
     setDirtyCloseFlow(null);
   }, []);
@@ -2222,8 +2465,8 @@ function App() {
     if (!dirtyCloseFlow || !dirtyCloseCurrentTab) return;
 
     const epoch = transitionEpoch.current;
-    const savedInput = await saveOpenDocumentTab(dirtyCloseCurrentTab, true);
-    if (!savedInput || transitionEpoch.current !== epoch) return;
+    const result = await saveOpenDocumentTab(dirtyCloseCurrentTab, 'close');
+    if (result.status !== 'saved' || transitionEpoch.current !== epoch) return;
     const acknowledged = latestTabs.current.find((tab) => tab.id === dirtyCloseCurrentTab.id);
     if (!acknowledged || acknowledged.dirty || acknowledged.saving) return;
     closeDecisions.current.set(acknowledged.id, acknowledged.generation);
@@ -2338,6 +2581,7 @@ function App() {
         onDocumentChange={updateDocumentContent}
         onEditorHistoryDepthChange={updateEditorHistoryDepth}
         onSaveDocument={saveActiveDocument}
+        closePending={Boolean(dirtyCloseFlow) || finishingClose}
         recoveryStatus={recoveryStatus}
         onSaveAllDocuments={saveAllOpenDocuments}
         onCreateStory={createProjectStory}
@@ -2433,10 +2677,19 @@ function App() {
           onSaveAndClose={saveDirtyCloseCurrentDocument}
         />
       )}
+      {workspace && (
+        <SaveBatchRecovery
+          key={`batch-${workspaceGeneration}`}
+          workspace={workspace}
+          tabs={openDocumentTabs}
+          openDocument={openProjectDocument}
+          openWorld={openProjectWorldEntryDocument}
+        />
+      )}
       {(launchError ||
         sessionWarning ||
         sessionError ||
-        unavailableTabs.length > 0 ||
+        unavailableTabs.some((row) => !row.loading) ||
         batchReport.length > 0) && (
         <div
           className={launchError ? 'feedback-center error' : 'feedback-center'}
@@ -2459,14 +2712,16 @@ function App() {
               </button>
             </div>
           )}
-          {unavailableTabs.map((item) => (
-            <p key={item.tab.id}>
-              Tab unavailable. {item.reason}{' '}
-              <button className="btn" onClick={() => void retrySessionTab(item)}>
-                Retry {item.tab.id}
-              </button>
-            </p>
-          ))}
+          {unavailableTabs
+            .filter((row) => !row.loading)
+            .map((item) => (
+              <p key={item.tab.id}>
+                Tab unavailable. {item.reason}{' '}
+                <button className="btn" onClick={() => void retrySessionTab(item)}>
+                  Retry {item.tab.id}
+                </button>
+              </p>
+            ))}
           {batchReport.length > 0 && (
             <section aria-label="Save All results" role="status">
               <strong>Save All results</strong>
@@ -2476,7 +2731,9 @@ function App() {
                     <span>
                       {result.title} — {result.status}
                     </span>
-                    {openDocumentTabs.some((tab) => tab.id === result.id && tab.dirty) && (
+                    {openDocumentTabs.some(
+                      (tab) => tab.id === result.id && (tab.dirty || result.reason),
+                    ) && (
                       <button
                         className="btn"
                         title={result.id}
@@ -2486,6 +2743,15 @@ function App() {
                         }}
                       >
                         Review {result.title}
+                      </button>
+                    )}
+                    {openDocumentTabs.some((tab) => tab.id === result.id && tab.dirty) && (
+                      <button
+                        className="btn"
+                        title={result.id}
+                        onClick={() => void saveAllOpenDocuments(result.id)}
+                      >
+                        Retry {result.title}
                       </button>
                     )}
                     {result.reason && <div>{result.reason}</div>}

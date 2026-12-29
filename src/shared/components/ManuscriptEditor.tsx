@@ -8,9 +8,11 @@ import {
   persistedHistorySnapshotFor,
 } from './editor-state-cache';
 import { editorText } from './editor-text';
+import { sourceOffset } from '../../features/editor/scene-boundaries';
 import { useCallback, useEffect, useRef } from 'react';
 import { markdown } from '@codemirror/lang-markdown';
 import {
+  Annotation,
   Compartment,
   EditorSelection,
   EditorState,
@@ -197,6 +199,9 @@ export function ManuscriptEditor({
 
   const updateEditorValueFromProp = useCallback(
     (view: EditorView, rawValue: string, addToHistory = false) => {
+      // The change listener has already projected a local edit back to its raw value.
+      // A matching React echo needs no second full-document conversion or comparison.
+      if (valueRef.current === rawValue) return;
       // CodeMirror normalizes existing line endings at construction. Comparing a raw CRLF
       // prop to that document would insert another line break and dirty it on open.
       const nextValue = rawValue.replace(/\r\n?/g, '\n');
@@ -214,9 +219,11 @@ export function ManuscriptEditor({
           insert: change.insert,
         },
         selection: EditorSelection.cursor(change.from + change.insert.length),
-        annotations: addToHistory
-          ? [Transaction.addToHistory.of(true), isolateHistory.of('full')]
-          : Transaction.addToHistory.of(false),
+        annotations: [
+          externalReplacement.of(true),
+          Transaction.addToHistory.of(addToHistory),
+          ...(addToHistory ? [isolateHistory.of('full')] : []),
+        ],
       });
     },
     [],
@@ -366,28 +373,29 @@ export function ManuscriptEditor({
   return <div ref={hostRef} className={className} />;
 }
 
+/** Parent replacements already carry the intended raw separators in the value ref. */
+const externalReplacement = Annotation.define<boolean>();
+
 /** Project edits back onto the raw text. CodeMirror counts every line separator as one unit. */
 function editedSource(raw: string, update: ViewUpdate): string {
-  const next = editorText(update.state.doc);
-  if (!raw.includes('\r')) return next;
-  // An externally supplied replacement already contains the intended separators.
-  if (raw.replace(/\r\n?/g, '\n') === next) return raw;
+  if (update.transactions.some((tr) => tr.annotation(externalReplacement))) return raw;
+  if (!raw.includes('\r')) return editorText(update.state.doc);
   const separator = raw.match(/\r\n?|\n/)?.[0] ?? '\n';
   let at = 0;
-  let position = 0;
   let result = '';
-  // Changes arrive in ascending order, so each original code unit is scanned at most once.
-  function advance(target: number) {
-    while (position < target && at < raw.length) {
-      at += raw[at] === '\r' && raw[at + 1] === '\n' ? 2 : 1;
-      position += 1;
-    }
-  }
+  // All ranges are in the same pre-edit document. Unchanged slices retain mixed endings.
   update.changes.iterChanges((from, to, _start, _end, inserted) => {
-    const previous = at;
-    advance(from);
-    result += raw.slice(previous, at) + inserted.sliceString(0, inserted.length, separator);
-    advance(to);
+    const start = sourceOffset(raw, from);
+    const end = sourceOffset(raw, to);
+    // Pasting back the same visible text must not normalize its mixed separators.
+    const unchanged =
+      to > from &&
+      inserted.length === to - from &&
+      raw.slice(start, end).replace(/\r\n?/g, '\n') === inserted.toString();
+    result +=
+      raw.slice(at, start) +
+      (unchanged ? raw.slice(start, end) : inserted.sliceString(0, inserted.length, separator));
+    at = end;
   });
   return result + raw.slice(at);
 }

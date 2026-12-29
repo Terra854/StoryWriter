@@ -256,6 +256,7 @@ pub(super) fn bind(
     let mut dependencies = anchors
         .iter()
         .map(|a| SourceDependency {
+            authority: None,
             source: a.source.clone(),
             field: a.field.clone(),
             version: a.version.clone(),
@@ -287,6 +288,7 @@ pub(super) fn bind(
                 if !approved.iter().any(|d| d.source == anchor.source && d.field == "metadata") {
                     if let Ok(serialized) = serde_json::to_string(entry) {
                         dependencies.push(SourceDependency {
+                            authority: None,
                             source: anchor.source.clone(),
                             field: "metadata".into(),
                             version: source_version(&serialized),

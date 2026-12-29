@@ -1,7 +1,12 @@
 //! Daily backups are private to one device, project identity and physical source folder.
 //! Each run reuses the manual backup's inventory, verification and exclusive publication.
-use super::{create_bound_backup, destination, identity, regular_metadata, SEAL};
+mod receipts;
+mod retention;
+#[cfg(test)]
+mod retention_tests;
+use super::{create_bound_backup, destination, identity, regular_metadata, storage, verify};
 use crate::services::project_store::json_store::{read_json, write_json};
+use receipts::Catalog;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,16 +20,18 @@ const ACCESS: &str = "Cannot access automatic backup settings. Check local permi
 const INVALID: &str =
     "Cannot read the daily backup schedule. Turn off daily backups and set them up again.";
 
-/// Reject unrecognized actions and options before starting any copy.
+/// Only the native receipt catalog can select exact folders. The author chooses how many to keep.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Check,
     Enable { parent: PathBuf },
     Disable,
+    PreviewCleanup { minimum: Option<usize> },
+    ApplyCleanup { minimum: usize, token: String },
 }
 
-/// The active project's identity must agree with the source before any automatic copy.
+/// Bind every action to the workspace path and identity.
 #[derive(Deserialize)]
 pub struct Request {
     source: PathBuf,
@@ -33,56 +40,79 @@ pub struct Request {
     action: Action,
 }
 
-/// Only a recognized device-local schedule may trigger automatic copies.
-#[derive(Serialize, Deserialize, Debug)]
+/// Older schedules have no catalog. Their previous copies never become retirement candidates.
+#[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct Schedule {
     parent: PathBuf,
     last_success: i64,
     last_folder: String,
+    #[serde(default)]
+    schedule_id: Option<Uuid>,
+    #[serde(default)]
+    last_bytes: Option<u64>,
 }
 
-/// A disconnected destination remains configured and can be disabled or retried.
+/// No saved setting represents consent to retire any future copies.
 #[derive(Serialize, Debug)]
 pub struct Status {
     schedule: Option<Schedule>,
     error: Option<String>,
+    available_bytes: Option<u64>,
+    review: Option<retention::Review>,
+    retired_folder: Option<String>,
 }
 
-/// Serialize checks across windows, including disable and reconfigure while a copy is running.
+/// Display the last acknowledged success independently of a later disconnected drive.
+fn status(schedule: Option<Schedule>, error: Option<String>) -> Status {
+    let available_bytes = schedule.as_ref().and_then(|s| storage::available(&s.parent));
+    Status { schedule, error, available_bytes, review: None, retired_folder: None }
+}
+
+/// Protect create, restore and retirement across windows and desktop processes without
+/// creating locks inside a project, the selected destination or a verified backup.
+pub(crate) fn operation_lock(storage: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(storage).map_err(|_| ACCESS)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(storage.join("backup-operations.lock"))
+        .map_err(|_| ACCESS)?;
+    file.try_lock()
+        .map_err(|_| "Another backup or restore is running. Retry after it finishes.")?;
+    Ok(file)
+}
+
+/// Only the active project checks for due copies. Device-local state stays outside the backup.
 pub fn update(storage: &Path, request: Request) -> Result<Status, String> {
     update_at(storage, request, OffsetDateTime::now_utc())
 }
 
-/// Resolve the approved destination on every run. A newly mounted drive cannot silently
-/// inherit permission from the previous drive even if it appears at the very same path.
-fn validate_target(
+/// An old schedule may renew automatically only after checking a complete, healthy copy.
+/// Receipt-backed schedules additionally require the original source and destination objects.
+fn confirmed(
+    path: &Path,
+    saved: &Schedule,
     root: &Path,
-    project_id: &str,
-    parent: &Path,
-    previous: Option<&Schedule>,
-) -> Result<(), String> {
-    if !parent.is_absolute()
-        || !regular_metadata(parent)?.is_dir()
-        || parent.canonicalize().ok().as_deref() != Some(parent)
-    {
-        return Err("Reconnect the original backup destination or choose a new folder.".into());
-    }
-    if identity(root)? != project_id {
-        return Err("The project identity changed. Reopen the project.".into());
-    }
-    if let Some(saved) = previous {
-        let prior = destination(parent, &saved.last_folder)?;
-        if !regular_metadata(&prior).is_ok_and(|meta| meta.is_dir())
-            || !regular_metadata(&prior.join(SEAL)).is_ok_and(|meta| meta.is_file())
-        {
-            return Err("The last daily backup is missing. Reconnect the original drive or select the destination again.".into());
+    project: &str,
+) -> Result<Option<Catalog>, String> {
+    storage::directory_id(&saved.parent)?;
+    if let Some(catalog) = Catalog::load(path, saved, root, project)? {
+        catalog.validate(catalog.copies.last().ok_or(INVALID)?)?;
+        Ok(Some(catalog))
+    } else {
+        let prior = destination(&saved.parent, &saved.last_folder)?;
+        storage::directory_id(&prior)?;
+        if verify(&prior)?.project_id != project {
+            return Err(INVALID.into());
         }
+        Ok(None)
     }
-    Ok(())
 }
 
-/// Use a supplied time so tests can exercise elapsed days without changing the clock.
+/// A supplied clock makes rollback and restart scenarios deterministic in native tests.
 fn update_at(storage: &Path, request: Request, now: OffsetDateTime) -> Result<Status, String> {
     let Request { source, project_id, action } = request;
     if !source.is_absolute() || !regular_metadata(&source)?.is_dir() {
@@ -93,29 +123,37 @@ fn update_at(storage: &Path, request: Request, now: OffsetDateTime) -> Result<St
     let key = Sha256::digest(root.as_os_str().as_encoded_bytes());
     let folder = storage.join("backup-schedules");
     let path = folder.join(format!("{id}-{key:x}.json"));
-    let off = Status { schedule: None, error: None };
+    let pending = path.with_extension("pending");
     let checking = matches!(action, Action::Check);
-    if checking && !path.try_exists().map_err(|_| ACCESS)? {
-        return Ok(off);
+    if checking
+        && !path.try_exists().map_err(|_| ACCESS)?
+        && !pending.try_exists().map_err(|_| ACCESS)?
+    {
+        return Ok(status(None, None));
     }
+    let _lock = operation_lock(storage)?;
     fs::create_dir_all(&folder).map_err(|_| ACCESS)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("lock"))
-        .map_err(|_| ACCESS)?;
-    lock.lock().map_err(|_| ACCESS)?;
-
-    // Disabling must still work if the saved settings are unrecognized or damaged.
+    if identity(&root)? != project_id {
+        return Err("The project identity changed. Reopen the project.".into());
+    }
     if matches!(action, Action::Disable) {
+        // A disabled grant cannot be resurrected by an interrupted publication.
+        if pending.try_exists().map_err(|_| ACCESS)? {
+            super::publish_exclusive(
+                &pending,
+                &path.with_extension(format!("{}.inactive", Uuid::new_v4())),
+            )?;
+        }
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(ACCESS.into()),
         }
-        return Ok(off);
+        return Ok(status(None, None));
+    }
+    if let Some(recovered) = receipts::reconcile(&path, &root, &project_id)? {
+        // Never replay an explicit request over a just-reconciled copy.
+        return Ok(status(Some(recovered), None));
     }
     let previous: Option<Schedule> = if path.try_exists().map_err(|_| ACCESS)? {
         Some(read_json(&path).map_err(|_| INVALID)?)
@@ -124,48 +162,75 @@ fn update_at(storage: &Path, request: Request, now: OffsetDateTime) -> Result<St
     };
     let timestamp = now.unix_timestamp();
     if checking {
-        let Some(saved) = &previous else { return Ok(off) };
-        if (0..86_400).contains(&timestamp.saturating_sub(saved.last_success)) {
-            return Ok(Status { schedule: previous, error: None });
+        let Some(saved) = &previous else { return Ok(status(None, None)) };
+        if timestamp < saved.last_success {
+            return Ok(status(
+                previous,
+                Some("The clock moved backwards. Check the date and retry later.".into()),
+            ));
+        }
+        if timestamp.saturating_sub(saved.last_success) < 86_400 {
+            return Ok(status(previous, None));
         }
     }
-
-    let name = format!(
-        "StoryWriter {:04}-{:02}-{:02} {:02}-{:02}-{:02} UTC {}",
-        now.year(),
-        u8::from(now.month()),
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second(),
-        &Uuid::new_v4().simple().to_string()[..8]
-    );
-    let result = (|| {
-        let parent = match action {
-            Action::Check => previous.as_ref().ok_or(INVALID)?.parent.clone(),
-            Action::Enable { parent } => parent,
-            Action::Disable => unreachable!(),
-        };
-        if !parent.is_absolute() || !regular_metadata(&parent)?.is_dir() {
-            return Err("Choose a regular local destination folder.".into());
+    if matches!(action, Action::PreviewCleanup { .. } | Action::ApplyCleanup { .. }) {
+        let saved = previous.as_ref().ok_or("Enable daily backups first.")?;
+        let mut catalog = confirmed(&path, saved, &root, &project_id)?.ok_or(
+            "Older backups are protected. A new verified daily copy is needed for storage review.",
+        )?;
+        let mut response = status(previous, None);
+        match action {
+            Action::PreviewCleanup { minimum } => {
+                response.review = Some(retention::review(&catalog, minimum)?)
+            }
+            Action::ApplyCleanup { minimum, token } => {
+                response.retired_folder =
+                    Some(retention::apply(&path, &mut catalog, minimum, &token)?);
+            }
+            _ => unreachable!(),
         }
-        let parent = if checking {
-            parent
-        } else {
-            parent.canonicalize().map_err(|_| "Cannot locate the backup folder.")?
+        return Ok(response);
+    }
+    let result = (|| {
+        let mut catalog = match action {
+            Action::Check => {
+                let saved = previous.as_ref().ok_or(INVALID)?;
+                match confirmed(&path, saved, &root, &project_id)? {
+                    Some(catalog) => catalog,
+                    None => Catalog::new(&root, &project_id, &saved.parent)?,
+                }
+            }
+            Action::Enable { parent } => {
+                if !parent.is_absolute() || !regular_metadata(&parent)?.is_dir() {
+                    return Err("Choose a regular local destination folder.".into());
+                }
+                Catalog::new(
+                    &root,
+                    &project_id,
+                    &parent.canonicalize().map_err(|_| "Cannot locate the backup folder.")?,
+                )?
+            }
+            _ => unreachable!(),
         };
-        validate_target(&root, &project_id, &parent, previous.as_ref().filter(|_| checking))?;
-        let target = parent.join(&name);
-        create_bound_backup(&root, &target, Some(&project_id))?;
-        let saved = Schedule { parent, last_success: timestamp, last_folder: name };
-        write_json(&path, &saved).map_err(|_| {
-            "The copy was verified, but the schedule could not be saved. Check local permissions."
+        let name = format!(
+            "StoryWriter {:04}-{:02}-{:02} {:02}-{:02}-{:02} UTC {}",
+            now.year(),
+            u8::from(now.month()),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let target = catalog.parent.join(&name);
+        create_bound_backup(&source, &target, Some((&project_id, &root)), |stage, index| {
+            catalog.prepare(&path, stage, index, name, timestamp)
         })?;
-        Ok::<Schedule, String>(saved)
+        catalog.commit(&path).map_err(|_| "The copy was verified, but its receipt is pending. Retry to reconcile it before making another copy.".to_string())
     })();
     match result {
-        Ok(saved) => Ok(Status { schedule: Some(saved), error: None }),
-        Err(reason) if checking => Ok(Status { schedule: previous, error: Some(reason) }),
+        Ok(saved) => Ok(status(Some(saved), None)),
+        Err(reason) if checking => Ok(status(previous, Some(reason))),
         Err(reason) => Err(reason),
     }
 }

@@ -29,12 +29,22 @@ const mocks = vi.hoisted(() => ({
   saveModelProfile: vi.fn(),
   saveWorkspaceOpenTabs: vi.fn(),
   saveManuscriptText: vi.fn(),
+  saveAllResult: vi.fn(),
+  beginBatch: vi.fn(),
+  recordRow: vi.fn(),
+  finishBatch: vi.fn(),
+  autosaveMode: vi.fn(),
   readWorldEntry: vi.fn(),
   updateWorldEntry: vi.fn(),
   recoverEditorDraft: vi.fn(),
   confirmRecovery: vi.fn(),
   removeRecentProject: vi.fn(),
   setActiveModelProfile: vi.fn(),
+}));
+
+vi.mock('./features/editor/save-batch', () => ({
+  beginSaveBatch: (...args: unknown[]) => mocks.beginBatch(...args),
+  listSaveBatches: async () => ({ records: [], damaged: 0 }),
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -84,8 +94,14 @@ vi.mock('./features/editor/edit-manuscript-text.api', () => ({
 }));
 
 vi.mock('./features/world/edit-world-entries.api', () => ({
+  readWorldTab: (...args: unknown[]) => mocks.readWorldEntry(...args),
+  saveWorldNotes: (...args: unknown[]) => mocks.updateWorldEntry(...args),
   readWorldEntry: (...args: unknown[]) => mocks.readWorldEntry(...args),
   updateWorldEntry: (...args: unknown[]) => mocks.updateWorldEntry(...args),
+}));
+
+vi.mock('./features/settings/settings-management.store', () => ({
+  useAcknowledgedAutosave: () => mocks.autosaveMode(),
 }));
 
 vi.mock('./features/ai/assistant-chat.api', () => ({
@@ -146,7 +162,10 @@ vi.mock('./app/StoryWriterUI', () => ({
       <button type="button" onClick={() => void props.onSaveDocument()}>
         Save draft
       </button>
-      <button type="button" onClick={() => void props.onSaveAllDocuments()}>
+      <button
+        type="button"
+        onClick={() => void props.onSaveAllDocuments().then(mocks.saveAllResult)}
+      >
         Save every draft
       </button>
       <p>Active: {props.documentTitle}</p>
@@ -177,6 +196,9 @@ vi.mock('./app/StoryWriterUI', () => ({
         }}
       >
         Undo current to save point
+      </button>
+      <button type="button" onClick={() => props.onOpenDocument('story-main', 'chapter-1')}>
+        Open Chapter 1
       </button>
       <button type="button" onClick={() => props.onOpenDocument('story-main', 'chapter-2')}>
         Open Chapter 2
@@ -322,6 +344,10 @@ const chapterTwo = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.autosaveMode.mockReturnValue('manual');
+  mocks.beginBatch.mockResolvedValue({ record: mocks.recordRow, finish: mocks.finishBatch });
+  mocks.recordRow.mockResolvedValue(undefined);
+  mocks.finishBatch.mockResolvedValue(undefined);
   Object.defineProperty(window, '__TAURI_INTERNALS__', {
     configurable: true,
     value: { metadata: { currentWindow: { label: 'main' } } },
@@ -514,7 +540,7 @@ it('restores the project document tabs saved in workspace state', async () => {
 
   expect(await screen.findByText('Active: Chapter 2')).toBeInTheDocument();
   expect(
-    screen.getByText('Open tabs: story-main:chapter-1, story-main:chapter-2'),
+    await screen.findByText('Open tabs: story-main:chapter-1, story-main:chapter-2'),
   ).toBeInTheDocument();
   expect(mocks.readProjectDocument).toHaveBeenCalledTimes(2);
   expect(mocks.readActiveDocument).not.toHaveBeenCalled();
@@ -737,10 +763,13 @@ it('retains a changed world draft when save on close acknowledges an older gener
     facts: [],
     workspace,
     disk_version: 'world-1',
+    metadata_version: 'name-v1',
+    facts_version: 'facts-v1',
   };
   mocks.getWorkspaceSummary.mockResolvedValueOnce({
     ...workspace,
     tabs_initialized: true,
+    world_entries: [world.entry],
     open_tabs: [{ kind: 'world_entry', id: 'world-entry:world-1', entry_id: 'world-1' }],
     active_tab_id: 'world-entry:world-1',
   });
@@ -877,7 +906,9 @@ it('refuses to replace the workspace if the author typed while its replacement l
   fireEvent.click(screen.getByText('Open recent'));
   await waitFor(() => expect(mocks.getWorkspaceSummary).toHaveBeenCalledWith('/tmp/other'));
   fireEvent.click(screen.getByText('Dirty current'));
-  await act(async () => pending.finish({ ...workspace, root_path: '/tmp/other' }));
+  await act(async () =>
+    pending.finish({ ...workspace, project_id: 'other', root_path: '/tmp/other' }),
+  );
   expect(useAppStore.getState().project?.path).toBe('/tmp/project');
   expect(screen.getByText('Draft: Chapter one changed')).toBeInTheDocument();
   expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
@@ -891,13 +922,235 @@ it('ignores a chapter response for the previous project, even with identical tab
   mocks.focusProjectDocument.mockReturnValueOnce(pending.promise);
   fireEvent.click(screen.getByText('Open Chapter 2'));
   mocks.openExistingProject.mockResolvedValueOnce({ path: '/tmp/other', id: 'other' });
-  mocks.getWorkspaceSummary.mockResolvedValueOnce({ ...workspace, root_path: '/tmp/other' });
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    project_id: 'other',
+    root_path: '/tmp/other',
+  });
   mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, content: 'Other project' });
   fireEvent.click(screen.getByText('Open recent'));
   await screen.findByText('Draft: Other project');
   await act(async () => pending.finish(chapterTwo));
   expect(screen.getByText('Draft: Other project')).toBeInTheDocument();
   expect(screen.getByText('Open tabs: story-main:chapter-1')).toBeInTheDocument();
+});
+
+it('blocks ordinary saves until the pending discard choices have been cancelled', async () => {
+  await editTwoChapters();
+  fireEvent.click(screen.getByText('Close project'));
+  fireEvent.click(screen.getByText('Discard and continue'));
+  const cancel = screen.getByText('Cancel');
+  cancel.focus();
+  fireEvent.click(screen.getByText('Save draft'));
+  fireEvent.click(screen.getByText('Save every draft'));
+  await waitFor(() => expect(mocks.saveAllResult).toHaveBeenCalledWith(false));
+  expect(mocks.saveManuscriptText).not.toHaveBeenCalled();
+  expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+  fireEvent.click(cancel);
+  fireEvent.click(screen.getByText('Save every draft'));
+  await waitFor(() => expect(mocks.saveAllResult).toHaveBeenLastCalledWith(true));
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
+});
+
+it('never substitutes a newer edit after waiting behind an earlier save', async () => {
+  const pending = pendingSave();
+  mocks.saveManuscriptText.mockReturnValueOnce(pending.promise);
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Workspace');
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Save draft'));
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Save every draft'));
+  await waitFor(() =>
+    expect(mocks.recoverEditorDraft).toHaveBeenCalledWith(
+      '/tmp/project',
+      'write',
+      expect.objectContaining({ content: 'Chapter one changed changed' }),
+    ),
+  );
+  fireEvent.click(screen.getByText('Dirty current'));
+  pending.finish({
+    activeDocument: { ...chapterOne, content: 'Chapter one changed', disk_version: 'v1' },
+  });
+  await screen.findByText('Chapter 1 — skipped');
+  expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+  expect(screen.getByText('Draft: Chapter one changed changed changed')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+});
+
+it.each(['after-delay', 'focus-change'])(
+  'rearms a due %s save for new typing without another keystroke',
+  async (mode) => {
+    mocks.autosaveMode.mockReturnValue(mode);
+    const pending = pendingSave();
+    mocks.saveManuscriptText.mockReturnValueOnce(pending.promise);
+    mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, disk_version: 'v0' });
+    render(<App />);
+    fireEvent.click(screen.getByText('Open Project'));
+    await screen.findByText('Workspace');
+    fireEvent.click(screen.getByText('Dirty current'));
+    fireEvent.click(screen.getByText('Save every draft'));
+    await waitFor(() => expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1));
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByText('Dirty current'));
+      fireEvent.blur(window);
+      await act(() => vi.advanceTimersByTimeAsync(1200));
+      expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        pending.finish({
+          activeDocument: { ...chapterOne, disk_version: 'v1', content: 'Chapter one changed' },
+        });
+      });
+      expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+      expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
+      expect(mocks.saveManuscriptText).toHaveBeenLastCalledWith(
+        '/tmp/project',
+        expect.objectContaining({
+          content: 'Chapter one changed changed',
+          diskVersion: 'v1',
+          revisionSource: 'autosave',
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it('blocks all writes when the private batch record cannot be created', async () => {
+  await editTwoChapters();
+  mocks.beginBatch.mockRejectedValueOnce(new Error('no space'));
+  fireEvent.click(screen.getByText('Save every draft'));
+  await screen.findByText('Chapter 2 — skipped');
+  expect(screen.getAllByText(/Could not start the Save All record/)).toHaveLength(2);
+  expect(mocks.saveManuscriptText).not.toHaveBeenCalled();
+  expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+});
+
+it('keeps an unattempted draft out of autosave after a conflict until the author retries', async () => {
+  mocks.autosaveMode.mockReturnValue('focus-change');
+  mocks.focusProjectDocument.mockResolvedValueOnce({ ...chapterTwo, disk_version: 'second' });
+  mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
+  await editTwoChapters();
+  fireEvent.click(screen.getByText('Save every draft'));
+  await screen.findByText('Chapter 2 — skipped');
+  fireEvent.blur(window);
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByText('Retry Chapter 2'));
+  await screen.findByText('Chapter 2 — saved');
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('Chapter 1 — conflicted')).toBeInTheDocument();
+});
+
+it('does not label an attempted write as skipped when newer typing races its conflict', async () => {
+  await editTwoChapters();
+  const pending = pendingSave();
+  mocks.saveManuscriptText.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByText('Save every draft'));
+  await waitFor(() => expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText('Open Chapter 1'));
+  fireEvent.click(screen.getByText('Dirty current'));
+  pending.finish(Promise.reject(new Error('save_conflict')));
+  await screen.findByText('Chapter 1 — conflicted');
+  expect(screen.getByText('Chapter 2 — skipped')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+});
+
+it('retains committed versions and shows recording warnings without retrying the save', async () => {
+  await editTwoChapters();
+  mocks.saveManuscriptText.mockResolvedValueOnce({
+    activeDocument: { ...chapterOne, content: 'Chapter one changed', disk_version: 'committed' },
+  });
+  mocks.recordRow.mockRejectedValueOnce(new Error('record failed'));
+  mocks.finishBatch.mockRejectedValueOnce(new Error('finish failed'));
+  fireEvent.click(screen.getByText('Save every draft'));
+  await screen.findByText('Chapter 2 — saved');
+  expect(screen.getByText('Chapter 1 — saved')).toBeInTheDocument();
+  expect(mocks.recordRow).toHaveBeenCalledWith(
+    expect.objectContaining({ status: 'saved', title: 'Chapter 1' }),
+    'committed',
+  );
+  expect(screen.getByText(/record failed.*finish failed/)).toBeInTheDocument();
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
+  expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+});
+
+it('rechecks the final dirty set after awaiting the durable receipt', async () => {
+  await editTwoChapters();
+  const pending = pendingSave();
+  mocks.finishBatch.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByText('Save every draft'));
+  await waitFor(() => expect(mocks.finishBatch).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Save draft'));
+  fireEvent.click(screen.getByText('Close project'));
+  pending.finish(undefined);
+  await screen.findByText(/Newer changes are still unsaved/);
+  expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('dialog', { name: 'Close project?' })).toBeNull();
+});
+
+it.each(['already saved', 'newly dirty'])(
+  'reconciles a chapter edited during the last write when it was %s',
+  async (state) => {
+    mocks.getWorkspaceSummary.mockResolvedValueOnce({ ...workspace, resolved_root: '/real/root' });
+    await editTwoChapters();
+    const pending = pendingSave();
+    if (state === 'already saved') {
+      mocks.saveManuscriptText.mockResolvedValueOnce({
+        activeDocument: { ...chapterOne, content: 'Chapter one changed', disk_version: 'v1' },
+      });
+    } else {
+      fireEvent.click(screen.getByText('Open Chapter 1'));
+      fireEvent.click(screen.getByText('Undo current to save point'));
+    }
+    mocks.saveManuscriptText.mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByText('Save every draft'));
+    await waitFor(() =>
+      expect(mocks.saveManuscriptText).toHaveBeenLastCalledWith(
+        '/tmp/project',
+        expect.objectContaining({
+          documentId: 'chapter-2',
+          projectId: 'project-1',
+          resolvedRoot: '/real/root',
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByText('Open Chapter 1'));
+    fireEvent.click(screen.getByText('Dirty current'));
+    pending.finish({ activeDocument: { ...chapterTwo, content: 'Chapter two changed' } });
+    await screen.findByText('Chapter 2 — saved');
+    expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+    expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+    expect(screen.getByText('Review Chapter 1')).toBeInTheDocument();
+    expect(screen.getByText(/Newer changes are still unsaved/)).toBeInTheDocument();
+  },
+);
+
+it('reports failed recovery cleanup separately from the two committed chapters', async () => {
+  await editTwoChapters();
+  mocks.saveManuscriptText.mockResolvedValueOnce({
+    activeDocument: { ...chapterOne, content: 'Chapter one changed', disk_version: 'v1' },
+  });
+  mocks.recoverEditorDraft.mockImplementation((_path, action, tab) =>
+    action === 'clear' && tab.documentId === 'chapter-1'
+      ? Promise.reject(new Error('cleanup denied'))
+      : Promise.resolve(null),
+  );
+  fireEvent.click(screen.getByText('Save every draft'));
+  await screen.findByText('Chapter 2 — saved');
+  expect(screen.getByText('Chapter 1 — saved')).toBeInTheDocument();
+  expect(screen.getByText(/could not clear the private recovery copy/i)).toBeInTheDocument();
+  expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
+  fireEvent.click(screen.getByText('Review Chapter 1'));
+  expect(screen.getByText('Retry recovery update')).toBeInTheDocument();
+  expect(screen.getByText('Dirty tabs: 0')).toBeInTheDocument();
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
 });
 
 it('checkpoints every dirty tab first and reports the conflict and unattempted tab for retry', async () => {
@@ -929,8 +1182,13 @@ it('checkpoints every dirty tab first and reports the conflict and unattempted t
   expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
   fireEvent.click(screen.getByText('Review Chapter 2'));
   expect(screen.getByText('Active: Chapter 2')).toBeInTheDocument();
-  fireEvent.click(screen.getByText('Retry unsaved documents'));
+  fireEvent.click(screen.getByText('Retry Chapter 3'));
   await screen.findByText('Chapter 3 — saved');
+  expect(screen.getByText('Chapter 2 — conflicted')).toBeInTheDocument();
+  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(3);
+  expect(mocks.saveManuscriptText.mock.calls[2][1].documentId).toBe('chapter-3');
+  fireEvent.click(screen.getByText('Retry unsaved documents'));
+  await screen.findByText('Chapter 2 — saved');
   expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(4);
 });
 
@@ -1152,11 +1410,12 @@ it('does not recreate an already discarded draft while another cleanup is pendin
 /** Replacing the editor from disk also establishes a fresh undo baseline. */
 it('keeps a reviewed external reload clean when the previous edit history disappears', async () => {
   mocks.readActiveDocument.mockResolvedValueOnce({ ...chapterOne, disk_version: 'base' });
-  mocks.readProjectDocument.mockResolvedValueOnce({
+  const external = {
     ...chapterOne,
     content: 'External rewrite',
     disk_version: 'other',
-  });
+  };
+  mocks.readProjectDocument.mockResolvedValueOnce(external).mockResolvedValueOnce(external);
   mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
   render(<App />);
   fireEvent.click(screen.getByText('Open Project'));
@@ -1167,6 +1426,7 @@ it('keeps a reviewed external reload clean when the previous edit history disapp
   fireEvent.click(await screen.findByText('Compare with disk'));
   fireEvent.click(await screen.findByText('Discard edits and reload'));
   await screen.findByText('Draft: External rewrite');
+  expect(mocks.readProjectDocument).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByText('New history'));
   expect(screen.getByText('Dirty tabs: 0')).toBeInTheDocument();
 });
@@ -1265,4 +1525,78 @@ it('clears the private snapshot after undo returns to the saved baseline', async
       expect.objectContaining({ session: record.session }),
     ),
   );
+});
+
+/** The selected chapter must be writable while the remaining drive reads are blocked. */
+it('opens the preferred chapter before 79 readers finish and preserves its draft and session', async () => {
+  const ids = Array.from({ length: 80 }, (_, i) => 'chapter-' + (i + 1));
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    tabs_initialized: true,
+    active_tab_id: 'story-main:chapter-2',
+    open_tabs: ids.map((id) => ({
+      id: 'story-main:' + id,
+      story_id: 'story-main',
+      document_id: id,
+    })),
+  });
+  const slow = pendingSave();
+  let waiting = 0;
+  let peak = 0;
+  mocks.readProjectDocument.mockImplementation(async (_path, _story, id) => {
+    if (id === 'chapter-2') return chapterTwo;
+    peak = Math.max(peak, ++waiting);
+    await slow.promise;
+    waiting--;
+    return { ...chapterOne, document_id: id };
+  });
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Active: Chapter 2');
+  fireEvent.click(screen.getByText('Dirty current'));
+  expect(screen.getByText('Draft: Chapter two changed')).toBeInTheDocument();
+  expect(peak).toBe(4);
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 110));
+  });
+  expect(mocks.saveWorkspaceOpenTabs).not.toHaveBeenCalled();
+  await act(async () => slow.finish(null));
+  await screen.findByText('Open tabs: ' + ids.map((id) => 'story-main:' + id).join(', '));
+  expect(screen.getByText('Draft: Chapter two changed')).toBeInTheDocument();
+  expect(peak).toBe(4);
+  expect(mocks.readProjectDocument).toHaveBeenCalledTimes(80);
+  expect(mocks.saveWorkspaceOpenTabs).not.toHaveBeenCalled();
+});
+
+it('drops a background tab response after reopening the same location', async () => {
+  const slow = pendingSave();
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({
+    ...workspace,
+    tabs_initialized: true,
+    active_tab_id: 'story-main:chapter-1',
+    open_tabs: workspace.documents.map(({ id }) => ({
+      id: 'story-main:' + id,
+      story_id: 'story-main',
+      document_id: id,
+    })),
+  });
+  mocks.readProjectDocument.mockResolvedValueOnce(chapterOne).mockReturnValueOnce(slow.promise);
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText('Active: Chapter 1');
+  await waitFor(() => expect(mocks.readProjectDocument).toHaveBeenCalledTimes(2));
+  fireEvent.click(screen.getByText('Close project'));
+  fireEvent.click(await screen.findByText('Open Project'));
+  await screen.findByText('Active: Chapter 1');
+  await act(async () => slow.finish(chapterTwo));
+  expect(screen.getByText('Open tabs: story-main:chapter-1')).toBeInTheDocument();
+});
+
+it('refuses a different project between selecting a path and loading its summary', async () => {
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({ ...workspace, project_id: 'replacement' });
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  await screen.findByText(/selected project changed while opening/);
+  expect(mocks.readActiveDocument).not.toHaveBeenCalled();
+  expect(useAppStore.getState().project).toBeNull();
 });

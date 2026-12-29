@@ -6,6 +6,20 @@ import {
   buildOutlineNavigationModel,
 } from './outline-navigation.store';
 import { calculateManuscriptMetrics } from './word-and-scene-counts.store';
+import { editorOffset, sourceOffset } from './scene-boundaries';
+
+/** Check both sides of every CRLF, lone CR and astral scalar, including cache invalidation. */
+it('maps mixed raw line endings to CodeMirror positions and back', () => {
+  for (const raw of ['\r\n😀\r\n\r\nİ\ne\u0301\rZ\r\n', 'same\nsize', 'sam\r\nsize', '']) {
+    for (let at = 0; at <= raw.length; at++) {
+      const expected = raw.slice(0, at).replace(/\r\n?/g, '\n').length;
+      expect(editorOffset(raw, at)).toBe(expected);
+      const middle = raw[at - 1] === '\r' && raw[at] === '\n';
+      expect(sourceOffset(raw, expected)).toBe(at + Number(middle));
+    }
+    expect(sourceOffset(raw, raw.length + 1)).toBe(raw.length);
+  }
+});
 
 for (const [source, scenes, words, breaks] of examples) {
   it('projects raw UTF-16 landmarks and counts for ' + JSON.stringify(source), () => {

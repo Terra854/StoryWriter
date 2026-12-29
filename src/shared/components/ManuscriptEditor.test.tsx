@@ -526,3 +526,28 @@ it('keeps mixed line endings around a Unicode edit and uses the original convent
   view.dispatch({ changes: { from: 3, insert: '!\nMore' } });
   expect(onChange).toHaveBeenLastCalledWith('A😀!\r\nMore\r\nB  \nC\r\n');
 });
+
+/** A transaction can contain several changes in the original coordinate space. */
+it('preserves untouched separators on multi-range edits, undo, redo and identical paste', () => {
+  const onChange = vi.fn();
+  const prefix = 'İ😀\r\n'.repeat(2000);
+  const value = prefix + 'left\nright\rEnd';
+  render(<ManuscriptEditor documentKey="multiple-crlf" value={value} onChange={onChange} />);
+  const view = EditorView.findFromDOM(document.querySelector('.cm-content')!)!;
+  const end = view.state.doc.length;
+  view.dispatch({
+    changes: [
+      { from: end - 9, insert: 'A\n' },
+      { from: end, insert: '😀' },
+    ],
+  });
+  const edited = prefix + 'left\nA\r\nright\rEnd😀';
+  expect(onChange).toHaveBeenLastCalledWith(edited);
+  expect(undo(view)).toBe(true);
+  expect(onChange).toHaveBeenLastCalledWith(value);
+  expect(redo(view)).toBe(true);
+  expect(onChange).toHaveBeenLastCalledWith(edited);
+  const doc = view.state.doc;
+  view.dispatch({ changes: { from: 0, to: doc.length, insert: doc.toString() } });
+  expect(onChange).toHaveBeenLastCalledWith(edited);
+});

@@ -54,6 +54,24 @@ it('renders common Markdown as formatted prose decorations by default', async ()
   expect(editorView(container).state.doc.toString()).toContain('### Scene One');
 });
 
+/** Keep the fence state aligned with scene navigation after edits and undo. */
+it('requires a matching fence marker and run length before formatting prose again', () => {
+  const source = '  ~~~~js\n**inside**\n~~~\n---\n~~~~ words\n~~~~~\n**after**\n---';
+  const { container } = render(
+    <EditManuscriptTextView documentKey="fence" value={source} onChange={() => {}} />,
+  );
+  const view = editorView(container);
+  expect(container.querySelectorAll('.cm-md-scene-break')).toHaveLength(1);
+  expect(container.querySelector('.cm-md-bold')?.textContent).toBe('after');
+  act(() => view.dispatch({ changes: { from: 2, insert: '~~' } }));
+  expect(container.querySelector('.cm-md-bold')).toBeNull();
+  expect(container.querySelector('.cm-md-scene-break')).toBeNull();
+  act(() => {
+    expect(undo(view)).toBe(true);
+  });
+  expect(container.querySelector('.cm-md-bold')?.textContent).toBe('after');
+});
+
 /**
  * Covers the behavior where the app can toggle back to Markdown source rendering.
  */

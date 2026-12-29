@@ -7,7 +7,9 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::atomic_write::{check_version, disk_version, recover_editor_save, SaveTransaction};
+use super::atomic_write::{
+    check_version, disk_version, read_consistent, recover_editor_save, SaveTransaction,
+};
 use crate::models::manuscript_document::ManuscriptDocument;
 use crate::models::project::Project;
 use crate::models::project_manifest::ProjectManifest;
@@ -188,6 +190,10 @@ pub(crate) fn read_workspace_with_check(
         project_id: manifest.id,
         project_name: manifest.name,
         root_path: root.to_string_lossy().to_string(),
+        resolved_root: fs::canonicalize(root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .into_owned(),
         active_story_id: manifest.active_story_id,
         active_document_id: manifest.active_document_id,
         active_tab_id,
@@ -208,14 +214,16 @@ pub fn read_active_document(
     root: impl AsRef<Path>,
 ) -> Result<Option<ProjectDocumentContent>, String> {
     let root = root.as_ref();
-    let workspace = read_workspace(root)?;
-    let Some(active_story_id) = workspace.active_story_id.clone() else {
-        return Ok(None);
-    };
-    let Some(active_document_id) = workspace.active_document_id.clone() else {
-        return Ok(None);
-    };
-    read_document(root, &active_story_id, &active_document_id).map(Some)
+    // The manifest already carries both qualified IDs. A second catalog scan puts
+    // unrelated chapter and world metadata on the critical path to the first keystroke.
+    read_consistent(root, || {
+        let manifest = read_manifest(root)?;
+        let (Some(story), Some(document)) = (manifest.active_story_id, manifest.active_document_id)
+        else {
+            return Ok(None);
+        };
+        read_document_locked(root, &story, &document).map(Some)
+    })
 }
 
 /// Implements the read document operation for Project lifecycle.
@@ -225,6 +233,46 @@ pub fn read_document(
     document_id: &str,
 ) -> Result<ProjectDocumentContent, String> {
     let root = root.as_ref();
+    read_consistent(root, || read_document_locked(root, story_id, document_id))
+}
+
+/// A chapter needs only its explicitly referenced world identities. Never follow a path
+/// supplied by link metadata or substitute a different entry whose display name matches.
+fn linked_entries(
+    root: &Path,
+    document: &ManuscriptDocument,
+) -> Vec<crate::models::world_entry::WorldEntry> {
+    let dir = root.join("world/entries");
+    let Ok(resolved) = fs::canonicalize(root) else { return Vec::new() };
+    if !fs::canonicalize(&dir).is_ok_and(|path| path == resolved.join("world/entries")) {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    document
+        .entity_links
+        .iter()
+        .filter_map(|link| {
+            let id = link.entry_id.as_str();
+            if id.is_empty() || id.contains(['/', '\\', ':']) || !seen.insert(id) {
+                return None;
+            }
+            let path = dir.join(format!("{id}.json"));
+            if path.is_symlink() {
+                return None;
+            }
+            let entry: crate::models::world_entry::WorldEntry =
+                super::json_store::read_json(path).ok()?;
+            (entry.id == id).then_some(entry)
+        })
+        .collect()
+}
+
+/// A caller holding a shared read or exclusive write lock must never acquire it recursively.
+fn read_document_locked(
+    root: &Path,
+    story_id: &str,
+    document_id: &str,
+) -> Result<ProjectDocumentContent, String> {
     let raw = fs::read_to_string(manuscript_metadata_path(root, story_id, document_id)?)
         .map_err(|e| e.to_string())?;
     let mut metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -238,12 +286,13 @@ pub fn read_document(
     }
     let content = fs::read_to_string(content_path).map_err(|error| error.to_string())?;
     if !metadata.entity_links.is_empty() {
+        let entries = linked_entries(root, &metadata);
         crate::services::context::inline_entity_links::resolve_links(
             &mut metadata,
             &read_manifest(root)?.id,
             &content,
             &content,
-            &read_world_entries(root)?,
+            &entries,
         );
     }
 
@@ -408,7 +457,7 @@ pub fn focus_document(
 ) -> Result<ProjectDocumentContent, String> {
     let root = root.as_ref();
     let _guard = SaveTransaction::begin(root)?;
-    let document = read_document(root, story_id, document_id)?;
+    let document = read_document_locked(root, story_id, document_id)?;
     let mut manifest = read_manifest(root)?;
     if manifest.active_story_id.as_deref() == Some(story_id)
         && manifest.active_document_id.as_deref() == Some(document_id)
@@ -583,8 +632,34 @@ pub(crate) fn save_document_internal(
     revision_context: Option<(&str, &str)>,
     expected: Option<&str>,
 ) -> Result<(ProjectDocumentContent, Option<crate::models::revision::Revision>), String> {
-    let root = root.as_ref();
-    let mut tx = SaveTransaction::begin(root)?;
+    save_document_bound(
+        root.as_ref(),
+        story_id,
+        document_id,
+        content,
+        title,
+        revision_context,
+        expected,
+        None,
+    )
+}
+
+/// Keep the desktop's reviewed project identity alongside its exact chapter version.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_document_bound(
+    root: &Path,
+    story_id: &str,
+    document_id: &str,
+    content: &str,
+    title: Option<&str>,
+    revision_context: Option<(&str, &str)>,
+    expected: Option<&str>,
+    owner: Option<(&str, &Path)>,
+) -> Result<(ProjectDocumentContent, Option<crate::models::revision::Revision>), String> {
+    let mut tx = match owner {
+        Some((id, resolved)) => SaveTransaction::begin_bound(root, id, resolved)?,
+        None => SaveTransaction::begin(root)?,
+    };
     let metadata_path = manuscript_metadata_path(root, story_id, document_id)?;
     let raw = fs::read_to_string(&metadata_path).map_err(|e| e.to_string())?;
     let mut metadata: ManuscriptDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -607,16 +682,31 @@ pub(crate) fn save_document_internal(
         return Err("Document body path mismatch.".into());
     }
     let previous_content = fs::read_to_string(&content_path).map_err(|e| e.to_string())?;
-    check_version(expected, &disk_version(&[Some(&raw), Some(&previous_content)]))?;
+    let actual = disk_version(&[Some(&raw), Some(&previous_content)]);
+    if let Some(before) = expected.filter(|before| *before != actual) {
+        // Retry may follow a compare that already completed the interrupted publication.
+        // A matching body on its own would also accept unrelated metadata or history.
+        if previous_content == content
+            && previous_title == metadata.title
+            && tx.replayed_version(&[&metadata_path, &content_path], before, &actual)
+        {
+            let saved = read_document_locked(root, story_id, document_id)?;
+            check_version(Some(&actual), saved.disk_version.as_deref().unwrap_or_default())?;
+            tx.check_owner()?;
+            return Ok((saved, None));
+        }
+    }
+    check_version(expected, &actual)?;
     // Save, restoration and accepted edits share this transaction. Preserve unresolved
     // anchors so restoring a previous quotation can recover the original binding.
     if !metadata.entity_links.is_empty() {
+        let entries = linked_entries(root, &metadata);
         crate::services::context::inline_entity_links::resolve_links(
             &mut metadata,
             &read_manifest(root)?.id,
             &previous_content,
             content,
-            &read_world_entries(root)?,
+            &entries,
         );
     }
     metadata.word_count = word_count(content);
@@ -897,6 +987,44 @@ pub(crate) use crate::services::document_store::word_and_scene_counts::{scene_co
 #[cfg(test)]
 mod round_trip_tests {
     use super::*;
+
+    /// Opening the active chapter is independent of unrelated catalogs. Link verification
+    /// checks the canonical target once even when the chapter mentions it more than once.
+    #[test]
+    fn active_chapter_uses_only_its_qualified_document_and_link_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = PathBuf::from(create_project(temp.path(), "Links").unwrap().path);
+        let path = root.join("stories/story-main/manuscript/chapter-1.json");
+        let mut chapter: ManuscriptDocument = read_json(&path).unwrap();
+        let link = crate::models::entity_link::EntityLink {
+            id: "chosen".into(),
+            document_id: chapter.id.clone(),
+            entry_id: "entry-one".into(),
+            range_start: 0,
+            range_end: 5,
+            text: "Alice".into(),
+            anchor: None,
+            status: String::new(),
+        };
+        chapter.entity_links = vec![link.clone(), link];
+        write_json(&path, &chapter).unwrap();
+        fs::write(path.with_extension("md"), "Alice").unwrap();
+        let dir = root.join("world/entries");
+        fs::create_dir_all(&dir).unwrap();
+        let entry = json!({"id":"entry-one", "project_id":read_manifest(&root).unwrap().id,
+            "category_id":"characters", "name":"Alice", "aliases":[], "status":"draft",
+            "summary":"", "notes_path":"world/entries/entry-one.md", "pinned":false});
+        write_json(dir.join("entry-one.json"), &entry).unwrap();
+        write_json(dir.join("unrelated.json"), &entry).unwrap();
+        fs::create_dir_all(root.join("stories/unrelated")).unwrap();
+        fs::write(root.join("stories/unrelated/story.json"), "{").unwrap();
+        assert!(read_workspace(&root).is_err());
+        assert_eq!(linked_entries(&root, &chapter).len(), 1);
+        let read = || read_active_document(&root).unwrap().unwrap().entity_links[0].status.clone();
+        assert_eq!(read(), "verified");
+        fs::remove_file(dir.join("entry-one.json")).unwrap();
+        assert_eq!(read(), "missing");
+    }
 
     /// Optional sidecar extensions from newer tools must survive an ordinary guarded text edit.
     #[test]

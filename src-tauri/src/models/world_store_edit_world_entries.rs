@@ -14,6 +14,27 @@ pub struct ReadWorldEntryRequest {
     pub entry_id: String,
 }
 
+/// A single world tab has no dependency on unrelated story or workspace projections.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorldTabSnapshot {
+    pub entry: WorldEntry,
+    pub notes: String,
+    pub disk_version: String,
+    pub metadata_version: String,
+    pub facts_version: String,
+    pub fact_count: usize,
+    pub citation_count: usize,
+}
+
+/// A prose editor owns only the world entry title and notes. The other files stay native.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveWorldNotesRequest {
+    pub project_path: String,
+    pub entry_id: String,
+    pub name: String,
+    pub notes: String,
+}
+
 /// A proposal or single author decision bound to the exact reviewed world entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewWorldFactRequest {
@@ -92,6 +113,10 @@ pub struct UpdateWorldEntryRequest {
 /// boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WorldEntryDetailsResponse {
+    #[serde(default)]
+    pub metadata_version: String,
+    #[serde(default)]
+    pub facts_version: String,
     #[serde(default)]
     pub disk_version: String,
     /// Research classifications stay aligned with fact positions even for duplicate IDs.

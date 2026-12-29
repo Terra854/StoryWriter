@@ -35,6 +35,9 @@ pub struct ProjectWorkspace {
     pub project_id: String,
     pub project_name: String,
     pub root_path: String,
+    /// The native spelling of the canonical path binds guarded writes to the opened location.
+    #[serde(default)]
+    pub resolved_root: String,
     pub active_story_id: Option<String>,
     pub active_document_id: Option<String>,
     pub active_tab_id: Option<String>,

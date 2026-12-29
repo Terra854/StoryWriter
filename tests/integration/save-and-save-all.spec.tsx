@@ -100,3 +100,42 @@ it('runs save-all from the File menu for dirty open documents', async () => {
     expect(onSaveAllDocuments).toHaveBeenCalledTimes(1);
   });
 });
+
+it('consumes save shortcuts while a close decision is pending, even with focus on Cancel', () => {
+  const onSaveDocument = vi.fn().mockResolvedValue(true);
+  const onSaveAllDocuments = vi.fn().mockResolvedValue(true);
+  renderApp(
+    <>
+      <StoryWriterWorkspace
+        project={{ id: 'project-1', name: 'Save Project', path: '/tmp/save-project' }}
+        workspace={workspace}
+        activeDocument={{
+          story_id: 'story-main',
+          document_id: 'chapter-1',
+          title: 'Chapter 1',
+          content: 'Changed text',
+          word_count: 2,
+          scene_count: 0,
+          last_saved_at: null,
+        }}
+        documentTitle="Chapter 1"
+        documentContent="Changed text"
+        documentDirty
+        dirtyDocumentCount={1}
+        closePending
+        onSaveDocument={onSaveDocument}
+        onSaveAllDocuments={onSaveAllDocuments}
+      />
+      <button>Cancel</button>
+    </>,
+  );
+  const cancel = screen.getByText('Cancel');
+  cancel.focus();
+  for (const shiftKey of [false, true]) {
+    expect(fireEvent.keyDown(cancel, { key: 's', code: 'KeyS', ctrlKey: true, shiftKey })).toBe(
+      false,
+    );
+  }
+  expect(onSaveDocument).not.toHaveBeenCalled();
+  expect(onSaveAllDocuments).not.toHaveBeenCalled();
+});

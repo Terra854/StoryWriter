@@ -4,7 +4,14 @@ import { expect, test, type Page } from '@playwright/test';
 /** Only mock the desktop boundary. Use the actual tab manager, editor and asynchronous components. */
 async function memoryWorkspace(
   page: Page,
-  sample?: { blocks: number; mark: string; entries: number },
+  sample?: {
+    blocks: number;
+    mark: string;
+    entries: number;
+    crlf?: boolean;
+    dense?: boolean;
+    session?: boolean;
+  },
 ) {
   await page.addInitScript((sample) => {
     const project = {
@@ -33,9 +40,9 @@ async function memoryWorkspace(
           ? sample
             ? 'The winter ferry. ' +
               sample.mark +
-              ('A small brown dog ran past the open door today.\n\n'.repeat(10) + '---\n\n').repeat(
-                sample.blocks,
-              )
+              ('A small brown dog ran past the open door today.\n\n'.repeat(10) + '---\n\n')
+                .repeat(sample.blocks)
+                .replaceAll('\n', sample.crlf ? '\r\n' : '\n')
             : 'The winter ferry.\r\n\r\n---\r\n\r\nThe crossing.'
           : '😀 İ e\u0301 The quartz compass was lost.',
       kind: 'chapter',
@@ -64,6 +71,17 @@ async function memoryWorkspace(
       pinned: false,
       summary: 'Ferry dock',
     };
+    // Hold all secondary reads until a real keystroke reaches CodeMirror. This makes a
+    // regression in first-paint ordering deterministic, regardless of host CPU load.
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (sample?.session) {
+      for (let i = 1; i < 80; i++)
+        drafts.push({ ...drafts[0], id: 'c' + i, document_id: 'c' + i, title: 'Chapter ' + i });
+      window.addEventListener('sw-resume-reads', () => release(), { once: true });
+    }
     const workspace = {
       project_id: project.id,
       root_path: project.path,
@@ -77,11 +95,22 @@ async function memoryWorkspace(
             ...entry,
             id: 'entry' + i,
             name: 'FictionalPlace' + i,
+            aliases: sample.dense && i === 0 ? ['brown dog'] : [],
           }))
         : [entry],
       world_categories: [category],
-      open_tabs: [],
-      tabs_initialized: false,
+      open_tabs: sample?.session
+        ? drafts
+            .filter((d) => d.story_id === 'First')
+            .map((d) => ({
+              id: 'First:' + d.id,
+              story_id: 'First',
+              document_id: d.id,
+              kind: 'manuscript',
+            }))
+        : [],
+      active_tab_id: sample?.session ? 'First:opening' : null,
+      tabs_initialized: !!sample?.session,
     };
     const anchor = (fact: boolean) => {
       const quote = fact ? 'quartz' : 'quartz compass';
@@ -133,6 +162,7 @@ async function memoryWorkspace(
           command: string,
           args: {
             storyId?: string;
+            documentId?: string;
             request?: {
               action: string;
               expected_disk_version: string;
@@ -266,11 +296,18 @@ async function memoryWorkspace(
             case 'read_active_document':
               return drafts[0];
             case 'read_project_document':
-              return drafts.find((d) => d.story_id === args.storyId);
+              if (sample?.session && args.documentId !== 'opening') await blocked;
+              return drafts.find(
+                (d) =>
+                  d.story_id === args.storyId && (!args.documentId || d.id === args.documentId),
+              );
             case 'list_model_profiles':
               return { profiles: [], active_profile_id: null };
             case 'search_filters':
               return { stories: [], categories: [], statuses: [] };
+            case 'save_batch':
+              return { records: [], damaged: 0 };
+            case 'read_world_tab':
             case 'read_world_entry':
               return details();
             case 'search_story_memory': {
@@ -333,6 +370,38 @@ async function tabTo(page: Page, target: import('@playwright/test').Locator) {
   }
   throw new Error('Target could not be reached by keyboard');
 }
+
+test('editor benchmark accepts typing before restoring 80 tabs', async ({ page }, info) => {
+  test.skip(!info.config.metadata.editorBenchmark, 'Use npm run bench:editor');
+  await memoryWorkspace(page, { blocks: 1, mark: '', entries: 1, session: true });
+  await page.goto('/');
+  const open = page.getByRole('button', { name: /^Continue writing/ });
+  await expect(open).toBeVisible();
+  await open.evaluate((el) =>
+    el.addEventListener('click', () => window.performance.mark('open'), { once: true }),
+  );
+  await open.click();
+  const editor = page.locator('.cm-content').first();
+  await expect(editor).toContainText('winter ferry');
+  await editor.focus();
+  await page.keyboard.press('Home');
+  await page.keyboard.type('X');
+  await expect(editor).toContainText('XThe winter ferry');
+  await expect(page.locator('.tabs > .tab')).toHaveCount(1);
+  const first = await page.evaluate(() => {
+    const time = window.performance.measure('first', 'open').duration;
+    window.dispatchEvent(new window.Event('sw-resume-reads'));
+    return time;
+  });
+  await expect(page.locator('.tabs > .tab')).toHaveCount(80);
+  const total = await page.evaluate(() => window.performance.measure('all', 'open').duration);
+  await expect(editor).toContainText('XThe winter ferry');
+  console.log(
+    '80 tabs, click to accepted input / all tabs (ms)',
+    Math.round(first),
+    Math.round(total),
+  );
+});
 
 test('choose local meaning search with the keyboard and open the original wording', async ({
   page,
@@ -484,50 +553,125 @@ test('drag a scene to review its new position before saving', async ({ page }) =
   await expect(firstLine).toHaveText('The crossing.');
 });
 
+/** Moving the viewport past an opener must keep code literal and nearby links interactive.
+ * Paste through the browser's event boundary without reading the system clipboard. */
+test('scroll past a long code fence, paste its closing line and undo', async ({ page }) => {
+  await memoryWorkspace(page, {
+    blocks: 100,
+    mark: '’\r\n  ~~~~text\r\n',
+    entries: 10,
+    crlf: true,
+    dense: true,
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  const editor = page.locator('.cm-content').first();
+  await expect(editor).toContainText('winter ferry');
+  await editor.press('Control+End');
+  await expect(editor).not.toContainText('winter ferry');
+  await expect(editor.locator('.cm-md-code-block-text').last()).toHaveText('---');
+  await expect(editor.locator('.cm-entity-link').last()).toHaveText('brown dog');
+  await editor.evaluate((node) => {
+    const clipboardData = new window.DataTransfer();
+    clipboardData.setData('text/plain', '~~~~\r\n**After 😀**\r\n---');
+    node.dispatchEvent(
+      new window.ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }),
+    );
+  });
+  await expect(editor.locator('.cm-md-bold')).toHaveText('After 😀');
+  await expect(editor.locator('.cm-md-scene-break')).toHaveCount(1);
+  await editor.press('Control+z');
+  await expect(editor).not.toContainText('After 😀');
+  await expect(editor.locator('.cm-md-scene-break')).toHaveCount(0);
+  await editor.press('Control+Home');
+  await expect(editor).toContainText('winter ferry');
+});
+
 /** Keep machine timing out of the smoke suite. Duplicate the audit's frame proxy with
  * independent pages and a verified edit. The config repeats each case three times. */
-for (const [blocks, mark, entries] of [
+for (const [blocks, mark, entries, position, endings, dense] of [
   [500, "'", 1],
   [500, '’', 1],
   [2000, "'", 1],
   [2000, '’', 1],
   [500, "'", 500],
+  // Keep the 200k manuscript and catalog fixed across position and newline comparisons.
+  [2000, '’', 500, 'start', 'LF'],
+  [2000, '’', 500, 'start', 'CRLF'],
+  [2000, '’', 500, 'end', 'LF'],
+  [2000, '’', 1, 'end', 'CRLF'],
+  [2000, '’', 500, 'end', 'CRLF'],
+  [2000, '’', 500, 'end', 'CRLF', true],
 ] as const) {
   test(
-    'editor benchmark ' + blocks + ' blocks ' + mark + ' ' + entries + ' entries',
+    'editor benchmark ' +
+      blocks +
+      ' blocks ' +
+      mark +
+      ' ' +
+      entries +
+      ' entries' +
+      (position ? ' ' + position + ' ' + endings + (dense ? ' dense' : '') : ''),
     async ({ page }, info) => {
       test.skip(!info.config.metadata.editorBenchmark, 'Use npm run bench:editor');
-      await memoryWorkspace(page, { blocks, mark, entries });
+      await memoryWorkspace(page, { blocks, mark, entries, crlf: endings === 'CRLF', dense });
       await page.goto('/');
       await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
       const editor = page.locator('.cm-content').first();
       await expect(editor).toContainText('winter ferry');
+      if (dense) await expect(editor.locator('.cm-entity-link').first()).toHaveText('brown dog');
       await editor.focus();
-      await page.keyboard.press('Control+Home');
-      const samples: number[] = [];
-      for (let i = 0; i < 105; i++) {
+      await page.keyboard.press(position === 'end' ? 'Control+End' : 'Control+Home');
+      if (position === 'end') await expect(editor).not.toContainText('winter ferry');
+      const count = position ? 30 : 100;
+      // Measure the response and the second frame separately. Delayed frames alone cannot
+      // distinguish expensive input handlers from a stalled compositor or a throttled browser.
+      type Timing = { start: number; first: number; total: number };
+      type Probe = Window & {
+        interval: Promise<Timing>;
+        stalls: Array<{ start: number; duration: number }>;
+      };
+      await page.evaluate(() => {
+        const host = window as Probe;
+        host.stalls = [];
+        new window.PerformanceObserver((list) => {
+          for (const entry of list.getEntries())
+            host.stalls.push({ start: entry.startTime, duration: entry.duration });
+        }).observe({ entryTypes: ['longtask'] });
+      });
+      const timings: Timing[] = [];
+      for (let i = 0; i < count + 5; i++) {
         await page.evaluate(() => {
-          const host = window as Window & { interval?: Promise<number> };
-          host.interval = new Promise<number>((resolve) => {
+          const host = window as Probe;
+          host.interval = new Promise<Timing>((resolve) => {
             document.addEventListener(
               'keydown',
               () => {
                 const start = window.performance.now();
-                window.requestAnimationFrame(() =>
-                  window.requestAnimationFrame(() => resolve(window.performance.now() - start)),
-                );
+                window.requestAnimationFrame(() => {
+                  const first = window.performance.now() - start;
+                  window.requestAnimationFrame(() =>
+                    resolve({ start, first, total: window.performance.now() - start }),
+                  );
+                });
               },
               { once: true, capture: true },
             );
           });
         });
         await page.keyboard.press('a');
-        const ms = await page.evaluate(
-          () => (window as Window & { interval: Promise<number> }).interval,
-        );
-        if (i >= 5) samples.push(ms);
+        const timing = await page.evaluate(() => (window as Probe).interval);
+        if (i >= 5) timings.push(timing);
       }
-      await expect(editor).toContainText('a'.repeat(105));
+      const samples = timings.map((t) => t.total);
+      const worst = timings.reduce((a, b) => (a.total > b.total ? a : b));
+      const tasks = await page.evaluate(() => (window as Probe).stalls);
+      const overlapping = tasks.filter(
+        (t) => t.start < worst.start + worst.total && t.start + t.duration > worst.start,
+      );
+      await expect(editor).toContainText('a'.repeat(count + 5));
+      if (position === 'end')
+        await expect(editor.locator('.cm-line').last()).toHaveText('a'.repeat(count + 5));
       samples.sort((a, b) => a - b);
       console.log(
         'EDITOR',
@@ -535,11 +679,16 @@ for (const [blocks, mark, entries] of [
           words: blocks * 100,
           mark,
           entries,
+          position: position ?? 'start',
+          endings: endings ?? 'LF',
+          dense: !!dense,
           run: info.repeatEachIndex + 1,
           n: samples.length,
-          p50: samples[49],
-          p95: samples[94],
-          max: samples[99],
+          p50: samples[Math.ceil(samples.length * 0.5) - 1],
+          p95: samples[Math.ceil(samples.length * 0.95) - 1],
+          max: samples[samples.length - 1],
+          worstFirstFrame: worst.first,
+          worstLongTask: Math.max(0, ...overlapping.map((task) => task.duration)),
         }),
       );
     },

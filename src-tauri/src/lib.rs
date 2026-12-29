@@ -18,7 +18,6 @@ pub fn run() {
     tauri::Builder::default()
         .on_window_event(|window,event|{
             if matches!(event,tauri::WindowEvent::Destroyed){
-                services::ai_harness::disclosure::PREVIEWS.revoke(window.label(),None);
                 services::ai_harness::operations::REGISTRY.cancel_window(window.label());
             }
         })
@@ -34,9 +33,9 @@ pub fn run() {
             cmd::scenes::review_scene_change,
             cmd::project::create_project,
             cmd::project::create_project_from_home,
-            cmd::project::open_project,
+            cmd::project::dispatch_open_project,
             cmd::project::open_existing_project,
-            cmd::project::list_recent_projects,
+            cmd::project::dispatch_recent_projects,
             cmd::project::remove_recent_project,
             cmd::project::workspace_summary_async,
             cmd::project_backup::create_project_backup,
@@ -46,7 +45,6 @@ pub fn run() {
             cmd::project::read_project_document,
             cmd::project::focus_project_document,
             cmd::project::save_workspace_open_tabs,
-            cmd::project::save_project_document_checked,
             cmd::project::load_all_lore,
             cmd::app_shell_platform_neutral_title_bar::platform_neutral_title_bar_status,
             cmd::app_shell_project_title_and_breadcrumbs::project_title_breadcrumbs,
@@ -75,7 +73,7 @@ pub fn run() {
             cmd::document_store_unsaved_change_indicators::unsaved_change_indicator_status,
             cmd::document_store_multiple_document_tabs::open_document_tab,
             cmd::document_store_outline_navigation::outline_navigation,
-            cmd::document_store_save_and_save_all::save_all_documents_checked,
+            cmd::save_batch::save_batch,
             cmd::document_store_close_project_safely::close_project_safety_status,
             cmd::document_store_project_tree_navigation::project_tree_navigation,
             cmd::document_store_responsive_workspace_panels::responsive_workspace_panels_status,
@@ -88,6 +86,8 @@ pub fn run() {
             cmd::world_store_create_world_entries::create_world_entry,
             cmd::world_store_delete_world_entries::delete_world_entry,
             cmd::world_store_edit_world_entries::read_world_entry_checked,
+            cmd::world_store_edit_world_entries::read_world_tab,
+            cmd::world_store_edit_world_entries::save_world_notes,
             cmd::world_store_edit_world_entries::review_world_fact,
             cmd::world_store_edit_world_entries::update_world_entry_checked,
             cmd::world_store_edit_world_entries::propose_world_entry_edit,
@@ -109,7 +109,7 @@ pub fn run() {
             cmd::context_inline_entity_links::bind_entity_link,
             cmd::context_inline_entity_links::remove_entity_link,
             cmd::context_pin_context_entries::list_pinned_context_entries,
-            cmd::context_pin_context_entries::set_context_entry_pin,
+            cmd::context_pin_context_entries::set_context_entry_pin_checked,
             cmd::accessibility::accessibility_basics_status,
             cmd::safety::empty_state_status,
             cmd::safety::recoverable_error_guidance,

@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import {
   validateContinuityIssue,
+  validateContinuityIssues,
   updateContinuityIssueState,
 } from '../continuity/continuity-audit.api';
 import {
@@ -86,6 +87,34 @@ it('keeps blank sibling overlays, independent occurrences and original Unicode c
     isOpenEditorVersion: false,
   });
   expect(response.results[0].id).not.toBe(response.results[1].id);
+});
+
+it('preserves independent scene policies when validating identical citations together', async () => {
+  const fact = { ...source, kind: 'world_fact' as const, story_id: null };
+  const groups = [4, 5].map((cutoff) => ({
+    ...issue,
+    evidence: [{ ...anchor, source: fact, field: 'cargo' }],
+    dependencies: [
+      {
+        source: fact,
+        field: 'metadata:cargo',
+        version: 'same',
+        authority: { mode: 'scene' as const, cutoff, viewpoint_id: 'reader' },
+      },
+    ],
+  }));
+  bridge.mockResolvedValueOnce(
+    groups.map((group, i) => ({
+      results: [{ status: 'current', anchor: group.evidence[0] }],
+      dependencies_current: i === 1,
+    })),
+  );
+  expect(await validateContinuityIssues('project', groups, [])).toEqual([false, true]);
+  expect(bridge).toHaveBeenLastCalledWith('validate_story_groups', {
+    projectPath: 'project',
+    loadedDocuments: [],
+    groups: groups.map(({ evidence, dependencies }) => ({ anchors: evidence, dependencies })),
+  });
 });
 
 it('allows relocated jumps but requires fresh anchors and supporting metadata for actions', async () => {

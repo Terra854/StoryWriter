@@ -23,7 +23,11 @@ export async function saveManuscriptText(
   input: EditManuscriptTextInput,
 ): Promise<EditManuscriptTextResult> {
   const response = await invokeCommand<EditManuscriptTextResponse>('edit_manuscript_text', {
-    ...(input.diskVersion ? { guard: { expected_disk_version: input.diskVersion } } : {}),
+    guard: {
+      expected_disk_version: input.diskVersion,
+      expected_project_id: input.projectId,
+      expected_root: input.resolvedRoot,
+    },
     request: {
       project_path: projectPath,
       story_id: input.storyId,
@@ -43,6 +47,13 @@ export async function saveManuscriptText(
 /** Recovery is separate from the canonical save, revision log, model context and diagnostic traces. */
 export interface EditorDraft {
   id: string;
+  /** Optional merge ancestor. An older checkpoint without a verified version stays review-only. */
+  savedContent?: string;
+  savedTitle?: string;
+  baselineVersion?: string | null;
+  metadataVersion?: string | null;
+  factsVersion?: string | null;
+  recoveryWarning?: string;
   entityLinks?: ProjectDocumentContent['entity_links'];
   projectId?: string;
   session?: string | null;
@@ -75,6 +86,11 @@ export function recoverEditorDraft(
     session,
     generation,
     token,
+    savedContent,
+    savedTitle,
+    baselineVersion,
+    metadataVersion,
+    factsVersion,
   } = tab;
   return invokeCommand<EditorDraft | null>('recover_editor_draft', {
     projectPath,
@@ -90,6 +106,11 @@ export function recoverEditorDraft(
       session,
       generation,
       token,
+      savedContent,
+      savedTitle,
+      baselineVersion,
+      metadataVersion,
+      factsVersion,
     },
   });
 }

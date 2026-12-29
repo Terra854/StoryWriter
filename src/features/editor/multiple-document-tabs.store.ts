@@ -46,6 +46,8 @@ export function createOpenDocumentTab(input: OpenDocumentTabInput): OpenDocument
     pendingClose: false,
     entityLinks: input.entityLinks,
     diskVersion: input.diskVersion ?? null,
+    metadataVersion: input.metadataVersion,
+    factsVersion: input.factsVersion,
     savedTitle: input.title,
     savedContent: input.content,
     wordCount: input.wordCount ?? 0,
@@ -218,6 +220,9 @@ export function markOpenDocumentTabSaved(
       lastSavedAt: savedTab.lastSavedAt,
       entityLinks: saved.entityLinks ?? tab.entityLinks,
       diskVersion: savedTab.diskVersion,
+      baselineVersion: undefined,
+      metadataVersion: savedTab.metadataVersion,
+      factsVersion: savedTab.factsVersion,
       dirty,
       revisionSource:
         dirty && current.revisionGeneration > snapshot.generation ? current.revisionSource : null,
@@ -243,6 +248,8 @@ export function openDocumentTabPersistenceInput(tab: OpenDocumentTab): OpenDocum
     sceneCount: tab.sceneCount,
     lastSavedAt: tab.lastSavedAt,
     diskVersion: tab.diskVersion,
+    metadataVersion: tab.metadataVersion,
+    factsVersion: tab.factsVersion,
     revisionSource: tab.revisionSource,
     revisionSummary: tab.revisionSummary,
   };
@@ -317,6 +324,9 @@ export function acknowledgeWorldMemory(
     savedTitle: next.title,
     savedContent: next.content,
     diskVersion: next.diskVersion,
+    baselineVersion: undefined,
+    metadataVersion: next.metadataVersion,
+    factsVersion: next.factsVersion,
     dirty: tab.dirty || tab.title !== next.title || tab.content !== next.content,
   };
 }

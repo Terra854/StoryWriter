@@ -7388,6 +7388,9 @@ button {
 
 .project-paper {
   display: block;
+  /* Grow with the manuscript. A stretched, overflowing flex child clips CodeMirror's
+     distant cursor targets before it can scroll the actual .paper-wrap viewport. */
+  align-self: flex-start;
   min-height: 100%;
   min-width: 0;
   width: 100%;

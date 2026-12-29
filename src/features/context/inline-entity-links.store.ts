@@ -49,6 +49,38 @@ const projections = new WeakMap<
   }>
 >();
 
+/** Labels and their folded keys stay immutable for the lifetime of a workspace snapshot. */
+interface AliasIndex {
+  labels: Array<{ owner: string; label: string; needle: string }>;
+  multiline: boolean;
+}
+
+const catalogs = new WeakMap<WorkspaceWorldEntry[], AliasIndex>();
+
+/** Fold each alias once per catalog, preserving declaration order for duplicate labels. */
+function catalog(entries: WorkspaceWorldEntry[]): AliasIndex {
+  const prior = catalogs.get(entries);
+  if (prior) return prior;
+  const index: AliasIndex = { labels: [], multiline: false };
+  for (const entry of entries) {
+    for (const raw of [entry.name, ...(entry.aliases ?? [])]) {
+      const label = raw.trim();
+      if (!label) continue;
+      const needle = Array.from(label, (scalar) => scalar.toLowerCase()).join('');
+      index.labels.push({ owner: entry.id, label, needle });
+      if (/[\r\n]/.test(label)) index.multiline = true;
+    }
+  }
+  catalogs.set(entries, index);
+  return index;
+}
+
+/** Explicit quotes can be ambiguous anywhere in the source, including outside the viewport.
+ * A label spanning a line break can also change longest-match decisions across lines. */
+export function lineLocalMentions(entries: WorkspaceWorldEntry[], links: InlineEntityLink[]) {
+  return links.length === 0 && !catalog(entries).multiline;
+}
+
 /** A diacritic attached to a letter is part of that word, including at astral boundaries. */
 function wordAt(text: string, index: number): boolean {
   if (index < 0 || index >= text.length) return false;
@@ -94,26 +126,97 @@ export function resolveEntityMentions(
     if (hit > 0) recent.unshift(...recent.splice(hit, 1));
     return recent[0].result;
   }
+  // Restrict incremental work to related large sources. A selection, a new catalog or
+  // a different document always gets exact matching even when two texts share a prefix.
+  const previous = recent.find((row) => !row.links.length && row.text.length >= 8192);
+  const result =
+    previous && text.length >= 8192 && lineLocalMentions(entries, links)
+      ? updateLines(previous, text, entries)
+      : scanMentions(text, entries, links);
+  recent.unshift({ text, links: links.slice(), result });
+  recent.length = Math.min(recent.length, 2);
+  projections.set(entries, recent);
+  return result;
+}
+
+/** Find a maximal common prefix/suffix using native string comparisons in bounded blocks.
+ * No assumptions about where an author edited, pasted, undid or replaced prose are needed. */
+function commonUnits(before: string, after: string, backwards: boolean, skip = 0) {
+  const limit = Math.min(before.length, after.length) - skip;
+  let n = 0;
+  const step = 8192;
+  while (n + step <= limit) {
+    const a = backwards ? before.length - n - step : n;
+    const b = backwards ? after.length - n - step : n;
+    if (!after.startsWith(before.slice(a, a + step), b)) break;
+    n += step;
+  }
+  while (
+    n < limit &&
+    before.charCodeAt(backwards ? before.length - n - 1 : n) ===
+      after.charCodeAt(backwards ? after.length - n - 1 : n)
+  )
+    n++;
+  return n;
+}
+
+/** The longest-label and boundary rules are independent on either side of a newline.
+ * Re-scan complete changed lines, moving only the offsets of unchanged following hits. */
+function updateLines(
+  previous: { text: string; result: EntityMention[] },
+  text: string,
+  entries: WorkspaceWorldEntry[],
+) {
+  const head = commonUnits(previous.text, text, false);
+  const tail = commonUnits(previous.text, text, true, head);
+  const start = head
+    ? Math.max(text.lastIndexOf('\n', head - 1), text.lastIndexOf('\r', head - 1)) + 1
+    : 0;
+  const rest = text.length - tail;
+  const newline = text.slice(rest).search(/[\r\n]/);
+  const end = newline < 0 ? text.length : rest + newline + 1;
+  const delta = text.length - previous.text.length;
+  const fresh = scanMentions(text.slice(start, end), entries, []);
+  const result: EntityMention[] = [];
+  let index = 0;
+  while (index < previous.result.length && previous.result[index].start < start)
+    result.push(previous.result[index++]);
+  for (const hit of fresh) {
+    hit.start += start;
+    hit.end += start;
+    result.push(hit);
+  }
+  for (; index < previous.result.length; index++) {
+    const hit = previous.result[index];
+    if (hit.start >= end - delta) {
+      result.push(delta ? { ...hit, start: hit.start + delta, end: hit.end + delta } : hit);
+    }
+  }
+  return result;
+}
+
+/** Resolve a full source or an independently bounded line range. Viewport slices must
+ * not evict the cached whole-chapter projections used by context and link decisions. */
+export function scanMentions(
+  text: string,
+  entries: WorkspaceWorldEntry[],
+  links: InlineEntityLink[],
+): EntityMention[] {
   const { folded, original } = foldOriginal(text);
   const spans = new Map<string, { start: number; end: number; owners: Map<string, string> }>();
-  const allowed = new Set(entries.map((entry) => entry.id));
-  for (const entry of entries) {
-    for (const raw of [entry.name, ...(entry.aliases ?? [])]) {
-      const label = raw.trim();
-      if (!label) continue;
-      const needle = Array.from(label, (scalar) => scalar.toLowerCase()).join('');
-      let index = folded.indexOf(needle);
-      while (index >= 0) {
-        const start = original(index);
-        const end = original(index + needle.length - 1) + 1;
-        if (!wordAt(text, start - 1) && !wordAt(text, end)) {
-          const key = `${start}:${end}`;
-          const span = spans.get(key) ?? { start, end, owners: new Map<string, string>() };
-          if (!span.owners.has(entry.id)) span.owners.set(entry.id, label);
-          spans.set(key, span);
-        }
-        index = folded.indexOf(needle, index + 1);
+  const allowed = new Set(links.length ? entries.map((entry) => entry.id) : []);
+  for (const { owner, label, needle } of catalog(entries).labels) {
+    let index = folded.indexOf(needle);
+    while (index >= 0) {
+      const start = original(index);
+      const end = original(index + needle.length - 1) + 1;
+      if (!wordAt(text, start - 1) && !wordAt(text, end)) {
+        const key = `${start}:${end}`;
+        const span = spans.get(key) ?? { start, end, owners: new Map<string, string>() };
+        if (!span.owners.has(owner)) span.owners.set(owner, label);
+        spans.set(key, span);
       }
+      index = folded.indexOf(needle, index + 1);
     }
   }
 
@@ -162,9 +265,6 @@ export function resolveEntityMentions(
     });
   }
   result.sort((a, b) => a.start - b.start);
-  recent.unshift({ text, links: links.slice(), result });
-  recent.length = Math.min(recent.length, 2);
-  projections.set(entries, recent);
   return result;
 }
 

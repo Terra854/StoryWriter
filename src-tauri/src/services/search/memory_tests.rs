@@ -98,6 +98,125 @@ fn semantic_search_only_scores_current_permitted_passages() {
     assert!(semantic_search(&request, &|| Ok(()), &|_| vec![]).unwrap_err().contains("query"));
 }
 
+/// The query always runs anew. A page change, external edit, undo or overlay must
+/// produce exactly the same evidence as a fresh encoder over the current snapshot.
+#[test]
+fn semantic_pages_reuse_only_saved_bytes_and_rebuild_coordinates() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Warm passages").unwrap();
+    let root = Path::new(&project.path);
+    let original = "🌊 Tide.\r\nA red car. A big truck.";
+    save_document(root, "story-main", "chapter-1", original).unwrap();
+    let workspace = read_workspace(root).unwrap();
+    let doc = &workspace.documents[0];
+    let body = root.join(&doc.content_path);
+    let mut request = query(&project.path, "vehicle");
+    request.filters.story_ids = vec!["story-main".into()];
+    request.page_size = 1;
+    let calls = std::cell::RefCell::new(Vec::new());
+    let search = |q: &StoryMemoryRequest| {
+        calls.borrow_mut().clear();
+        semantic_search(q, &|| Ok(()), &|text| {
+            calls.borrow_mut().push(text.to_owned());
+            match text {
+                "vehicle" | "A red car." | "A tan car." => vec![1.0, 0.0],
+                "A big truck." => vec![0.8, 0.6],
+                _ => vec![0.0, 1.0],
+            }
+        })
+        .unwrap()
+    };
+    let first = search(&request);
+    assert_eq!(first.total, 2);
+    assert_eq!(first.coverage.reindexed, 4);
+    request.page = 2;
+    let second = search(&request);
+    assert_eq!(second.results[0].anchor.quote, "A big truck.");
+    assert_eq!(second.coverage.reused, 4);
+    assert_eq!(*calls.borrow(), ["vehicle"]);
+    request.page = 1;
+    fs::write(&body, original.replace("red", "tan")).unwrap();
+    let replaced = search(&request);
+    assert_eq!(*calls.borrow(), ["vehicle", "A tan car."]);
+    assert_eq!((replaced.coverage.reindexed, replaced.coverage.reused), (1, 3));
+    assert_eq!(replaced.results[0].anchor.quote, "A tan car.");
+    fs::write(&body, format!("🌙 Night. {original}")).unwrap();
+    let shifted = search(&request);
+    assert_eq!(*calls.borrow(), ["vehicle", "🌙 Night."]);
+    let anchor = &shifted.results[0].anchor;
+    assert_eq!(anchor.start, "🌙 Night. 🌊 Tide.\r\n".encode_utf16().count());
+    assert_ne!(anchor.version, first.results[0].anchor.version);
+    // An identical open draft supplies an independent, deliberately uncached baseline.
+    request.loaded_documents.push(SearchLoadedDocument {
+        story_id: doc.story_id.clone(),
+        document_id: doc.id.clone(),
+        title: doc.title.clone(),
+        content: fs::read_to_string(&body).unwrap(),
+        target_type: None,
+    });
+    let fresh = search(&request);
+    assert_eq!(fresh.results[0].anchor, *anchor);
+    assert_eq!((fresh.coverage.reused, fresh.coverage.reindexed), (0, 0));
+    assert_eq!(calls.borrow().len(), 6);
+    request.loaded_documents[0].content = "A private draft.".into();
+    for _ in 0..2 {
+        assert_eq!(search(&request).total, 0);
+        assert!(calls.borrow().iter().any(|s| s == "A private draft."));
+    }
+    request.loaded_documents[0].content.clear();
+    assert_eq!(search(&request).total, 0);
+    request.loaded_documents.clear();
+    fs::write(&body, original).unwrap();
+    assert_eq!(search(&request).results[0].anchor, first.results[0].anchor);
+    assert_eq!(*calls.borrow(), ["vehicle"]);
+    request.allowed_sources = Some(vec![]);
+    assert_eq!(search(&request).total, 0);
+    assert_eq!(*calls.borrow(), ["vehicle"]);
+}
+
+/// A run-on manuscript cannot turn into one huge encoder call or an unbounded IPC excerpt.
+#[test]
+fn semantic_scan_bounds_run_on_text_and_interrupts_segmentation() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = create_project(parent.path(), "Bounded scan").unwrap();
+    let mut request = query(&project.path, "water");
+    request.page_size = 2;
+    request.filters.story_ids = vec!["story-main".into()];
+    request.loaded_documents.push(SearchLoadedDocument {
+        story_id: "story-main".into(),
+        document_id: "chapter-1".into(),
+        title: "Title".into(),
+        content: "🌊a".repeat(420_000),
+        target_type: None,
+    });
+    let checks = std::cell::Cell::new(0);
+    let cancelled = semantic_search(
+        &request,
+        &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 40 {
+                Err("cancelled".into())
+            } else {
+                Ok(())
+            }
+        },
+        &|text| {
+            assert_eq!(text, "water");
+            vec![1.0]
+        },
+    );
+    assert_eq!(cancelled.unwrap_err(), "cancelled");
+    let page = semantic_search(&request, &|| Ok(()), &|text| {
+        assert!(text.len() <= 4096);
+        vec![1.0]
+    })
+    .unwrap();
+    assert!(page.total > 500);
+    assert_eq!(page.results.len(), 2);
+    assert!(page.results.iter().all(|row| row.snippet.chars().count() <= 300));
+    assert_eq!(page.results[0].anchor.end, page.results[1].anchor.start);
+}
+
 /// Unicode expansions, overlapping hits, and pagination must still refer to the original bytes.
 #[test]
 fn exact_ranges_and_relocation_are_editor_safe() {
@@ -122,6 +241,7 @@ fn exact_ranges_and_relocation_are_editor_safe() {
         project_path: project.path.clone(),
         anchors: vec![anchor.clone()],
         dependencies: vec![SourceDependency {
+            authority: None,
             source: anchor.source.clone(),
             field: "body".into(),
             version: anchor.version.clone(),
@@ -462,10 +582,129 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
     );
 }
 
+/// Authority must survive the same policy and dependency graph at review time, while
+/// a still-verbatim quote remains navigable independently of the correction decision.
+#[test]
+fn fact_authority_rechecks_each_scene_dispute_viewpoint_and_linked_cause() {
+    use super::memory::validate_groups;
+    use crate::models::story_memory::{source_version, ScenePolicy};
+    use crate::services::world_store::{
+        create_world_categories::create_world_category, create_world_entries::create_world_entry,
+        fact_policy::read_world_facts,
+    };
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let project = create_project(temp.path(), "Authority").unwrap();
+    let root = Path::new(&project.path);
+    let category = create_world_category(
+        serde_json::from_value(json!({
+            "project_path":root,"name":"Places","icon_key":"map","accent_color":"#119955"
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .category;
+    let entry = |name: &str| {
+        let request = json!({
+            "project_path":root, "category_id":category.id, "name":name,
+            "status":"canon", "summary":""
+        });
+        create_world_entry(serde_json::from_value(request).unwrap()).unwrap().entry
+    };
+    let (bay, reader, harbor) = (entry("Bay"), entry("Reader"), entry("Harbor"));
+    let folder = root.join("world/entries");
+    let fact_path = folder.join(format!("{}.facts.jsonl", bay.id));
+    let cause_path = folder.join(format!("{}.facts.jsonl", harbor.id));
+    let claim = json!({"id":"cargo","entry_id":bay.id,"predicate":"cargo","value":"moonstone",
+        "valid_from":3,"valid_to":10,"status":"accepted","source":"author","confidence":1.0,
+        "story_context":{"known_by":[{"entry_id":reader.id,"learned_year":5}],
+            "caused_by":[{"entry_id":harbor.id,"fact_id":"opening"}]}});
+    let cause = |status: &str| {
+        json!({"id":"opening","entry_id":harbor.id,
+        "predicate":"harbor","value":"PRIVATE_CAUSE","status":status,"valid_from":2,
+        "source":"author","confidence":1.0})
+        .to_string()
+    };
+    fs::write(&cause_path, cause("accepted")).unwrap();
+    fs::write(&fact_path, claim.to_string()).unwrap();
+    let policy = ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(5),
+        viewpoint_id: Some(reader.id.clone()),
+    };
+    let mut search = query(&project.path, "moonstone");
+    search.temporal = Some(policy.clone());
+    search.filters.content_types = vec!["world_fact".into()];
+    let anchor = search_story_memory(search.clone()).unwrap().results.remove(0).anchor;
+    search.allowed_sources = Some(vec![anchor.source.clone()]);
+    // Warm the authorized vector before mutating the current graph. Later denials must
+    // precede scoring, even when the quoted passage digest has not changed.
+    let meaning = || {
+        semantic_search(&search, &|| Ok(()), &|text| {
+            assert!(!text.contains("PRIVATE_CAUSE") && !text.contains("PRIVATE_DISPUTE"));
+            vec![1.0]
+        })
+        .unwrap()
+    };
+    assert_eq!(meaning().coverage.reindexed, 1);
+    assert_eq!(meaning().coverage.reused, 1);
+    let record = read_world_facts(root, &bay.id).unwrap().remove(0);
+    let valid = ValidateStoryEvidenceRequest {
+        project_path: project.path.clone(),
+        anchors: vec![anchor.clone()],
+        allowed_sources: Some(vec![anchor.source.clone()]),
+        dependencies: vec![SourceDependency {
+            source: anchor.source.clone(),
+            field: "metadata:cargo".into(),
+            version: source_version(&serde_json::to_string(&record).unwrap()),
+            authority: Some(policy),
+        }],
+        ..Default::default()
+    };
+    let mut early = valid.clone();
+    early.dependencies[0].authority.as_mut().unwrap().cutoff = Some(4);
+    let mut denied = valid.clone();
+    denied.allowed_sources = Some(vec![]);
+    let checked =
+        validate_groups(project.path.clone(), vec![], &[valid.clone(), early, denied]).unwrap();
+    assert!(checked[0].dependencies_current);
+    assert!(!checked[1].dependencies_current);
+    assert!(!checked[2].dependencies_current);
+    assert_eq!(checked[2].results[0].status, "missing");
+    let stale = || {
+        let current = validate_story_evidence(valid.clone()).unwrap();
+        assert_eq!(current.results[0].status, "current");
+        assert!(!current.dependencies_current);
+        let wire = serde_json::to_string(&current).unwrap();
+        assert!(!wire.contains("PRIVATE_CAUSE") && !wire.contains("PRIVATE_DISPUTE"));
+        assert_eq!(search_story_memory(search.clone()).unwrap().total, 0);
+        let hidden = meaning();
+        assert_eq!((hidden.total, hidden.coverage.reused, hidden.coverage.reindexed), (0, 0, 0));
+    };
+    let mut dispute = claim.clone();
+    dispute["id"] = json!("alternate");
+    dispute["value"] = json!("PRIVATE_DISPUTE");
+    fs::write(&fact_path, format!("{claim}\n{dispute}")).unwrap();
+    stale();
+    // A different scene's claim must not disqualify an otherwise valid earlier scene.
+    dispute["valid_from"] = json!(7);
+    dispute["story_context"] = json!({});
+    fs::write(&fact_path, format!("{claim}\n{dispute}")).unwrap();
+    assert!(validate_story_evidence(valid.clone()).unwrap().dependencies_current);
+    fs::write(&fact_path, claim.to_string()).unwrap();
+    fs::write(&cause_path, cause("deprecated")).unwrap();
+    stale();
+    fs::write(&cause_path, cause("accepted")).unwrap();
+    assert!(validate_story_evidence(valid.clone()).unwrap().dependencies_current);
+    fs::remove_file(folder.join(format!("{}.json", reader.id))).unwrap();
+    stale();
+}
+
 /// A unique alias may select the named record. Collisions never depend on iteration order.
 #[test]
 fn bounded_complete_passages_keep_alias_ambiguity_and_story_priority() {
     let mut entry = RankedSource {
+        saved_root: None,
         source: SourceKey {
             kind: "world_entry".into(),
             document_id: "first".into(),
@@ -499,6 +738,7 @@ fn bounded_complete_passages_keep_alias_ambiguity_and_story_priority() {
 #[test]
 fn ranked_passages_bridge_authorized_aliases_without_rewriting_evidence() {
     let entry = RankedSource {
+        saved_root: None,
         source: SourceKey {
             project_id: "book".into(),
             kind: "world_entry".into(),
@@ -512,6 +752,7 @@ fn ranked_passages_bridge_authorized_aliases_without_rewriting_evidence() {
         text: "A messenger.".into(),
     };
     let mut chapter = RankedSource {
+        saved_root: None,
         source: SourceKey {
             project_id: "book".into(),
             kind: "manuscript".into(),
@@ -615,6 +856,7 @@ fn denied_story_cannot_leak_through_metadata_or_coverage() {
 fn retain_the_assertion_for_a_dependent_world_note() {
     let text = "🦉 Intro. The tower has exactly three doors. This count includes every door in the outer wall.";
     let source = RankedSource {
+        saved_root: None,
         source: SourceKey {
             kind: "world_entry".into(),
             document_id: "tower".into(),
@@ -659,6 +901,7 @@ fn plan_changes_invalidate_identical_prose_without_indexing_private_notes() {
         loaded_documents: vec![],
         allowed_sources: None,
         dependencies: vec![SourceDependency {
+            authority: None,
             source: SourceKey {
                 project_id: ws.project_id.clone(),
                 kind: "manuscript".into(),
@@ -707,6 +950,7 @@ fn cancelled_search_and_independent_evidence_groups() {
     restricted.allowed_sources = Some(vec![]);
     let mut stale = valid.clone();
     stale.dependencies.push(SourceDependency {
+        authority: None,
         source: a.source.clone(),
         field: a.field.clone(),
         version: "old".into(),

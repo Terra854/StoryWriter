@@ -1,6 +1,7 @@
 /** Configure independent copies of saved files for the current project folder. */
 import { useId } from 'react';
 import type { DailyBackup } from './daily-backup';
+import { BackupStorage } from './backup-storage';
 
 /** The dialog owns the destination picker. Opening or closing this panel changes modes. */
 interface DailyControlsProps {
@@ -60,6 +61,11 @@ export function DailyBackupControls({
                   Last verified {new Date(saved.last_success * 1000).toLocaleString()} ·{' '}
                   {saved.last_folder}
                 </p>
+                <BackupStorage
+                  key={saved.schedule_id ?? saved.last_folder}
+                  daily={daily}
+                  disabled={disabled}
+                />
               </>
             )}
             {current?.status.error && <p role="alert">{current.status.error}</p>}

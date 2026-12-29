@@ -1,7 +1,6 @@
 // Implements worldbuilding persistence and projections for Edit world entries. World documents
 // remain editable project files while derived views are rebuilt from them.
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::fact_context::FactGraph;
@@ -17,12 +16,14 @@ use crate::models::world_store_edit_world_entries::{
 };
 use crate::services::project_store::atomic_write::{check_version, disk_version, SaveTransaction};
 use crate::services::project_store::manifest_repository::read_manifest;
-use crate::services::project_store::markdown_store::read_markdown;
 use crate::services::project_store::path_safety::join_project_path;
 use crate::services::project_store::project_lifecycle;
 use crate::services::revisions::revision_history::{stage_world_revision, world_entry_target};
 
 use super::create_world_categories::read_world_categories;
+
+/// Narrow reads and journaled notes or pin updates used by open editor tabs.
+pub mod tab;
 
 /// Read the exact notes, metadata and optional facts the editor is about to display.
 struct EntrySnapshot {
@@ -36,18 +37,26 @@ struct EntrySnapshot {
 
 /// Parse only the bytes used for the save guard. A separate reread could authorize an unseen edit.
 fn snapshot(root: &Path, id: &str) -> Result<EntrySnapshot, String> {
-    if id.is_empty() || id.contains(['/', '\\', ':']) {
+    if id.trim() != id || matches!(id, "" | "." | "..") || id.contains(['/', '\\', ':']) {
         return Err("Invalid world entry id.".into());
     }
-    let metadata = fs::read_to_string(entry_path(root, id))
-        .map_err(|e| format!("Could not read the world entry metadata. {e}"))?;
+    let metadata = crate::services::search::retrieval::read_source_text(
+        root,
+        &format!("world/entries/{id}.json"),
+    )
+    .map_err(|e| format!("Could not read the world entry metadata. {e}"))?;
     let entry: WorldEntry = serde_json::from_str(&metadata).map_err(|e| e.to_string())?;
     if entry.id != id
         || join_project_path(root, &entry.notes_path)? != entry_path(root, id).with_extension("md")
     {
         return Err("World entry identity mismatch.".into());
     }
-    let notes = read_entry_notes(root, &entry)?;
+    let notes = crate::services::search::retrieval::read_owned_text(
+        root,
+        &entry.notes_path,
+        "world-entry",
+        id,
+    )?;
     let raw_facts = read_fact_file(root, id)?;
     let facts = parse_world_facts(raw_facts.as_deref().unwrap_or(""), id)?;
     let version = disk_version(&[Some(&metadata), Some(&notes), raw_facts.as_deref()]);
@@ -59,9 +68,17 @@ pub fn read_world_entry(
     request: ReadWorldEntryRequest,
 ) -> Result<WorldEntryDetailsResponse, String> {
     let root = Path::new(&request.project_path);
-    let current = snapshot(root, &request.entry_id)?;
+    let current = crate::services::project_store::atomic_write::read_consistent(root, || {
+        let current = snapshot(root, &request.entry_id)?;
+        if current.entry.project_id != read_manifest(root)?.id {
+            return Err("World entry belongs to a different project.".into());
+        }
+        Ok(current)
+    })?;
 
     Ok(WorldEntryDetailsResponse {
+        metadata_version: disk_version(&[Some(&current.metadata)]),
+        facts_version: disk_version(&[current.raw_facts.as_deref()]),
         assessments: classify_project_facts(root, &current.facts, None),
         entry: current.entry,
         notes: current.notes,
@@ -85,15 +102,32 @@ pub fn update_world_entry_with_revision(
     revision_summary: &str,
     expected: Option<&str>,
 ) -> Result<WorldEntryDetailsResponse, String> {
+    update_world_entry_bound(request, revision_source, revision_summary, expected, None)
+}
+
+/// Desktop edits bind both the original project UUID and its resolved directory.
+pub fn update_world_entry_bound(
+    request: UpdateWorldEntryRequest,
+    revision_source: &str,
+    revision_summary: &str,
+    expected: Option<&str>,
+    owner: Option<(&str, &Path)>,
+) -> Result<WorldEntryDetailsResponse, String> {
     let root = Path::new(&request.project_path);
-    read_manifest(root)?;
+    let tx = match owner {
+        Some((id, resolved)) => SaveTransaction::begin_bound(root, id, resolved)?,
+        None => SaveTransaction::begin(root)?,
+    };
+    let project = read_manifest(root)?;
     let categories = read_world_categories(root)?;
     if !categories.iter().any(|category| category.id == request.category_id) {
         return Err("Choose an existing world category before saving the entry.".to_string());
     }
 
-    let tx = SaveTransaction::begin(root)?;
     let current = snapshot(root, &request.entry_id)?;
+    if current.entry.project_id != project.id {
+        return Err("World entry belongs to a different project.".into());
+    }
     check_version(expected, &current.version)?;
     let existing = current.entry.clone();
     let name = required_text(&request.name, "World entry name is required.")?;
@@ -189,6 +223,20 @@ fn publish_entry(
     }
     let facts = parse_world_facts(&raw_facts, &entry.id)?;
     let version = disk_version(&[Some(&metadata), Some(&notes), Some(&raw_facts)]);
+    let metadata_version = disk_version(&[Some(&metadata)]);
+    let facts_version = disk_version(&[Some(&raw_facts)]);
+    // These older full-form APIs promise a workspace. Finish fallible reads before publication
+    // so a broken unrelated descriptor can never turn a committed write into an error.
+    let mut workspace = project_lifecycle::read_workspace(root)?;
+    if workspace.project_id != entry.project_id {
+        return Err("World entry belongs to a different project.".into());
+    }
+    let row = workspace
+        .world_entries
+        .iter_mut()
+        .find(|row| row.id == entry.id)
+        .ok_or("Cannot locate the reviewed world entry.")?;
+    *row = entry.clone();
     let revision = if version != current.version {
         tx.stage(
             &join_project_path(root, &entry.notes_path)?,
@@ -220,12 +268,14 @@ fn publish_entry(
     };
     Ok((
         WorldEntryDetailsResponse {
+            metadata_version,
+            facts_version,
             disk_version: version,
             entry,
             notes,
             assessments: classify_project_facts(root, &facts, None),
             facts,
-            workspace: project_lifecycle::read_workspace(root)?,
+            workspace,
         },
         revision,
     ))
@@ -667,11 +717,6 @@ fn entry_path(root: &Path, entry_id: &str) -> PathBuf {
 /// Implements the facts path operation for Edit world entries.
 fn facts_path(root: &Path, entry_id: &str) -> PathBuf {
     root.join("world").join("entries").join(format!("{entry_id}.facts.jsonl"))
-}
-
-/// Implements the read entry notes operation for Edit world entries.
-fn read_entry_notes(root: &Path, entry: &WorldEntry) -> Result<String, String> {
-    read_markdown(join_project_path(root, &entry.notes_path)?)
 }
 
 /// Implements the normalize fact inputs operation for Edit world entries.

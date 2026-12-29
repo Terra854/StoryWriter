@@ -540,6 +540,12 @@ async fn capture_scoped_send(
     assert!(!wire.contains("FORBIDDEN") && !wire.contains("Unrelated prose"));
     assert_eq!(&response.metadata["evidence"][0]["anchor"]["source"], expected_key);
     let dependencies = response.metadata["evidence_dependencies"].as_array().unwrap();
+    // Review must use the original scene even after the author's active viewpoint changes.
+    if expected_key["kind"] == "world_fact" {
+        let claim =
+            dependencies.iter().find(|d| d["field"] == format!("metadata:{marker}")).unwrap();
+        assert_eq!(claim["authority"], json!(approved_scene()));
+    }
     // Only the active chapter's structure fingerprint may accompany supporting evidence.
     let active = json!({"project_id":expected_key["project_id"],"kind":"manuscript",
         "story_id":"story-main","document_id":"chapter-1"});

@@ -5542,6 +5542,7 @@ export function StoryWriterWorkspace({
   onEditorHistoryDepthChange = () => {},
   onSaveDocument = null,
   onSaveAllDocuments = null,
+  closePending = false,
   recoveryStatus = null,
   onCreateStory = null,
   onUpdateStoryMetadata = null,
@@ -7719,6 +7720,9 @@ export function StoryWriterWorkspace({
 
   const handleAction = (a) => {
     const [key, ...rest] = a.split(':');
+    // The close dialog owns Save and Discard. Consume workspace shortcuts even if focus
+    // moves to a prompt button or back into the editor before a decision is complete.
+    if (closePending && (key === 'save' || key === 'saveAll')) return;
     const arg = rest.join(':');
     switch (key) {
       case 'openProject':
@@ -8670,6 +8674,8 @@ export function StoryWriterWorkspace({
         <ProjectBackupDialog
           key={editorHistoryScopeKey}
           daily={dailyBackup}
+          projectId={workspace?.project_id}
+          resolvedRoot={workspace?.resolved_root}
           projectPath={project?.path || workspace?.root_path}
           dirty={dirtyDocumentCount > 0 || !!documentDirty}
           onClose={() => setProjectBackupOpen(false)}

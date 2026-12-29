@@ -27,6 +27,10 @@ pub struct EditManuscriptTextResponse {
 /// Sibling command argument keeps older Rust request literals and offline fixtures readable.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SaveGuard {
+    /// The project UUID seen when this editor opened the source.
+    pub expected_project_id: Option<String>,
+    /// Resolved physical directory returned with the original workspace.
+    pub expected_root: Option<String>,
     pub expected_disk_version: Option<String>,
     pub revision_source: Option<String>,
     pub revision_summary: Option<String>,

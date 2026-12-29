@@ -296,6 +296,7 @@ pub(super) fn attach_evidence(metadata: &mut Value, candidates: &[ContextEntryCa
     for candidate in candidates {
         let Some(anchor) = candidate_anchor(candidate) else { continue };
         dependencies.insert(SourceDependency {
+            authority: None,
             source: anchor.source.clone(),
             field: anchor.field.clone(),
             version: anchor.version.clone(),
@@ -457,7 +458,10 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     }
     let mut input = original.clone();
     let root = Path::new(original["project_path"].as_str().ok_or("invalid_project")?);
-    let workspace = crate::services::project_store::project_lifecycle::read_workspace(root)?;
+    let workspace = crate::services::project_store::project_lifecycle::read_workspace_with_check(
+        root,
+        &super::operations::checkpoint,
+    )?;
     let target = original["document_id"]
         .as_str()
         .or(original["loaded_document"]["document_id"].as_str())

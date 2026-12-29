@@ -51,25 +51,6 @@ export function focusProjectDocument(
 }
 
 /**
- * Performs the save Project Document operation used by the Project Workspace workflow.
- */
-export function saveProjectDocument(
-  path: string,
-  storyId: string,
-  documentId: string,
-  content: string,
-  expectedDiskVersion: string,
-): Promise<ProjectDocumentContent> {
-  return invokeCommand<ProjectDocumentContent>('save_project_document', {
-    path,
-    storyId,
-    documentId,
-    content,
-    expectedDiskVersion,
-  });
-}
-
-/**
  * Performs the save Workspace Open Tabs operation used by the Project Workspace workflow.
  */
 export function saveWorkspaceOpenTabs(

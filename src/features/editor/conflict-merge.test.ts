@@ -1,6 +1,11 @@
 /** Validate the exact manuscript text proposed when local and external edits diverge. */
 import { expect, it } from 'vitest';
-import { previewConflictMerge } from './conflict-merge';
+import {
+  buildMergePlan,
+  previewConflictMerge,
+  recoveryAncestor,
+  resolveMerge,
+} from './conflict-merge';
 import { createOpenDocumentTab } from './multiple-document-tabs.store';
 
 /** Construct a versioned manuscript pair with one shared, trusted baseline. */
@@ -33,10 +38,9 @@ it.each([
   },
 );
 
-/** Ranges spanning multiple independent changes must never silently drop an interior edit. */
+/** Overlapping changes and ambiguous anchors require explicit review. */
 it.each([
   ['a\nb', 'a\nleft', 'a\nright'],
-  ['a\nb\nc', 'changed\nb\nchanged', 'a\nother\nc'],
   ['a\nb', 'a\nnew\nb', 'a\nother\nb'],
   ['a\nb', 'a\nnew\nb', 'a\nother'],
   ['a\nb\nb\n', 'a\nb\n', 'other\nb\nb\n'],
@@ -79,4 +83,76 @@ it('limits the preview to unlinked manuscripts with unchanged titles and verifie
   ]) {
     expect(previewConflictMerge(draft, { ...disk, ...change })).toBeNull();
   }
+});
+
+/** The two sides can interleave many times, without normalizing any line terminator. */
+it.each([
+  ['a\nb\nc', 'changed\nb\nchanged', 'a\nother\nc', 'changed\nother\nchanged'],
+  ['1\r2\n3\r\n4\n5', 'α\r2\nγ\r\n4\nω', '1\rβ\n3\r\nδ\n5', 'α\rβ\nγ\r\nδ\nω'],
+])('retains each independent edit against %j', (base, local, external, result) => {
+  const { draft, disk } = versions(base, local, external);
+  expect(previewConflictMerge(draft, disk)).toBe(result);
+});
+
+/** A tie is never resolved by presentation order, including repeated lines and deletions. */
+it.each([
+  ['a\nb\nb\n', 'a\nb\n', 'other\nb\nb\n', 'other\nb\n', 'other\nb\nb\n'],
+  ['a\nb', 'a\nnew\nb', 'a\nother\nb', 'a\nnew\nb', 'a\nother\nb'],
+  ['a\nb', 'a\nnew\nb', 'a\nother', 'a\nnew\nb', 'a\nother'],
+])('requires an explicit version for an ambiguous region of %j', (base, local, external, a, b) => {
+  const { draft, disk } = versions(base, local, external);
+  const plan = buildMergePlan(draft, disk)!;
+  expect(resolveMerge(plan, [])).toBeNull();
+  expect(resolveMerge(plan, ['draft'])?.content).toBe(a);
+  expect(resolveMerge(plan, ['saved'])?.content).toBe(b);
+});
+
+/** An author may choose different sides for independent conflicts in one comparison. */
+it('retains unrelated edits when resolving two overlaps', () => {
+  const { draft, disk } = versions('a\nb\nc\nd\ne\nf', 'A\nb\nC\nd\nE\nf', 'X\nb\nY\nd\ne\nF');
+  const plan = buildMergePlan(draft, disk)!;
+  expect(resolveMerge(plan, ['draft'])).toBeNull();
+  expect(resolveMerge(plan, ['draft', 'saved'])?.content).toBe('A\nb\nY\nd\nE\nF');
+});
+
+/** A sidecar-only change can safely advance the world tab's guard while preserving prose. */
+it('reviews world notes and title separately from metadata and facts', () => {
+  const { draft, disk } = versions('a\nb\nc', 'A\nb\nC', 'a\nB\nc');
+  const world = {
+    ...draft,
+    kind: 'worldEntry' as const,
+    entryId: 'e',
+    metadataVersion: 'm',
+    factsVersion: 'f',
+  };
+  const saved = { ...disk, metadataVersion: 'new', factsVersion: 'new', title: 'Renamed' };
+  expect(resolveMerge(buildMergePlan(world, saved)!, [])).toEqual({
+    title: 'Renamed',
+    content: 'A\nB\nC',
+  });
+  expect(previewConflictMerge(world, { ...saved, content: world.savedContent })).toBe(
+    world.content,
+  );
+  expect(buildMergePlan(world, { ...saved, factsVersion: undefined })).toBeNull();
+  const plan = buildMergePlan({ ...world, title: 'My title' }, saved)!;
+  expect(resolveMerge(plan, [])).toBeNull();
+  expect(resolveMerge(plan, ['draft'])?.title).toBe('My title');
+});
+
+/** Recovery must keep the original ancestor across a changed-on-disk reopen and checkpoint. */
+it('does not substitute a newly loaded body as an old draft’s common ancestor', () => {
+  const { draft, disk } = versions('a\nb\nc', 'A\nb\nC', 'a\nB\nc');
+  const reopened = { ...disk, savedContent: disk.content };
+  const legacy = recoveryAncestor(reopened, { ...draft, baselineVersion: null });
+  expect(legacy.baselineVersion).toBeNull();
+  expect(buildMergePlan({ ...draft, ...legacy }, disk)).toBeNull();
+  const verified = recoveryAncestor(reopened, { ...draft, baselineVersion: draft.diskVersion });
+  expect(verified.savedContent).toBe('a\nb\nc');
+  expect(previewConflictMerge({ ...draft, ...verified }, disk)).toBe('A\nB\nC');
+});
+
+/** Avoid constructing a pathological comparison on the editor thread. */
+it('declines a comparison beyond the bounded line budget', () => {
+  const { draft, disk } = versions('x\n'.repeat(50001), 'X', 'Y');
+  expect(buildMergePlan(draft, disk)).toBeNull();
 });

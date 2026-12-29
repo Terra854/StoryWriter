@@ -11,7 +11,71 @@ import type {
   WorldEntryDraft,
   WorldEntryEditProposal,
   WorldEntryEditProposalResult,
+  WorldTabSnapshot,
 } from './edit-world-entries.types';
+
+/** Conflict confirmation validates all citations against saved sources and open drafts. */
+export function readWorldTab(
+  projectPath: string,
+  entryId: string,
+  projectId: string,
+  resolvedRoot?: string,
+  review?: {
+    diskVersion: string;
+    loadedDocuments: import('../search/project-search.types').SearchLoadedDocument[];
+  },
+): Promise<WorldTabSnapshot> {
+  return invokeCommand('read_world_tab', {
+    request: { project_path: projectPath, entry_id: entryId },
+    guard: {
+      expected_project_id: projectId,
+      expected_root: resolvedRoot,
+      expected_disk_version: review?.diskVersion,
+    },
+    ...(review
+      ? {
+          loadedDocuments: review.loadedDocuments.map((doc) => ({
+            story_id: doc.storyId,
+            document_id: doc.documentId,
+            title: doc.title,
+            content: doc.content,
+            target_type: doc.targetType,
+          })),
+        }
+      : {}),
+  });
+}
+
+/** The editor owns only the reviewed title and notes. Other sidecars stay on disk. */
+export function saveWorldNotes(
+  projectPath: string,
+  input: Pick<
+    SaveWorldEntryInput,
+    | 'entryId'
+    | 'name'
+    | 'notes'
+    | 'diskVersion'
+    | 'revisionSource'
+    | 'revisionSummary'
+    | 'resolvedRoot'
+  > & { projectId: string },
+): Promise<WorldTabSnapshot> {
+  return invokeCommand('save_world_notes', {
+    request: {
+      project_path: projectPath,
+      entry_id: input.entryId,
+      name: input.name,
+      notes: input.notes,
+    },
+    guard: {
+      expected_project_id: input.projectId,
+      expected_root: input.resolvedRoot,
+      expected_disk_version: input.diskVersion,
+      revision_source: input.revisionSource ?? null,
+      revision_summary: input.revisionSummary ?? null,
+    },
+  });
+}
 
 /**
  * Performs the read World Entry operation used by the Edit world entries workflow.
@@ -86,6 +150,8 @@ export function updateWorldEntry(
     ...(input.diskVersion || input.revisionSource || input.revisionSummary
       ? {
           guard: {
+            expected_project_id: input.projectId,
+            expected_root: input.resolvedRoot,
             expected_disk_version: input.diskVersion ?? null,
             revision_source: input.revisionSource ?? null,
             revision_summary: input.revisionSummary ?? null,

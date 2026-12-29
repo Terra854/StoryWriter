@@ -46,16 +46,38 @@ export function sceneRanges(
   return ranges;
 }
 
+/** Cache positions of the extra CR units for one immutable source only. A cursor move,
+ * selection and scene breadcrumb can share the same mapping, even near the last line. */
+let indexed: { raw: string; breaks: number[] } | undefined;
+
+/** Count complete CRLF pairs before a boundary in either coordinate system. */
+function priorPairs(raw: string, boundary: number, editor: boolean) {
+  if (indexed?.raw !== raw) {
+    const breaks: number[] = [];
+    for (let at = raw.indexOf('\r\n'); at !== -1; at = raw.indexOf('\r\n', at + 2)) breaks.push(at);
+    indexed = { raw, breaks };
+  }
+  const { breaks } = indexed;
+  let lo = 0,
+    hi = breaks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    // The first editor position after this newline loses one unit per preceding pair.
+    const after = editor ? breaks[mid] + 1 - mid : breaks[mid] + 2;
+    if (after <= boundary) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** CodeMirror represents every newline as one unit, including in mixed-ending manuscripts. */
 export function editorOffset(raw: string, at: number) {
-  return raw.slice(0, Math.max(0, at)).replace(/\r\n?/g, '\n').length;
+  const index = Math.min(Math.max(at, 0), raw.length);
+  return index - priorPairs(raw, index, false);
 }
 
 /** Translate a CodeMirror cursor back to the persisted UTF-16 range before splitting prose. */
 export function sourceOffset(raw: string, at: number) {
-  if (!raw.includes('\r\n')) return Math.min(Math.max(at, 0), raw.length);
-  let pos = 0;
-  for (let i = 0; i < at && pos < raw.length; i++)
-    pos += raw[pos] === '\r' && raw[pos + 1] === '\n' ? 2 : 1;
-  return pos;
+  const index = Math.max(at, 0);
+  return Math.min(raw.length, index + priorPairs(raw, index, true));
 }

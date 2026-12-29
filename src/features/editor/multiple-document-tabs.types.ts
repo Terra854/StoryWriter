@@ -24,6 +24,10 @@ export interface OpenDocumentTab {
   pendingClose: boolean;
   entityLinks?: WorkspaceEntityLink[];
   diskVersion: string | null;
+  /** Null rejects an unverified legacy recovery ancestor. Live tabs use their disk version. */
+  baselineVersion?: string | null;
+  metadataVersion?: string;
+  factsVersion?: string;
   /** Explicitly discarding edits starts a new undo history for this tab. */
   reloadEpoch?: number;
   savedTitle: string;
@@ -46,6 +50,8 @@ export interface OpenDocumentTabInput {
   kind?: OpenDocumentTabKind;
   entityLinks?: WorkspaceEntityLink[];
   diskVersion?: string | null;
+  metadataVersion?: string;
+  factsVersion?: string;
   storyId?: string | null;
   documentId?: string | null;
   entryId?: string | null;

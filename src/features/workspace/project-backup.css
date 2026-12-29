@@ -50,6 +50,17 @@
 .project-backup .daily-actions {
   margin-top: 8px;
 }
+.project-backup .backup-storage label {
+  margin-block: 10px;
+}
+.project-backup .backup-review ol {
+  margin: 8px 0;
+  padding-left: 24px;
+  max-height: 11rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-md);
+}
 .project-backup .daily-actions {
   display: flex;
   flex-wrap: wrap;

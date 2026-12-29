@@ -186,6 +186,8 @@ async function installReviewBridge(page: Page) {
             case 'cancel_ai_operation':
               release?.();
               return 'cancelled';
+            case 'save_batch':
+              return { records: [], damaged: 0 };
             case 'recover_editor_draft':
               if (args.action === 'write' && args.draft?.content === 'The bell tolled once.')
                 requests.push('recovered-approved-edit');

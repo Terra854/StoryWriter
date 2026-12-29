@@ -44,6 +44,20 @@
 .draft-merge {
   margin-top: 12px;
 }
+.draft-merge fieldset {
+  min-width: 0;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.draft-merge pre {
+  max-height: 20vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 15px/1.5 var(--prose-font);
+}
 .draft-review footer {
   display: flex;
   justify-content: flex-end;

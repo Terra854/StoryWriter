@@ -56,6 +56,34 @@ pub struct OperationEvent {
 struct Entries {
     runs: HashMap<Uuid, Arc<Operation>>,
     cancelled: HashMap<(String, Uuid), u64>,
+    preparing: HashMap<(String, Uuid), CancellationToken>,
+}
+
+/// Keep a window-visible reservation across blocking revalidation and the handoff to register.
+pub(crate) struct Preflight<'a> {
+    registry: &'a Registry,
+    key: (String, Uuid),
+    token: CancellationToken,
+}
+
+impl Preflight<'_> {
+    /// Blocking workers have no inherited task locals. Install the cancellation checkpoint here.
+    pub(crate) fn inspect<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        PREFLIGHT.sync_scope(self.token.clone(), || {
+            checkpoint()?;
+            let result = work();
+            checkpoint()?;
+            result
+        })
+    }
+}
+
+impl Drop for Preflight<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.registry.entries.lock() {
+            entries.preparing.remove(&self.key);
+        }
+    }
 }
 
 /// A fresh registry with an injected clock isolates concurrent tests from desktop sessions.
@@ -64,6 +92,23 @@ pub struct Registry {
     entries: Mutex<Entries>,
 }
 impl Registry {
+    /// Reserve before consuming a ticket, even if the blocking pool has not started work.
+    pub(crate) fn preflight(&self, window: &str, operation: &str) -> Result<Preflight<'_>, String> {
+        let id = Uuid::parse_str(operation).map_err(|_| "invalid_operation")?;
+        let key = (window.to_owned(), id);
+        let mut entries = self.entries.lock().map_err(|_| "cancelled")?;
+        self.sweep(&mut entries);
+        if entries.cancelled.contains_key(&key) {
+            return Err("cancelled".into());
+        }
+        if entries.preparing.contains_key(&key) || entries.runs.contains_key(&id) {
+            return Err("preview_invalid".into());
+        }
+        let token = CancellationToken::new();
+        entries.preparing.insert(key.clone(), token.clone());
+        Ok(Preflight { registry: self, key, token })
+    }
+
     /// Initialize an isolated registry on a single monotonic timeline.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self { clock, entries: Mutex::default() }
@@ -98,7 +143,10 @@ impl Registry {
         let max_sends = (12 + 4 * section_targets as u32).min(128);
         let mut entries = self.entries.lock().map_err(|_| "cancelled")?;
         self.sweep(&mut entries);
-        if entries.cancelled.contains_key(&(owner.window.clone(), owner.operation_id)) {
+        let key = (owner.window.clone(), owner.operation_id);
+        if entries.cancelled.contains_key(&key)
+            || entries.preparing.get(&key).is_some_and(CancellationToken::is_cancelled)
+        {
             return Err("cancelled".to_owned());
         }
         if entries.runs.contains_key(&owner.operation_id) {
@@ -137,6 +185,9 @@ impl Registry {
             }
         } else {
             // Stop may arrive while command deserialization or preview validation is in flight.
+            if let Some(token) = entries.preparing.get(&(window.to_owned(), id)) {
+                token.cancel();
+            }
             entries
                 .cancelled
                 .insert((window.to_owned(), id), self.clock.now_ms().saturating_add(RETAIN_MS));
@@ -144,9 +195,21 @@ impl Registry {
         }
     }
 
-    /// Revoke every child before the window disappears.
+    /// Revoke previews under the admission lock so no new preflight can consume a
+    /// still-live ticket between window cancellation and removal from the preview book.
     pub fn cancel_window(&self, window: &str) {
+        self.close(window, || disclosure::PREVIEWS.revoke(window, None));
+    }
+
+    /// Preview-book methods never hold their own lock while entering the registry.
+    fn close(&self, window: &str, revoke: impl FnOnce()) {
         if let Ok(entries) = self.entries.lock() {
+            revoke();
+            for ((owner, _), token) in &entries.preparing {
+                if owner == window {
+                    token.cancel();
+                }
+            }
             for run in entries.runs.values().filter(|run| run.owner.window == window) {
                 run.terminal("cancelled");
             }
@@ -178,6 +241,7 @@ pub struct Operation {
 tokio::task_local! {
     /// The scope is attached to the future, never to a runtime worker thread.
     static ACTIVE: Arc<Operation>;
+    static PREFLIGHT: CancellationToken;
 }
 
 impl Operation {
@@ -290,6 +354,9 @@ pub fn current() -> Option<Arc<Operation>> {
 
 /// Check cancellation after synchronous work, before repair planning or proposal publication.
 pub fn checkpoint() -> Result<(), String> {
+    if PREFLIGHT.try_with(CancellationToken::is_cancelled).unwrap_or(false) {
+        return Err("cancelled".into());
+    }
     if let Some(run) = current() {
         if run.cancelled.is_cancelled() {
             return Err("cancelled".into());
@@ -310,5 +377,99 @@ pub fn progress(event: &AssistantChatProgressEvent) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::ai_harness::{
+        disclosure::{PreviewBook, Scope},
+        execution::MonotonicClock,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Barrier,
+    };
+
+    /// Stop after the preview is consumed, including the final handoff after all local
+    /// checks pass. The same registry lock must fence both points against window teardown.
+    #[test]
+    fn closing_window_during_authorization_blocks_provider_admission() {
+        for after_inspection in [false, true] {
+            let book = PreviewBook::new(MonotonicClock::default());
+            let registry = Registry::new(Arc::new(MonotonicClock::default()));
+            let id = Uuid::new_v4();
+            let token = book
+                .issue(
+                    "main",
+                    "session",
+                    &id.to_string(),
+                    "chat",
+                    "model",
+                    "digest",
+                    Scope::default(),
+                    "direct",
+                )
+                .unwrap();
+            let barrier = Barrier::new(2);
+            let sends = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let blocked = scope.spawn(|| {
+                    let guard = registry.preflight("main", &token.operation_id)?;
+                    guard.inspect(|| {
+                        let _ticket = book.consume("main", "chat", &token)?;
+                        if !after_inspection {
+                            barrier.wait();
+                            barrier.wait();
+                            checkpoint()?;
+                        }
+                        Ok(())
+                    })?;
+                    if after_inspection {
+                        barrier.wait();
+                        barrier.wait();
+                    }
+                    let run = registry.register(
+                        OperationOwner {
+                            operation_id: id,
+                            window: "main".into(),
+                            session_id: "session".into(),
+                            target_id: "chapter".into(),
+                        },
+                        300_000,
+                        0,
+                        |_| {},
+                    )?;
+                    run.admit()?;
+                    sends.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, String>(())
+                });
+                barrier.wait();
+                registry.close("main", || book.revoke("main", None));
+                barrier.wait();
+                assert_eq!(blocked.join().unwrap().unwrap_err(), "cancelled");
+            });
+            assert_eq!(sends.load(Ordering::SeqCst), 0);
+            assert!(registry.entries.lock().unwrap().preparing.is_empty());
+        }
+    }
+
+    /// Cancelling a preview interrupts synchronous search only in its owning window.
+    #[test]
+    fn explicit_stop_interrupts_only_owned_preflight() {
+        let registry = Registry::new(Arc::new(MonotonicClock::default()));
+        let id = Uuid::new_v4();
+        let guard = registry.preflight("one", &id.to_string()).unwrap();
+        guard
+            .inspect(|| {
+                registry.cancel_window("two");
+                checkpoint()?;
+                registry.cancel("one", id);
+                assert_eq!(checkpoint().unwrap_err(), "cancelled");
+                Ok(())
+            })
+            .unwrap_err();
+        checkpoint().unwrap();
     }
 }

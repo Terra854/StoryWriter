@@ -30,6 +30,65 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Keep-all is read-only. Changing the minimum or cancelling must revoke an earlier review. */
+it('shows measured storage and moves only an explicitly confirmed, fresh native plan', async () => {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  const active = {
+    ...enabled,
+    schedule: { ...enabled.schedule, schedule_id: 'grant', last_bytes: 2048 },
+    available_bytes: 1024,
+  };
+  const review = {
+    minimum: 1,
+    token: 'reviewed',
+    verified: 2,
+    protected: 1,
+    bytes: 3072,
+    recoverable: 1024,
+    candidates: [{ name: 'Earlier folder', bytes: 1024 }],
+  };
+  vi.mocked(invokeCommand)
+    .mockResolvedValueOnce(active)
+    .mockResolvedValueOnce({
+      ...active,
+      review: { ...review, minimum: null, candidates: [], recoverable: 0 },
+    })
+    .mockResolvedValueOnce({ ...active, review })
+    .mockResolvedValueOnce({ ...active, review })
+    .mockResolvedValueOnce({ ...active, retired_folder: '/copies/retired' });
+  render(<Workspace />);
+  fireEvent.click(await screen.findByText('Daily backups · On'));
+  expect(screen.getByText(/less space available/)).toBeVisible();
+  const minimum = screen.getByLabelText('Minimum daily copies to keep');
+  const inspect = screen.getByText('Review backup storage');
+  expect(minimum).toHaveValue(null);
+  fireEvent.click(inspect);
+  await screen.findByText(/will stay in place/);
+  expect(screen.queryByText('Move reviewed copies aside')).toBeNull();
+  fireEvent.change(minimum, { target: { value: '0' } });
+  expect(inspect).toBeDisabled();
+  fireEvent.change(minimum, { target: { value: '1' } });
+  fireEvent.click(inspect);
+  await screen.findByText(/Earlier folder/);
+  expect(screen.getByText(/Moving them frees no space/)).toBeVisible();
+  fireEvent.click(screen.getByText('Cancel review'));
+  expect(screen.queryByText('Move reviewed copies aside')).toBeNull();
+  expect(invokeCommand).toHaveBeenCalledTimes(3);
+  fireEvent.click(inspect);
+  fireEvent.click(await screen.findByText('Move reviewed copies aside'));
+  await screen.findByText('/copies/retired');
+  expect(invokeCommand).toHaveBeenLastCalledWith('project_backup_schedule', {
+    request: {
+      source: '/book',
+      project_id: 'id',
+      action: 'apply_cleanup',
+      minimum: 1,
+      token: 'reviewed',
+    },
+  });
+  expect(screen.queryByText('Move reviewed copies aside')).toBeNull();
+});
+
 /** Enabling never depends on the manual folder name or on saving a dirty draft. */
 it('enables a verified daily backup only after choosing the destination and allows disabling', async () => {
   vi.stubGlobal('__TAURI_INTERNALS__', {});

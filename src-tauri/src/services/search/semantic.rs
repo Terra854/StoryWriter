@@ -1,4 +1,4 @@
-//! Local, opt-in static embeddings. Only validated immutable weights live across requests.
+//! Local, opt-in static embeddings. Saved passage reuse is isolated in the retrieval layer.
 #[cfg(test)]
 mod tests;
 mod tokenizer;

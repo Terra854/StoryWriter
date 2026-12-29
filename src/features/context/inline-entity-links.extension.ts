@@ -13,7 +13,11 @@ import {
 } from '@codemirror/view';
 
 import type { WorkspaceWorldEntry } from '../workspace/projectWorkspace.types';
-import { buildInlineEntityLinks } from './inline-entity-links.store';
+import {
+  lineLocalMentions,
+  resolveEntityMentions,
+  scanMentions,
+} from './inline-entity-links.store';
 import type { InlineEntityLink, InlineEntityLinkInteraction } from './inline-entity-links.types';
 
 /**
@@ -36,7 +40,7 @@ export function inlineEntityLinksExtension(
       }
 
       update(update: ViewUpdate) {
-        if (update.docChanged) {
+        if (update.docChanged || update.viewportChanged) {
           this.decorations = buildDecorations(update.view, entries, documentId, links);
         }
       }
@@ -83,21 +87,37 @@ function buildDecorations(
   links: InlineEntityLink[],
 ): DecorationSet {
   if (!entries.length && !links.length) return Decoration.none;
-  const decorations = buildInlineEntityLinks(editorText(view.state.doc), entries, documentId, links)
-    .filter((link) => link.range_end <= view.state.doc.length)
-    .map((link) =>
+  const { doc } = view.state;
+  const from = doc.lineAt(view.viewport.from).from;
+  const to = doc.lineAt(view.viewport.to).to;
+  const active = links.filter((link) => link.document_id === documentId);
+  const local = lineLocalMentions(entries, active);
+  // Do not truncate a boundary word or alias at the viewport. For explicit links keep
+  // the global uniqueness decision, but create CodeMirror marks only for nearby hits.
+  const base = local ? from : 0;
+  const mentions = local
+    ? scanMentions(doc.sliceString(from, to), entries, [])
+    : resolveEntityMentions(editorText(doc), entries, active);
+  const decorations = [];
+  for (const link of mentions) {
+    const start = base + link.start;
+    const end = base + link.end;
+    if (start >= to) break;
+    if (!link.entryId || end <= from || end > doc.length) continue;
+    decorations.push(
       Decoration.mark({
         class: 'cm-entity-link',
         attributes: {
-          'data-entry-id': link.entry_id,
+          'data-entry-id': link.entryId,
           'data-link-text': link.text,
           role: 'button',
           tabindex: '0',
           'aria-label': `Preview ${link.text}`,
           title: `Preview ${link.text}`,
         },
-      }).range(link.range_start, link.range_end),
+      }).range(start, end),
     );
+  }
 
   return Decoration.set(decorations, true);
 }

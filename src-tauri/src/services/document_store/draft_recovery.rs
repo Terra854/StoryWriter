@@ -16,6 +16,15 @@ pub struct EditorDraft {
     pub id: String,
     pub title: String,
     pub content: String,
+    /// A verified ancestor allows conflict review after restart. Older drafts have none.
+    pub saved_title: Option<String>,
+    pub saved_content: Option<String>,
+    pub baseline_version: Option<String>,
+    pub metadata_version: Option<String>,
+    pub facts_version: Option<String>,
+    /// Only returned for reads. A damaged sibling must never hide an intact session.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub recovery_warning: Option<String>,
     pub disk_version: Option<String>,
     pub revision_source: Option<String>,
     pub revision_summary: Option<String>,
@@ -91,25 +100,45 @@ fn recover_in(
         |session: &str| bucket.join(format!("{}.json", disk_version(&[Some(session)])));
     if action == "read" {
         let mut paths = vec![legacy.clone()];
+        let mut damaged = false;
         for item in fs::read_dir(&bucket).map_err(|e| e.to_string())? {
-            let item = item.map_err(|e| e.to_string())?;
-            if item.file_type().map_err(|e| e.to_string())?.is_file()
-                && item.path().extension().is_some_and(|e| e == "json")
-            {
-                paths.push(item.path());
+            let Ok(item) = item else {
+                damaged = true;
+                continue;
+            };
+            if item.path().extension().is_some_and(|e| e == "json") {
+                if item.file_type().is_ok_and(|kind| kind.is_file()) {
+                    paths.push(item.path());
+                } else {
+                    damaged = true;
+                }
             }
         }
         let mut records = Vec::new();
         for path in paths {
-            let Some(raw) = read_optional(&path)? else { continue };
-            let mut record: EditorDraft = serde_json::from_str(&raw)
-                .map_err(|_| "Damaged editor recovery data. Preserve the recovery folder.")?;
+            if path.is_symlink() {
+                damaged = true;
+                continue;
+            }
+            let raw = match read_optional(&path) {
+                Ok(Some(raw)) => raw,
+                Ok(None) => continue,
+                Err(_) => {
+                    damaged = true;
+                    continue;
+                }
+            };
+            let Ok(mut record) = serde_json::from_str::<EditorDraft>(&raw) else {
+                damaged = true;
+                continue;
+            };
             if record.id != draft.id
                 || (path != legacy
                     && (record.project_id.as_deref() != Some(project_id)
                         || record.session.as_deref().map(session_path).as_ref() != Some(&path)))
             {
-                return Err("Recovery target mismatch.".into());
+                damaged = true;
+                continue;
             }
             if path == legacy {
                 record.session = None;
@@ -120,7 +149,12 @@ fn recover_in(
             records.push(record);
         }
         records.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+        const WARNING: &str = "Some private drafts could not be read or verified. The original recovery files have been preserved.";
+        if damaged && records.is_empty() {
+            return Err(WARNING.into());
+        }
         return Ok(records.pop().map(|mut newest| {
+            newest.recovery_warning = damaged.then(|| WARNING.into());
             newest.others = records;
             newest
         }));
@@ -130,6 +164,9 @@ fn recover_in(
         None if action == "clear" && draft.token.is_some() => legacy,
         _ => return Err("Missing editor recovery session.".into()),
     };
+    if path.is_symlink() {
+        return Err("Invalid editor recovery record.".into());
+    }
     if let Some(raw) = read_optional(&path)? {
         let saved: EditorDraft =
             serde_json::from_str(&raw).map_err(|_| "Damaged editor recovery data.")?;
@@ -214,5 +251,31 @@ mod tests {
         run("clear", old).unwrap();
         assert!(!legacy.exists());
         assert_eq!(run("read", sample(0)).unwrap().unwrap().others.len(), 1);
+    }
+
+    /// A corrupt sibling must not hide the healthy ancestor or be cleared along with it.
+    #[test]
+    fn damaged_sessions_are_preserved_and_reported_alongside_healthy_drafts() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = |action: &str, draft| recover_in(temp.path(), "one", "here", action, draft);
+        let mut original = sample(1);
+        original.saved_content = Some("ancestor".into());
+        original.baseline_version = Some("baseline".into());
+        original.metadata_version = Some("metadata".into());
+        original.facts_version = Some("facts".into());
+        let bucket = temp.path().join(disk_version(&[Some("one"), Some(&original.id)]));
+        run("write", original).unwrap();
+        let damaged = bucket.join("unreadable.json");
+        fs::write(&damaged, "{").unwrap();
+        let healthy = run("read", sample(0)).unwrap().unwrap();
+        assert!(healthy.recovery_warning.is_some());
+        assert_eq!(healthy.saved_content.as_deref(), Some("ancestor"));
+        assert_eq!(healthy.baseline_version.as_deref(), Some("baseline"));
+        assert_eq!(healthy.metadata_version.as_deref(), Some("metadata"));
+        assert_eq!(healthy.facts_version.as_deref(), Some("facts"));
+        assert!(healthy.token.is_some());
+        run("clear", healthy).unwrap();
+        assert!(run("read", sample(0)).unwrap_err().contains("preserved"));
+        assert_eq!(fs::read_to_string(damaged).unwrap(), "{");
     }
 }

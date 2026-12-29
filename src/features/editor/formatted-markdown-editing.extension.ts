@@ -9,6 +9,7 @@ import {
   type ChangeSpec,
   type Extension,
   type Range,
+  type Text,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -101,7 +102,7 @@ class FormattedMarkdownPlugin {
   }
 
   update(update: ViewUpdate) {
-    if (update.docChanged || update.viewportChanged || update.selectionSet) {
+    if (update.docChanged || update.viewportChanged) {
       this.decorations = buildFormattedMarkdownDecorations(update.view);
     }
   }
@@ -120,13 +121,13 @@ const formattedMarkdownPlugin = ViewPlugin.fromClass(FormattedMarkdownPlugin, {
  */
 function buildFormattedMarkdownDecorations(view: EditorView): DecorationSet {
   const ranges: Range<Decoration>[] = [];
+  const boundaries = codeFences(view.state.doc);
   for (const { from, to } of view.visibleRanges) {
     let position = from;
-    let inCodeBlock = codeBlockOpenBefore(editorText(view.state.doc), from);
+    let next = firstFenceAtOrAfter(boundaries, view.state.doc.lineAt(from).from);
     while (position <= to) {
       const line = view.state.doc.lineAt(position);
-      const trimmed = line.text.trim();
-      if (/^```/.test(trimmed)) {
+      if (line.from === boundaries[next]) {
         addReplacement(
           Decoration.replace({ widget: new HiddenMarkdownMarkerWidget() }),
           line.from,
@@ -134,8 +135,8 @@ function buildFormattedMarkdownDecorations(view: EditorView): DecorationSet {
           ranges,
         );
         ranges.push(Decoration.line({ class: 'cm-md-code-fence-line' }).range(line.from));
-        inCodeBlock = !inCodeBlock;
-      } else if (inCodeBlock) {
+        next++;
+      } else if (next % 2) {
         ranges.push(Decoration.line({ class: 'cm-md-code-block-line' }).range(line.from));
         if (line.from < line.to) {
           ranges.push(
@@ -429,14 +430,42 @@ function isSceneBreak(line: string): boolean {
   return /^-{3,}$/.test(line) || /^\*{3,}$/.test(line) || /^#{3,}$/.test(line);
 }
 
-/**
- * Performs the code Block Open Before operation used by the Formatted markdown editing
- * workflow.
- */
-function codeBlockOpenBefore(text: string, position: number): boolean {
-  const before = text.slice(0, position);
-  const fenceMatches = before.match(/^```/gm);
-  return !!fenceMatches && fenceMatches.length % 2 === 1;
+/** Immutable CodeMirror documents own their fence offsets. Scroll and selection changes
+ * reuse the index rather than matching every preceding line at each viewport boundary. */
+const fenceCache = new WeakMap<Text, number[]>();
+
+/** Match the scene scanner's trimmed, same-marker closing rule. Shorter runs or markers
+ * followed by prose inside a block remain literal code, even after scrolling past the opener. */
+function codeFences(doc: Text) {
+  const cached = fenceCache.get(doc);
+  if (cached) return cached;
+  const offsets: number[] = [];
+  const text = editorText(doc);
+  if (text.includes('```') || text.includes('~~~')) {
+    let open = '';
+    for (const match of text.matchAll(/^[^\S\n]*(\x60{3,}|~{3,})[^\n]*/gm)) {
+      const at = match.index!;
+      if (at && text[at - 1] !== '\n') continue;
+      const marker = match[1];
+      if (open && (!marker.startsWith(open) || marker !== match[0].trim())) continue;
+      offsets.push(at);
+      open = open ? '' : marker;
+    }
+  }
+  fenceCache.set(doc, offsets);
+  return offsets;
+}
+
+/** An odd number of earlier markers means the viewport starts inside a code block. */
+function firstFenceAtOrAfter(offsets: number[], position: number) {
+  let low = 0,
+    high = offsets.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid] < position) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 /**

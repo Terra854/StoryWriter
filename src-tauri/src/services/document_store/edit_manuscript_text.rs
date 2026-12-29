@@ -3,7 +3,8 @@
 use crate::models::document_store_edit_manuscript_text::{
     EditManuscriptTextRequest, EditManuscriptTextResponse,
 };
-use crate::services::project_store::project_lifecycle::save_versioned_document;
+use crate::services::project_store::project_lifecycle::save_document_bound;
+use std::path::Path;
 
 /// Implements the edit manuscript text operation for Edit manuscript text.
 pub fn edit_manuscript_text(
@@ -17,6 +18,15 @@ pub fn edit_checked(
     request: EditManuscriptTextRequest,
     expected: Option<&str>,
 ) -> Result<EditManuscriptTextResponse, String> {
+    edit_bound(request, expected, None)
+}
+
+/// Desktop callers bind the reviewed version to both an immutable UUID and resolved root.
+pub fn edit_bound(
+    request: EditManuscriptTextRequest,
+    expected: Option<&str>,
+    owner: Option<(&str, &Path)>,
+) -> Result<EditManuscriptTextResponse, String> {
     if request.story_id.trim().is_empty() {
         return Err("Story id is required before saving manuscript text.".to_string());
     }
@@ -27,15 +37,15 @@ pub fn edit_checked(
     let revision_source = request.revision_source.as_deref().unwrap_or("manual");
     let revision_summary =
         request.revision_summary.as_deref().unwrap_or("Saved manuscript document");
-    let active_document = save_versioned_document(
-        request.project_path,
+    let (active_document, _) = save_document_bound(
+        Path::new(&request.project_path),
         request.story_id.trim(),
         request.document_id.trim(),
         &request.content,
         request.title.as_deref(),
-        revision_source,
-        revision_summary,
+        Some((revision_source, revision_summary)),
         expected,
+        owner,
     )?;
 
     Ok(EditManuscriptTextResponse { active_document })

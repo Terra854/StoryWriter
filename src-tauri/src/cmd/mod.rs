@@ -101,6 +101,8 @@ pub mod progress_events;
 pub mod project;
 /// Verified local backups and independent restoration.
 pub mod project_backup;
+/// Device-private receipts for interrupted multi-document saves.
+pub mod save_batch;
 /// Groups project store continue recent work backend code under the Mod module.
 pub mod project_store_continue_recent_work;
 /// Groups project store create a project backend code under the Mod module.

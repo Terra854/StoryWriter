@@ -1,5 +1,6 @@
 //! Offline retrieval over a caller-authorized snapshot. No provider, global corpus, or hidden history.
 mod related;
+mod vectors;
 use crate::models::{
     context_automatic_suggestions::AutomaticContextSuggestion,
     story_memory::{make_anchor, EvidenceAnchor, SourceKey},
@@ -19,6 +20,8 @@ use std::{
 /// One permitted field. Open buffers must replace their saved versions before admission.
 #[derive(Debug, Clone)]
 pub struct RankedSource {
+    /// Set only for bytes read from canonical storage. Open buffers always use None.
+    pub saved_root: Option<std::sync::Arc<std::path::PathBuf>>,
     pub source: SourceKey,
     pub field: String,
     pub title: String,
@@ -128,11 +131,40 @@ pub(super) fn matches_folded(text: &str, folded: &str, needle: &str) -> Vec<(usi
 
 /// Split on complete sentence or line boundaries, leaving oversized indivisible passages for omission.
 pub(super) fn passage_ranges(text: &str) -> Vec<(usize, usize)> {
+    bounded_ranges(text, usize::MAX, &|| Ok(())).expect("infallible range collection")
+}
+
+/// Bound semantic encoder calls even for a chapter without punctuation. Lexical callers
+/// keep complete sentences. All boundaries are original UTF-8 scalar boundaries.
+fn bounded_ranges(
+    text: &str,
+    max_bytes: usize,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<Vec<(usize, usize)>, String> {
     let mut ranges = vec![];
     let mut start = 0;
+    let mut next_check = 0;
+    let mut space = 0;
     let mut iter = text.char_indices().peekable();
     while let Some((byte, ch)) = iter.next() {
+        if byte >= next_check {
+            check()?;
+            next_check = byte.saturating_add(4096);
+        }
         let end = byte + ch.len_utf8();
+        if end - start > max_bytes {
+            let cut = if space > start + max_bytes / 2 { space } else { byte };
+            let part = &text[start..cut];
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let a = start + part.len() - part.trim_start().len();
+                ranges.push((a, a + trimmed.len()));
+            }
+            start = cut;
+        }
+        if ch.is_whitespace() {
+            space = end;
+        }
         if ch == '\n'
             || (matches!(ch, '.' | '?' | '!' | '。' | '！' | '？')
                 && iter.peek().is_none_or(|(_, next)| next.is_whitespace()))
@@ -147,7 +179,7 @@ pub(super) fn passage_ranges(text: &str) -> Vec<(usize, usize)> {
             start = end;
         }
     }
-    ranges
+    Ok(ranges)
 }
 
 /// Keep only useful lexical clues. Exact phrase matching remains available for short queries.

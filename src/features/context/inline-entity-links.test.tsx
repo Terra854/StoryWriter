@@ -7,7 +7,69 @@
  */
 import { expect, it } from 'vitest';
 
-import { buildInlineEntityLinks, resolveEntityMentions } from './inline-entity-links.store';
+import {
+  buildInlineEntityLinks,
+  resolveEntityMentions,
+  scanMentions,
+} from './inline-entity-links.store';
+
+/** An unchanged suffix may shift offsets, but overlapping and tied aliases still resolve exactly. */
+it('matches complete scans across large Unicode line edits, splits, joins and replacements', () => {
+  const owner = {
+    id: 'a',
+    name: 'Rae',
+    aliases: ['Lady Rae', 'İ', '𐐀'],
+    project_id: 'p',
+    category_id: 'c',
+    status: 'draft',
+    summary: '',
+    notes_path: '',
+    pinned: false,
+  };
+  const entries = [owner, { ...owner, id: 'b', name: 'Lady Rae', aliases: ['ΟΣ'] }];
+  const left = 'ΟΣ Rae.\r\n' + 'lorem ipsum. '.repeat(680) + '\nLady ';
+  const right = 'Rae 𐐨\rİ.\r\nRae\n';
+  let text = left + right;
+  const initial = resolveEntityMentions(text, entries);
+  for (const change of ['\n', '\r\n', '\r', 'İ ', '𐐨', '', 'Rae\nLady ', 'Rae\nRae\n']) {
+    text = left + change + right;
+    const result = resolveEntityMentions(text, entries);
+    expect(result).toEqual(scanMentions(text, entries, []));
+    expect(result[0]).toBe(initial[0]);
+  }
+  for (const next of [
+    'İ' + text,
+    text.slice(1),
+    text.replace('ΟΣ', 'Lady Rae') + 'Rae',
+    text + 'Rae',
+  ]) {
+    expect(resolveEntityMentions(next, entries)).toEqual(scanMentions(next, entries, []));
+  }
+});
+
+/** A second copy far outside the viewport invalidates a previously unique author's choice. */
+it('uses global matches for explicit quotes and aliases that span multiple lines', () => {
+  const entries = [
+    {
+      id: 'a',
+      name: 'Rae',
+      aliases: ['Night\nWatch'],
+      project_id: 'p',
+      category_id: 'c',
+      status: 'draft',
+      summary: '',
+      notes_path: '',
+      pinned: false,
+    },
+  ];
+  const text = 'Rae\n' + 'no hits\n'.repeat(1200) + 'Night\nWatch';
+  const [first] = buildInlineEntityLinks(text, entries, 'doc');
+  const links = [{ ...first, status: 'verified' as const }];
+  expect(resolveEntityMentions(text, entries, links)[0].explicit).toBe(true);
+  const repeated = resolveEntityMentions(text + '\nRae', entries, links);
+  expect(repeated.map((hit) => hit.unresolved)).toEqual([true, false, true]);
+  expect(resolveEntityMentions(text.replace('Watch', 'Watched'), entries)).toHaveLength(1);
+});
 
 /**
  * Covers the behavior where the app detects manuscript mentions for world entry names and aliases without overlapping

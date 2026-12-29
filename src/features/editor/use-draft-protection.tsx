@@ -4,9 +4,9 @@ import { useAppStore, type Project } from '../../store';
 import { recoverEditorDraft, type EditorDraft } from './edit-manuscript-text.api';
 import type { OpenDocumentTab as Tab } from './multiple-document-tabs.types';
 import { DraftReviewDialog, type DraftReview } from './draft-review';
-import { readWorldEntry } from '../world/edit-world-entries.api';
+import { readWorldTab } from '../world/edit-world-entries.api';
 import { getWorkspaceSummary, readProjectDocument } from '../workspace/projectWorkspace.api';
-import { previewConflictMerge } from './conflict-merge';
+import { buildMergePlan, resolveMerge } from './conflict-merge';
 
 /** Recheck the requested owner on both reads. Chapter IDs can recur in other stories. */
 async function readConflictChapter(project: Project, tab: Tab): Promise<EditorDraft> {
@@ -20,6 +20,48 @@ async function readConflictChapter(project: Project, tab: Tab): Promise<EditorDr
     content: saved.content,
     entityLinks: saved.entity_links,
     diskVersion: saved.disk_version ?? null,
+  };
+}
+
+/** Read just one entry. Confirmation includes the actual text that would replace the open
+ * buffer, so a local edit to quoted notes cannot appear to be supported by the saved source. */
+async function readConflictWorld(
+  project: Project,
+  tab: Tab,
+  resolvedRoot?: string,
+  approval?: { version: string; tabs: Tab[]; merged: { title: string; content: string } },
+) {
+  if (!tab.entryId) throw Error('The world entry is unavailable.');
+  const saved = await readWorldTab(
+    project.path,
+    tab.entryId,
+    project.id,
+    resolvedRoot,
+    approval
+      ? {
+          diskVersion: approval.version,
+          loadedDocuments: approval.tabs.map((item) => ({
+            storyId: item.kind === 'worldEntry' ? 'world-entry' : (item.storyId ?? ''),
+            documentId: item.entryId ?? item.documentId ?? '',
+            targetType: item.kind === 'worldEntry' ? 'world_entry' : 'manuscript',
+            title: item === tab ? approval.merged.title : item.title,
+            content: item === tab ? approval.merged.content : item.content,
+          })),
+        }
+      : undefined,
+  );
+  if (saved.entry.project_id !== project.id || saved.entry.id !== tab.entryId)
+    throw Error('The saved entry belongs to another document. Compare again.');
+  return {
+    saved: {
+      id: tab.id,
+      title: saved.entry.name,
+      content: saved.notes,
+      diskVersion: saved.disk_version,
+      metadataVersion: saved.metadata_version,
+      factsVersion: saved.facts_version,
+    },
+    world: { facts: saved.fact_count, citations: saved.citation_count },
   };
 }
 
@@ -63,6 +105,7 @@ export function useDraftProtection(
   restore: (current: Tab, draft: EditorDraft, reload: boolean, baseline?: EditorDraft) => void,
   report: (message: string) => void,
   failures: RefObject<Map<string, string>>,
+  resolvedRoot?: string,
 ) {
   const state = useMemo(() => ({ ...createSession(), project }), [project]);
   const [, render] = useState(0);
@@ -86,6 +129,7 @@ export function useDraftProtection(
           return;
         state.readErrors.delete(tab.id);
         if (found) {
+          if (found.recoveryWarning) report(found.recoveryWarning);
           for (const record of [found, ...(found.others ?? [])]) {
             if (
               record.id !== tab.id ||
@@ -127,12 +171,21 @@ export function useDraftProtection(
       if (!state.checked.has(tab.id)) void Promise.resolve().then(() => check(tab));
   }, [check, state, tabs]);
 
+  // Save All and private checkpoints must identify the same editing session across retries.
+  const sessionFor = useCallback(
+    (id: string) => {
+      const session = state.sessions.get(id) ?? window.crypto.randomUUID();
+      state.sessions.set(id, session);
+      return session;
+    },
+    [state],
+  );
+
   const persist = useCallback(
     (tab: Tab, action: 'write' | 'clear') => {
       if (!project) return Promise.resolve(false);
       const id = tab.id;
-      const session = state.sessions.get(id) ?? window.crypto.randomUUID();
-      state.sessions.set(id, session);
+      const session = sessionFor(id);
       if (action === 'write') state.written.add(id);
       else state.written.delete(id);
       const restored = state.restored.get(id);
@@ -151,6 +204,7 @@ export function useDraftProtection(
             return false;
           await recoverEditorDraft(project.path, action, {
             ...tab,
+            baselineVersion: tab.baselineVersion === null ? null : tab.diskVersion,
             projectId: project.id,
             session,
           });
@@ -183,7 +237,7 @@ export function useDraftProtection(
       });
       return work;
     },
-    [project, state, latest, report, refresh],
+    [project, state, latest, report, refresh, sessionFor],
   );
   const checkpointTab = useCallback((tab: Tab) => persist(tab, 'write'), [persist]);
   const clearCheckpoint = useCallback((tab: Tab) => persist(tab, 'clear'), [persist]);
@@ -204,15 +258,10 @@ export function useDraftProtection(
       if (!project) return;
       let saved: EditorDraft | null = null;
       let readError: string | undefined;
+      let world: DraftReview['world'];
       try {
         if (tab.kind === 'worldEntry' && tab.entryId) {
-          const current = await readWorldEntry(project.path, tab.entryId);
-          saved = {
-            id: tab.id,
-            title: current.entry.name,
-            content: current.notes,
-            diskVersion: current.disk_version ?? null,
-          };
+          ({ saved, world } = await readConflictWorld(project, tab, resolvedRoot));
         } else if (tab.storyId && tab.documentId) {
           saved = await readConflictChapter(project, tab);
         }
@@ -221,11 +270,11 @@ export function useDraftProtection(
       }
       const current = latest.current.find((t) => t.id === tab.id);
       if (useAppStore.getState().project !== project || !current?.dirty) return;
-      const merged = current === tab && saved ? previewConflictMerge(current, saved) : null;
-      state.show({ draft: current, saved, conflict: true, readError, merged });
+      const plan = current === tab && saved ? buildMergePlan(current, saved) : null;
+      state.show({ draft: current, saved, conflict: true, readError, plan, world });
       refresh();
     },
-    [project, state, latest, refresh],
+    [project, state, latest, refresh, resolvedRoot],
   );
 
   const selected = tabs.find((t) => t.id === activeId);
@@ -239,7 +288,7 @@ export function useDraftProtection(
         canRestore={
           !owner.dirty && !owner.saving && owner.diskVersion === review.saved?.diskVersion
         }
-        onChoice={async (action) => {
+        onChoice={async (action, choices) => {
           const current = latest.current.find((t) => t.id === review.draft.id);
           if (!current || useAppStore.getState().project !== project) return;
           if (action === 'restore') {
@@ -251,46 +300,76 @@ export function useDraftProtection(
               throw Error('The document changed. Reopen recovery to compare again.');
             state.restored.set(current.id, review.draft);
             restore(current, review.draft, false);
-          } else if (action === 'merge' && review.saved && review.merged != null) {
-            if (current !== review.draft || current.saving || current.pendingClose)
+          } else if (action === 'merge' || action === 'reload') {
+            if (
+              !review.saved?.diskVersion ||
+              current !== review.draft ||
+              current.saving ||
+              current.pendingClose
+            )
               throw Error('The draft changed. Compare again.');
-            // A different project can replace the folder while the original window is open.
-            // Chapter and story IDs alone cannot tell the two projects apart.
-            const workspace = await getWorkspaceSummary(project.path);
-            if (workspace.project_id !== project.id || useAppStore.getState().project !== project)
-              throw Error('The project changed. Reopen it before combining edits.');
-            const disk = await readConflictChapter(project, current);
-            // Never accept a stale preview, including during a slow reread or a project switch.
+            const merged =
+              action === 'merge' && review.plan ? resolveMerge(review.plan, choices ?? []) : null;
+            if (action === 'merge' && !merged) throw Error('Review every changed passage first.');
+            const compared = latest.current;
+            let disk: EditorDraft;
+            if (current.kind === 'worldEntry') {
+              disk = (
+                await readConflictWorld(
+                  project,
+                  current,
+                  resolvedRoot,
+                  merged
+                    ? { version: review.saved.diskVersion, tabs: compared, merged }
+                    : undefined,
+                )
+              ).saved;
+            } else {
+              // A different project can reuse both chapter and story IDs at the same path.
+              const workspace = await getWorkspaceSummary(project.path);
+              if (
+                workspace.project_id !== project.id ||
+                (resolvedRoot && workspace.resolved_root !== resolvedRoot) ||
+                useAppStore.getState().project !== project
+              )
+                throw Error('The project changed. Reopen it before combining edits.');
+              disk = await readConflictChapter(project, current);
+            }
+            // Recheck before adopting either choice, and before retiring any private copy.
             if (
               useAppStore.getState().project !== project ||
               state.active !== review ||
               latest.current.find((tab) => tab.id === current.id) !== current ||
+              (merged && current.kind === 'worldEntry' && compared !== latest.current) ||
               disk.diskVersion !== review.saved.diskVersion ||
               disk.content !== review.saved.content ||
               disk.title !== review.saved.title ||
-              disk.entityLinks?.length
+              disk.metadataVersion !== review.saved.metadataVersion ||
+              disk.factsVersion !== review.saved.factsVersion ||
+              JSON.stringify(disk.entityLinks ?? []) !==
+                JSON.stringify(review.saved.entityLinks ?? [])
             )
               throw Error('The document changed. Close this review and compare again.');
             failures.current.delete(current.id);
-            // Leave the prior checkpoint intact until the merged generation can replace it.
-            restore(
-              current,
-              { ...current, content: review.merged, diskVersion: disk.diskVersion },
-              false,
-              disk,
-            );
-          } else if (action === 'reload' && review.saved) {
-            if (current.saving || current.generation !== review.draft.generation)
-              throw Error('The draft changed. Compare again.');
-            if (!(await clearCheckpoint(current)))
-              throw Error('Could not clear the private draft.');
-            if (
-              latest.current.find((t) => t.id === current.id) !== current ||
-              useAppStore.getState().project !== project
-            )
-              throw Error('The document changed during reload.');
-            failures.current.delete(current.id);
-            restore(current, review.saved, true);
+            if (merged) {
+              // The old checkpoint stays valid until the new dirty generation is protected.
+              restore(
+                current,
+                { ...current, ...merged, diskVersion: disk.diskVersion },
+                false,
+                disk,
+              );
+            } else {
+              restore(current, disk, true);
+              const adopted = latest.current.find((item) => item.id === current.id);
+              if (
+                adopted &&
+                !adopted.dirty &&
+                adopted.generation === current.generation + 1 &&
+                adopted.diskVersion === disk.diskVersion
+              )
+                void clearCheckpoint(current);
+            }
           } else if (action === 'discard') {
             await recoverEditorDraft(project.path, 'clear', {
               ...review.draft,
@@ -345,5 +424,5 @@ export function useDraftProtection(
       {message}
     </button>
   ) : null;
-  return { checkpointTab, clearCheckpoint, dialog, status };
+  return { checkpointTab, clearCheckpoint, dialog, status, sessionFor };
 }

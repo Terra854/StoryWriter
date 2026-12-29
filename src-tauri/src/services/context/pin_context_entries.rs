@@ -1,16 +1,18 @@
 // Implements context-selection behavior for Pin context entries. These services decide which
 // project documents are included while keeping selection traceable.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::models::context_pin_context_entries::{
     ListPinnedContextEntriesRequest, PinnedContextEntriesResponse, SetContextEntryPinRequest,
     SetContextEntryPinResponse,
 };
+use crate::models::document_store_edit_manuscript_text::SaveGuard;
 use crate::models::world_entry::WorldEntry;
-use crate::services::project_store::json_store::{read_json, write_json};
+use crate::models::world_store_edit_world_entries::ReadWorldEntryRequest;
 use crate::services::project_store::manifest_repository::read_manifest;
 use crate::services::project_store::project_lifecycle;
 use crate::services::world_store::create_world_entries::read_world_entries;
+use crate::services::world_store::edit_world_entries::tab;
 
 use super::pin_context_entries_projection::project_pinned_context_entries;
 
@@ -35,48 +37,35 @@ pub fn set_context_entry_pin(
     request: SetContextEntryPinRequest,
 ) -> Result<SetContextEntryPinResponse, String> {
     let root = Path::new(&request.project_path);
-    read_manifest(root)?;
-    let mut entry = find_world_entry(root, &request.entry_id)?;
-    entry.pinned = request.pinned;
-    write_json(entry_path(root, &entry.id), &entry)?;
-
-    let pinned_entries = pinned_entries(root)?;
+    // Compatibility API projects the workspace before publication, so failures cannot
+    // turn an already committed pin into an apparent save error.
+    let mut workspace = project_lifecycle::read_workspace(root)?;
+    let mut guard = SaveGuard {
+        expected_project_id: Some(workspace.project_id.clone()),
+        expected_root: Some(workspace.resolved_root.clone()),
+        ..Default::default()
+    };
+    let before = tab::read_world_tab(
+        ReadWorldEntryRequest {
+            project_path: request.project_path.clone(),
+            entry_id: request.entry_id.clone(),
+        },
+        &guard,
+        None,
+    )?;
+    guard.expected_disk_version = Some(before.disk_version);
+    let entry = tab::pin(root, &request.entry_id, request.pinned, &guard)?.entry;
+    if let Some(row) = workspace.world_entries.iter_mut().find(|row| row.id == entry.id) {
+        *row = entry.clone();
+    }
+    let pinned_entries: Vec<_> =
+        workspace.world_entries.iter().filter(|row| row.pinned).cloned().collect();
     let context_candidates = project_pinned_context_entries(&pinned_entries);
 
-    Ok(SetContextEntryPinResponse {
-        entry,
-        pinned_entries,
-        context_candidates,
-        workspace: project_lifecycle::read_workspace(root)?,
-    })
+    Ok(SetContextEntryPinResponse { entry, pinned_entries, context_candidates, workspace })
 }
 
 /// Implements the pinned entries operation for Pin context entries.
 fn pinned_entries(root: &Path) -> Result<Vec<WorldEntry>, String> {
     Ok(read_world_entries(root)?.into_iter().filter(|entry| entry.pinned).collect())
-}
-
-/// Implements the find world entry operation for Pin context entries.
-fn find_world_entry(root: &Path, entry_id: &str) -> Result<WorldEntry, String> {
-    let entry_id = required_entry_id(entry_id)?;
-    read_json::<WorldEntry>(entry_path(root, &entry_id)).or_else(|_| {
-        read_world_entries(root)?.into_iter().find(|entry| entry.id == entry_id).ok_or_else(|| {
-            "Choose an existing world entry before updating context pins.".to_string()
-        })
-    })
-}
-
-/// Implements the entry path operation for Pin context entries.
-fn entry_path(root: &Path, entry_id: &str) -> PathBuf {
-    root.join("world").join("entries").join(format!("{entry_id}.json"))
-}
-
-/// Implements the required entry id operation for Pin context entries.
-fn required_entry_id(entry_id: &str) -> Result<String, String> {
-    let trimmed = entry_id.trim();
-    if trimmed.is_empty() {
-        Err("World entry id is required before updating context pins.".to_string())
-    } else {
-        Ok(trimmed.to_string())
-    }
 }

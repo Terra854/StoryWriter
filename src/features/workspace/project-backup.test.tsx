@@ -34,7 +34,15 @@ it('opens and closes restore from the Home File menu with the keyboard', async (
 /** Show exclusions and wait for native verification before acknowledging anything. */
 it('backs up saved work to a new folder and reports verified files', async () => {
   const close = vi.fn();
-  render(<ProjectBackupDialog projectPath="/working" dirty onClose={close} />);
+  render(
+    <ProjectBackupDialog
+      projectPath="/working"
+      projectId="p"
+      resolvedRoot="/resolved"
+      dirty
+      onClose={close}
+    />,
+  );
   expect(screen.getByText(/unsaved changes/i)).toBeInTheDocument();
   expect(screen.getByText(/credentials/i)).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Create backup' })).toBeDisabled();
@@ -50,8 +58,15 @@ it('backs up saved work to a new folder and reports verified files', async () =>
   });
   fireEvent.click(screen.getByRole('button', { name: 'Create backup' }));
   await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/12 files/));
+  expect(screen.getByRole('status')).toHaveTextContent('333 bytes');
   expect(invokeCommand).toHaveBeenCalledWith('create_project_backup', {
-    request: { source: '/working', destination_parent: '/outside', folder_name: 'Winter 3' },
+    request: {
+      source: '/working',
+      project_id: 'p',
+      resolved_root: '/resolved',
+      destination_parent: '/outside',
+      folder_name: 'Winter 3',
+    },
   });
   fireEvent.click(screen.getByRole('button', { name: 'Close' }));
   expect(close).toHaveBeenCalledOnce();

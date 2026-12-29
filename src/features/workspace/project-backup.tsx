@@ -2,13 +2,15 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { type ComponentRef, useEffect, useRef, useState } from 'react';
 import { invokeCommand } from '../../shared/api/tauriClient';
-import type { DailyBackup } from './daily-backup';
+import { backupSize, type DailyBackup } from './daily-backup';
 import { DailyBackupControls } from './daily-backup-controls';
 import './project-backup.css';
 
 /** Home offers restore even when the original project is no longer available. */
 interface BackupProps {
   projectPath?: string;
+  projectId?: string;
+  resolvedRoot?: string;
   dirty?: boolean;
   daily?: DailyBackup;
   onClose: () => void;
@@ -20,6 +22,7 @@ interface CopySummary {
   files: number;
   bytes: number;
   project_id: string;
+  available_bytes?: number | null;
 }
 
 /** A suggested name is editable, and never an instruction to overwrite an existing copy. */
@@ -31,7 +34,14 @@ function defaultFolder(restore: boolean) {
 }
 
 /** Keep the original workspace open throughout both operations, including after a failure. */
-export function ProjectBackupDialog({ projectPath, dirty, daily, onClose }: BackupProps) {
+export function ProjectBackupDialog({
+  projectPath,
+  projectId,
+  resolvedRoot,
+  dirty,
+  daily,
+  onClose,
+}: BackupProps) {
   const dialog = useRef<ComponentRef<'dialog'>>(null);
   const [restore, setRestore] = useState(!projectPath);
   const [backup, setBackup] = useState('');
@@ -85,6 +95,10 @@ export function ProjectBackupDialog({ projectPath, dirty, daily, onClose }: Back
   /** Acknowledgement is deliberately separate from the initial request and native validation. */
   async function copy() {
     if (busy || !source || !parent || !validName) return;
+    if (!restore && (!projectId || !resolvedRoot)) {
+      setMessage('Reopen the project to confirm its location before backing up.');
+      return;
+    }
     setBusy(true);
     setMessage('');
     try {
@@ -96,6 +110,7 @@ export function ProjectBackupDialog({ projectPath, dirty, daily, onClose }: Back
               source,
               destination_parent: parent,
               folder_name: name,
+              ...(!restore && { project_id: projectId, resolved_root: resolvedRoot }),
             },
           },
         ),
@@ -131,7 +146,8 @@ export function ProjectBackupDialog({ projectPath, dirty, daily, onClose }: Back
       <section className="modal-body">
         {result ? (
           <p role="status">
-            {result.files} files verified in <strong>{result.path}</strong>.{' '}
+            {result.files} files verified in <strong>{result.path}</strong>. Saved content totals{' '}
+            {backupSize(result.bytes)}. Available space is {backupSize(result.available_bytes)}.{' '}
             {restore
               ? 'Use Open project to open the restored folder.'
               : 'Keep this folder intact for restoration.'}

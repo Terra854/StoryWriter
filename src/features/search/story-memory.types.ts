@@ -27,6 +27,8 @@ export interface SourceDependency {
   source: SourceKey;
   field: string;
   version: string;
+  /** The original approval context travels with the fact through independent review groups. */
+  authority?: ScenePolicy;
 }
 
 /** Only a deliberate scene cutoff constrains dates. A viewpoint is never proof of knowledge. */

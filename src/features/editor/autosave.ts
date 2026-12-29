@@ -9,6 +9,7 @@ interface Clock {
   idle?: number;
   deadline?: number;
   save?: number;
+  deferred?: boolean;
 }
 
 /** Callers recheck the project, generation and conflict state when a timer fires. */
@@ -17,6 +18,12 @@ export function createAutosaveTimers(
   save: (id: string, generation: number) => void,
 ) {
   const clocks = new Map<string, Clock>();
+  let paused = false;
+  /** Save All suspends project writes only. Recovery deadlines keep running during the batch. */
+  function requestSave(id: string, clock: Clock) {
+    if (paused) clock.deferred = true;
+    else save(id, clock.generation);
+  }
   /** Cancel every scheduled callback when a tab is retired or explicitly discarded. */
   function remove(id: string) {
     const clock = clocks.get(id);
@@ -27,6 +34,19 @@ export function createAutosaveTimers(
     clocks.delete(id);
   }
   return {
+    /** Hold elapsed timers and focus boundaries until the batch has been reconciled. */
+    pause() {
+      paused = true;
+    },
+    /** Replay each still-current trigger once. The caller rechecks conflicts and batch results. */
+    resume() {
+      paused = false;
+      for (const [id, clock] of clocks) {
+        if (!clock.deferred) continue;
+        clock.deferred = false;
+        save(id, clock.generation);
+      }
+    },
     /** Unrelated renders and mode changes must not extend the draft deadline. */
     sync(id: string, generation: number, mode: SaveMode) {
       const previous = clocks.get(id);
@@ -47,12 +67,14 @@ export function createAutosaveTimers(
       }
       window.clearTimeout(clock.save);
       clock.mode = mode;
-      if (mode === 'after-delay') clock.save = window.setTimeout(() => save(id, generation), 1000);
+      clock.deferred = false;
+      if (mode === 'after-delay')
+        clock.save = window.setTimeout(() => requestSave(id, clock), 1000);
     },
     /** A focus boundary is a save trigger only for the selected mode. */
     blur(id: string) {
       const clock = clocks.get(id);
-      if (clock?.mode === 'focus-change') save(id, clock.generation);
+      if (clock?.mode === 'focus-change') requestSave(id, clock);
     },
     remove,
     /** Drop timers for clean and closed documents after a workspace update. */

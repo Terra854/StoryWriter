@@ -40,10 +40,15 @@ pub struct SourceDependency {
     pub source: SourceKey,
     pub field: String,
     pub version: String,
+    /// An approved fact retains its original time and viewpoint for post-response review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<ScenePolicy>,
 }
 
 /// Scene time and viewpoint are explicit and independent of the document's position.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(default)]
 pub struct ScenePolicy {
     pub mode: String,

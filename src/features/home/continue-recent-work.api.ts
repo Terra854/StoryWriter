@@ -9,5 +9,4 @@
 export {
   getWorkspaceSummary,
   readActiveDocument,
-  saveProjectDocument,
 } from '../workspace/projectWorkspace.api';

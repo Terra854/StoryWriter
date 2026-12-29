@@ -11,8 +11,9 @@ use tauri::Emitter;
 /// Revoke both pending previews and admitted work. Never wait for a remote disconnect.
 #[tauri::command]
 pub fn cancel_ai_operation(window: tauri::Window, operation_id: uuid::Uuid) -> String {
+    let status = REGISTRY.cancel(window.label(), operation_id);
     disclosure::PREVIEWS.revoke(window.label(), Some(&operation_id.to_string()));
-    REGISTRY.cancel(window.label(), operation_id).to_owned()
+    status.to_owned()
 }
 
 /// Inspect the selected destination and scope locally without contacting the provider.
@@ -22,9 +23,18 @@ pub async fn prepare_ai_operation(
     request: PrepareRequest,
 ) -> Result<serde_json::Value, String> {
     let owner = window.label().to_owned();
-    tauri::async_runtime::spawn_blocking(move || disclosure::prepare(&owner, request))
-        .await
-        .map_err(|_| "preview_unavailable")?
+    let id = request.operation_id.clone();
+    let guard = REGISTRY.preflight(&owner, &id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = guard.inspect(|| disclosure::prepare(&owner, request));
+        if result.as_ref().err().is_some_and(|error| error == "cancelled") {
+            // Cancellation may have raced issuance after the window's first revocation.
+            disclosure::PREVIEWS.revoke(&owner, Some(&id));
+        }
+        result
+    })
+    .await
+    .map_err(|_| "preview_unavailable")?
 }
 
 /// Only explicit opt-in enables time-limited diagnostic content.
@@ -55,11 +65,15 @@ where
     Fut: Future<Output = Result<R, String>>,
 {
     let owner = window.label().to_string();
-    let (approved, request) = tauri::async_runtime::spawn_blocking(move || {
-        disclosure::authorize(&owner, workflow, request, execution)
+    let guard =
+        REGISTRY.preflight(&owner, &execution.as_ref().ok_or("preview_required")?.operation_id)?;
+    let (guard, result) = tauri::async_runtime::spawn_blocking(move || {
+        let result = guard.inspect(|| disclosure::authorize(&owner, workflow, request, execution));
+        (guard, result)
     })
     .await
-    .map_err(|_| "preview_unavailable")??;
+    .map_err(|_| "preview_unavailable")?;
+    let (approved, request) = result?;
     let owner = OperationOwner {
         operation_id: uuid::Uuid::parse_str(&approved.operation_id)
             .map_err(|_| "invalid_operation")?,
@@ -72,6 +86,8 @@ where
             // Events may contain provisional prose. Only the authorizing window may see them.
             let _ = window.emit_to(window.label(), "storywriter://ai-operation", event);
         })?;
+    // The registry checks cancellation with the same lock used by window teardown.
+    drop(guard);
     // Keep the provider state machine out of the IPC future constructed on the
     // Windows main stack. Allocate only after admission and keep the same task-local
     // scopes, so Stop and deadlines still drop the in-flight provider future.

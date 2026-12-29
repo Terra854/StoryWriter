@@ -54,12 +54,27 @@ pub fn load_all_lore(path: String) -> Result<Vec<String>, String> {
     Ok(lore_contents)
 }
 
+/// Opening can include journal recovery or a slow external drive. Keep desktop input responsive.
+#[tauri::command(rename = "open_project")]
+pub async fn dispatch_open_project(path: String) -> Result<Project, String> {
+    project_io(move || open_project(path)).await
+}
+
+/// Home checks availability in the background, independently of the selected project.
+#[tauri::command(rename = "list_recent_projects")]
+pub async fn dispatch_recent_projects() -> Result<Vec<RecentProject>, String> {
+    project_io(list_recent_projects).await
+}
+
 /// Handles the open project Tauri command by validating inputs and delegating to backend
 /// services.
 #[tauri::command]
 pub fn open_project(path: String) -> Result<Project, String> {
     let project = crate::services::project_store::project_lifecycle::open_project(&path)?;
-    let _ = remember_project_from_root(default_app_data_dir(), &path);
+    let _ = crate::services::project_store::recent_projects::remember_for_open(
+        &default_app_data_dir(),
+        Path::new(&path),
+    );
     Ok(project)
 }
 
@@ -171,8 +186,7 @@ pub(crate) fn reviewed_write_version(expected: Option<&str>) -> Result<&str, Str
     })
 }
 
-/// Keep the legacy wire name but require the same precondition as the primary manuscript editor.
-#[tauri::command(rename = "save_project_document")]
+/// In-process compatibility only. Desktop writes must also bind the reviewed project and root.
 pub fn save_project_document_checked(
     path: String,
     story_id: String,

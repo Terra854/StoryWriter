@@ -7,6 +7,11 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+mod reconciliation;
+#[cfg(test)]
+mod tests;
+pub use reconciliation::{read_consistent, verify_project};
+
 /// A unique sibling keeps concurrent writes from sharing or truncating one temporary file.
 pub fn write_atomic(path: impl AsRef<Path>, content: &[u8]) -> Result<(), String> {
     publish_bytes(path.as_ref(), content, false)
@@ -20,6 +25,16 @@ pub(crate) fn write_new_atomic(path: &Path, content: &[u8]) -> Result<(), String
 /// New source files must appear complete without ever replacing a racing writer's file.
 /// A sibling move on Windows avoids a transient delete-pending link during the next save.
 fn publish_bytes(path: &Path, content: &[u8], exclusive: bool) -> Result<(), String> {
+    publish_guarded(path, content, exclusive, || Ok(()))
+}
+
+/// Recheck after flushing the temporary file, including before each delayed Windows retry.
+fn publish_guarded(
+    path: &Path,
+    content: &[u8],
+    exclusive: bool,
+    mut validate: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing output directory")?;
     fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     let tmp = parent.join(format!(".storywriter-{}.tmp", Uuid::new_v4().simple()));
@@ -30,6 +45,7 @@ fn publish_bytes(path: &Path, content: &[u8], exclusive: bool) -> Result<(), Str
         file.sync_all()?;
         drop(file);
         if exclusive {
+            validate().map_err(std::io::Error::other)?;
             #[cfg(windows)]
             move_new(&tmp, path)?;
             #[cfg(not(windows))]
@@ -39,9 +55,15 @@ fn publish_bytes(path: &Path, content: &[u8], exclusive: bool) -> Result<(), Str
             }
         } else {
             #[cfg(windows)]
-            replace_checked(path, || fs::rename(&tmp, path))?;
+            replace_checked(path, || {
+                validate().map_err(std::io::Error::other)?;
+                fs::rename(&tmp, path)
+            })?;
             #[cfg(not(windows))]
-            fs::rename(&tmp, path)?;
+            {
+                validate().map_err(std::io::Error::other)?;
+                fs::rename(&tmp, path)?;
+            }
         }
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
@@ -51,6 +73,9 @@ fn publish_bytes(path: &Path, content: &[u8], exclusive: bool) -> Result<(), Str
         let _ = fs::remove_file(tmp);
     }
     result.map_err(|err| {
+        if err.to_string().starts_with("save_conflict:") {
+            return err.to_string();
+        }
         format!(
             "Could not {} {}. {err}",
             if exclusive { "create" } else { "replace" },
@@ -181,11 +206,16 @@ struct Change {
     relative: PathBuf,
     before: Option<String>,
     after: String,
+    /// New journals bind the whole ordered set on its first row. Legacy arrays omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<String>,
 }
 
 /// Serialize editor writes through one project lock because targets share a revision manifest.
 pub struct SaveTransaction<'a> {
     root: &'a Path,
+    resolved: PathBuf,
+    project_id: String,
     _lock: File,
     changes: Vec<Change>,
     prepared: bool,
@@ -194,6 +224,18 @@ pub struct SaveTransaction<'a> {
 impl<'a> SaveTransaction<'a> {
     /// Reconcile interrupted publication before taking another snapshot under the same lock.
     pub fn begin(root: &'a Path) -> Result<Self, String> {
+        let project_id = super::manifest_repository::read_manifest(root)?.id;
+        let resolved = fs::canonicalize(root).map_err(|e| e.to_string())?;
+        Self::begin_bound(root, &project_id, &resolved)
+    }
+
+    /// Validate the opened identity before touching a redirected folder or replaying an old save.
+    pub fn begin_bound(
+        root: &'a Path,
+        expected_id: &str,
+        expected_root: &Path,
+    ) -> Result<Self, String> {
+        verify_project(root, expected_id, expected_root)?;
         let history = root.join("revisions");
         fs::create_dir_all(&history).map_err(|e| e.to_string())?;
         if fs::canonicalize(&history).map_err(|e| e.to_string())?
@@ -211,11 +253,20 @@ impl<'a> SaveTransaction<'a> {
             .open(history.join(".editor-save.lock"))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        let mut tx = Self { root, _lock: lock, changes: vec![], prepared: false };
+        verify_project(root, expected_id, expected_root)?;
+        let mut tx = Self {
+            root,
+            resolved: expected_root.to_owned(),
+            project_id: expected_id.to_owned(),
+            _lock: lock,
+            changes: vec![],
+            prepared: false,
+        };
         if let Some(record) = read_optional(&tx.journal())? {
             tx.changes = serde_json::from_str(&record).map_err(|_| {
                 "Unreadable save journal. Preserve the project and restore from a verified copy."
             })?;
+            tx.validate_journal()?;
             tx.publish()?;
             tx.changes.clear();
         }
@@ -276,7 +327,7 @@ impl<'a> SaveTransaction<'a> {
         if self.prepared || self.changes.iter().any(|entry| entry.relative == relative) {
             return Err("Duplicate or already prepared save target.".into());
         }
-        self.changes.push(Change { relative, before, after });
+        self.changes.push(Change { relative, before, after, binding: None });
         Ok(())
     }
 
@@ -290,44 +341,68 @@ impl<'a> SaveTransaction<'a> {
                 return Err(conflict());
             }
         }
+        self.validate_journal()?;
+        let binding = self.fingerprint()?;
+        self.changes[0].binding = Some(binding);
         let bytes = serde_json::to_vec(&self.changes).map_err(|e| e.to_string())?;
-        write_new_atomic(&self.journal(), &bytes)?;
+        publish_guarded(&self.journal(), &bytes, true, || self.check_owner())?;
         self.prepared = true;
         Ok(())
     }
 
+    /// Cancel only our untouched journal. Once a destination has changed, the complete
+    /// record must survive for recovery even if another process edits a later target.
+    fn reject_conflict(&self, published: bool) -> Result<(), String> {
+        if self.prepared && !published {
+            self.check_owner()?;
+            self.check_journal()?;
+            fs::remove_file(self.journal())
+                .map_err(|e| format!("{} Could not cancel this pending save: {e}", conflict()))?;
+        }
+        Err(conflict())
+    }
+
     /// Roll forward only after confirming that all files still match a recorded side.
     fn publish(&self) -> Result<(), String> {
+        self.check_owner()?;
+        self.check_journal()?;
         for entry in &self.changes {
             let current = read_optional(&self.target(&entry.relative)?)?;
             if current != entry.before && (self.prepared || current.as_ref() != Some(&entry.after))
             {
-                // No source has been touched yet. Only a newly created journal with our exact
-                // bytes can be cancelled. A reopened journal may already be partly published.
-                if self.prepared {
-                    let journal = self.journal();
-                    let ours = serde_json::to_vec(&self.changes).map_err(|e| e.to_string())?;
-                    if !journal.is_symlink() && fs::read(&journal).is_ok_and(|bytes| bytes == ours)
-                    {
-                        fs::remove_file(&journal).map_err(|e| {
-                            format!("{} Could not cancel this pending save: {e}", conflict())
-                        })?;
-                    }
-                }
-                return Err(conflict());
+                return self.reject_conflict(false);
             }
         }
+        let mut published = false;
         for entry in &self.changes {
             let path = self.target(&entry.relative)?;
             let current = read_optional(&path)?;
-            if current.as_ref() == Some(&entry.after) {
+            if current.as_ref() == Some(&entry.after) && (!self.prepared || current == entry.before)
+            {
                 continue;
             }
             // Repeat the check immediately before replace. External writers may ignore our lock.
             if current != entry.before {
+                return self.reject_conflict(published);
+            }
+            publish_guarded(&path, entry.after.as_bytes(), entry.before.is_none(), || {
+                self.check_owner()?;
+                if read_optional(&self.target(&entry.relative)?)? != entry.before {
+                    return self.reject_conflict(published);
+                }
+                Ok(())
+            })?;
+            published = true;
+        }
+        self.check_owner()?;
+        for entry in &self.changes {
+            if read_optional(&self.target(&entry.relative)?)?.as_ref() != Some(&entry.after) {
                 return Err(conflict());
             }
-            publish_bytes(&path, entry.after.as_bytes(), entry.before.is_none())?;
+        }
+        self.check_journal()?;
+        if !self.prepared {
+            self.record_replay()?;
         }
         fs::remove_file(self.journal())
             .map_err(|e| format!("Could not retire the published save journal. {e}"))

@@ -8,6 +8,9 @@ import type { ProjectDocumentContent } from '../workspace/projectWorkspace.types
  * Describes the Edit Manuscript Text Input shape used by the Edit manuscript text workflow.
  */
 export interface EditManuscriptTextInput {
+  /** The opened project, independent of a directory that can be reused. */
+  projectId: string;
+  resolvedRoot?: string;
   storyId: string;
   documentId: string;
   title?: string;

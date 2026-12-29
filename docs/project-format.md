@@ -71,7 +71,11 @@ AI suggestions must remain reviewable. They must not overwrite Markdown files un
 
 The project format remains `1.0.0`. Keep both members of each chapter pair and the complete set of world files. Creation chooses an unused identity if a source file already exists. Ordinary editor saves compare the reviewed bytes with the current source files. The lock in `revisions/.editor-save.lock` coordinates application writers. A pending `revisions/.pending-editor-save` contains private before and after text. Opening can finish publication when the affected files still match one of those states. Preserve a divergent journal for comparison. A rescue copy keeps it under `.rescue/` outside the automatic replay path.
 
-The per-user `.storywriter/editor-recovery/` directory contains readable private draft records keyed by project UUID, qualified tab and editing session. On Windows this is normally under `LOCALAPPDATA`. A record includes title, text, source version, provenance and origin. Moved, cloned and restored projects may have the same UUID, so check the displayed origin before recovery. Legacy records use the old path and have no verified project identity. Keep this directory private. Export and project backup do not include it.
+The per-user `.storywriter/editor-recovery/` directory contains readable private draft records keyed by project UUID, qualified tab and editing session. On Windows this is normally under `LOCALAPPDATA`. A record includes title, text, source version, provenance and origin. New checkpoints can also include the saved ancestor and separate metadata and fact versions for conflict review. Moved, cloned and restored projects may have the same UUID, so check the displayed origin before recovery. Legacy records use the old path and have no verified project identity. Keep this directory private. Export and project backup do not include it.
+
+The editor checks the resolved project root and UUID before reconciling a pending publication and again before replacing files. A recovered publication can leave a digest in `revisions/.replayed-<hash>` for recognizing an exact retry. An independent editor can still change a file outside the application lock.
+
+The device-local `save-batches/` directory groups Save All receipts by resolved root and UUID. Each record keeps an operation ID, ordered tab IDs and titles, protected editing sessions, generations, versions, statuses and warning flags. Draft bodies remain in private recovery storage. Clean batches are removed. Incomplete and partial records remain available for review. A record never authorizes a write after restart.
 
 Workspace state stores tab identities and selection. If damaged, its original bytes are preserved before replacement. The application preferences in the per-user settings file are separate from the project's `settings.json`.
 
@@ -95,6 +99,8 @@ A compiled book is a separate publication artifact. Its preview is held temporar
 ## Independent local backups
 
 Choose **File → Back up or restore…** in a project. Save all documents first to include your latest edits. Choose a parent folder outside the project and give the backup a new name, or enable daily copies with generated names. Each successful backup creates a separate folder and leaves older copies in place. Daily backup preferences and the last verified copy's time and folder name live in device-local application storage, keyed by project UUID and resolved source path. They stay outside the project and its backups.
+
+The device also keeps a separate catalog of scheduled copies with source, destination, directory identities, inventory digests and publication state. A pending receipt allows the next check to recognize a verified copy after an interrupted schedule update. Restore uses the backup itself and works without the catalog. A storage review can relocate selected verified copies on the same drive. It does not delete their contents.
 
 Keep these three items together in the backup folder.
 

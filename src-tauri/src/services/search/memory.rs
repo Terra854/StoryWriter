@@ -6,12 +6,16 @@ use super::{
 use crate::models::{
     search_result::*,
     story_memory::{check_anchor, make_anchor, source_version, SourceKey},
+    world_fact::WorldFact,
 };
 use crate::services::{
     ai_harness::operations::checkpoint,
     project_store::project_lifecycle::read_workspace_with_check, world_store::fact_policy,
 };
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 /// One field in the current snapshot. Never insert open editor data into the disk index.
 struct Field {
@@ -33,10 +37,11 @@ fn selected(filters: &[String], value: &str) -> bool {
 /// Build a source inventory once. Validation requests include metadata digests without making them searchable.
 fn collect(
     request: &StoryMemoryRequest,
-    validation: bool,
+    mut reviewed: Option<&mut HashMap<SourceKey, Vec<WorldFact>>>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(Vec<Field>, SearchCoverage), String> {
     let root = Path::new(&request.project_path);
+    let validation = reviewed.is_some();
     let workspace = match read_workspace_with_check(root, check) {
         Ok(value) => value,
         Err(_) => {
@@ -243,6 +248,11 @@ fn collect(
                     );
                 }
             }
+            if let Some(records) = reviewed.as_deref_mut() {
+                // Keep complete sibling sets only for this validation call. A second disk read
+                // could pair a fresh classification with metadata from a different save.
+                records.insert(facts_key, facts);
+            }
         }
         if filters.category_ids.is_empty() {
             // A hidden dependency must not affect a restricted query's counts or classification.
@@ -303,7 +313,7 @@ fn collect(
 pub(super) fn scoped_manuscripts(
     request: &StoryMemoryRequest,
 ) -> Result<Vec<super::retrieval::RankedSource>, String> {
-    let (fields, coverage) = collect(request, false, &checkpoint)?;
+    let (fields, coverage) = collect(request, None, &checkpoint)?;
     if !coverage.failed.is_empty() {
         return Err("incomplete_fixture".into());
     }
@@ -311,6 +321,7 @@ pub(super) fn scoped_manuscripts(
         .into_iter()
         .filter(|f| f.owner.kind == "manuscript" && f.field == "body")
         .map(|f| super::retrieval::RankedSource {
+            saved_root: None,
             source: f.owner,
             field: f.field,
             text: f.text,
@@ -342,7 +353,7 @@ pub(crate) fn search_with_check(
     let offset = (page - 1).saturating_mul(size);
     let mut results = vec![];
     let mut total = 0usize;
-    let (mut fields, mut coverage) = collect(&request, false, check)?;
+    let (mut fields, mut coverage) = collect(&request, None, check)?;
     let cache = PassageCache::open(Path::new(&request.project_path));
     for f in &mut fields {
         if request.current_story_id.is_some() && f.owner.story_id == request.current_story_id {
@@ -435,14 +446,15 @@ pub(crate) fn search_with_check(
 }
 
 /// Collect exactly the same authorized fields and draft overlays as literal Find. Numeric
-/// ranks and original byte ranges survive the scan, while text vectors remain transient.
+/// ranks and original byte ranges are recomputed even when a saved vector is reused.
 pub(super) fn semantic_search(
     request: &StoryMemoryRequest,
     check: &dyn Fn() -> Result<(), String>,
     encode: &dyn Fn(&str) -> Vec<f32>,
 ) -> Result<StoryMemoryResponse, String> {
     check()?;
-    let (fields, coverage) = collect(request, false, check)?;
+    let (fields, mut coverage) = collect(request, None, check)?;
+    let saved_root = Path::new(&request.project_path).canonicalize().ok().map(std::sync::Arc::new);
     let page = request.page.max(1);
     let size = if request.page_size == 0 { 50 } else { request.page_size.min(200) };
     let offset = (page - 1).saturating_mul(size);
@@ -459,6 +471,7 @@ pub(super) fn semantic_search(
         }
         reasons.push(field.reason);
         sources.push(RankedSource {
+            saved_root: if field.overlay { None } else { saved_root.clone() },
             source: field.owner,
             field: field.field,
             title: field.title,
@@ -467,22 +480,24 @@ pub(super) fn semantic_search(
             aliases: Vec::new(),
         });
     }
-    let candidates = semantic_candidates(
+    let (candidates, total) = semantic_candidates(
         &sources,
         &request.query,
         request.current_story_id.as_deref(),
         usize::MAX,
         encode,
         check,
+        &mut coverage,
+        offset.saturating_add(size),
     )?;
-    let total = candidates.len();
+    let mut versions = std::collections::HashMap::new();
     let mut results = Vec::with_capacity(size.min(total));
     for candidate in candidates.iter().skip(offset).take(size) {
         check()?;
-        let passage = candidate.passage(&sources)?;
+        let passage = candidate.passage(&sources, &mut versions)?;
         results.push(StoryMemoryHit {
             reason: format!("{} · {}", reasons[candidate.index], passage.reason),
-            snippet: passage.anchor.quote.clone(),
+            snippet: passage.anchor.quote.chars().take(300).collect(),
             anchor: passage.anchor,
             score: passage.score,
         });
@@ -524,7 +539,6 @@ pub fn validate_groups(
     loaded_documents: Vec<SearchLoadedDocument>,
     groups: &[ValidateStoryEvidenceRequest],
 ) -> Result<Vec<EvidenceValidation>, String> {
-    use std::collections::HashMap;
     let mut keys = HashSet::new();
     for group in groups {
         for key in group
@@ -544,7 +558,8 @@ pub fn validate_groups(
         allowed_sources: Some(keys.into_iter().collect()),
         ..Default::default()
     };
-    let (fields, _) = match collect(&request, true, &checkpoint) {
+    let mut reviewed = HashMap::new();
+    let (fields, _) = match collect(&request, Some(&mut reviewed), &checkpoint) {
         Ok(value) => value,
         // A duplicate overlay on one source must not poison another independent group.
         Err(e) if e == "ambiguous_open_buffer" && groups.len() > 1 => {
@@ -577,6 +592,8 @@ pub fn validate_groups(
             .or_insert(Some(f));
     }
     let mut versions = HashMap::new();
+    let mut authorities = HashMap::new();
+    let root = Path::new(&request.project_path);
     Ok(groups
         .iter()
         .map(|request| {
@@ -592,8 +609,33 @@ pub fn validate_groups(
             };
             let dependencies_current = request.dependencies.iter().all(|dep| {
                 lookup(&dep.source, &dep.field).is_ok_and(|f| {
-                    *versions.entry((&f.owner, &f.field)).or_insert_with(|| source_version(&f.text))
-                        == dep.version
+                    if *versions
+                        .entry((&f.owner, &f.field))
+                        .or_insert_with(|| source_version(&f.text))
+                        != dep.version
+                    {
+                        return false;
+                    }
+                    // Quotes remain navigable when authority expires. A fact metadata
+                    // dependency must also still be eligible under its own approval policy.
+                    if f.owner.kind != "world_fact" {
+                        return true;
+                    }
+                    let Some(id) = dep.field.strip_prefix("metadata:") else { return true };
+                    let Some(facts) = reviewed.get(&f.owner) else { return false };
+                    let policy = dep.authority.clone().unwrap_or_default();
+                    let eligible =
+                        authorities.entry((&f.owner, policy.clone())).or_insert_with(|| {
+                            let states =
+                                fact_policy::classify_project_facts(root, facts, Some(&policy));
+                            facts
+                                .iter()
+                                .zip(states)
+                                .filter(|(_, state)| state.eligible)
+                                .map(|(fact, _)| fact.id.as_str())
+                                .collect::<HashSet<_>>()
+                        });
+                    eligible.contains(id)
                 })
             });
             let results = request

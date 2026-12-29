@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 /// Device-local scheduling stays separate from the project's portable files.
 pub mod schedule;
+/// Native directory identity and the free space available to the current user.
+mod storage;
 
 /// The backup envelope is separate from the unchanged project format inside it.
 const INDEX: &str = "storywriter.backup.json";
@@ -30,6 +32,7 @@ pub struct CopySummary {
     pub project_id: String,
     pub files: usize,
     pub bytes: u64,
+    pub available_bytes: Option<u64>,
 }
 
 /// The ordered inventory uses portable, slash-separated paths discovered on disk.
@@ -82,6 +85,23 @@ fn regular_metadata(path: &Path) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
+/// A nested publication would invalidate a previously verified backup, including when
+/// the chosen location is inside its project payload or reached through a directory alias.
+fn protect_envelopes(parent: &Path) -> Result<(), String> {
+    for ancestor in parent.ancestors() {
+        for marker in [INDEX, SEAL] {
+            match fs::symlink_metadata(ancestor.join(marker)) {
+                Ok(_) => return Err("Choose a destination outside existing backup folders.".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err("Cannot verify the destination folder. Check permissions.".into())
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate both endpoints before any project lock can create files or recover a pending save.
 pub(crate) fn endpoints(source: &Path, target: &Path) -> Result<(PathBuf, PathBuf), String> {
     if !source.is_absolute() || !target.is_absolute() || !regular_metadata(source)?.is_dir() {
@@ -93,6 +113,7 @@ pub(crate) fn endpoints(source: &Path, target: &Path) -> Result<(PathBuf, PathBu
         .ok_or("Choose a destination folder.")?
         .canonicalize()
         .map_err(|_| "Choose an existing destination parent.")?;
+    protect_envelopes(&parent)?;
     let name = target.file_name().and_then(|s| s.to_str()).ok_or("Choose a new folder name.")?;
     let target = destination(&parent, name)?;
     // A typed path can differ in case even on a case-insensitive local volume.
@@ -353,9 +374,8 @@ fn verify(folder: &Path) -> Result<BackupIndex, String> {
         }
         regular_metadata(&entry.path())?;
     }
-    let bytes =
-        fs::read(index).map_err(|_| "Select the folder containing the backup inventory.")?;
-    if fs::read_to_string(seal).map_err(|_| CHANGED)? != format!("{:x}", Sha256::digest(&bytes)) {
+    let bytes = storage::bounded_read(&index, 64 * 1024 * 1024)?;
+    if storage::bounded_read(&seal, 64)? != format!("{:x}", Sha256::digest(&bytes)).as_bytes() {
         return Err(CHANGED.into());
     }
     let expected: BackupIndex = serde_json::from_slice(&bytes).map_err(|_| CHANGED)?;
@@ -378,23 +398,35 @@ fn summary(path: &Path, index: &BackupIndex) -> CopySummary {
         project_id: index.project_id.clone(),
         files: index.files.len(),
         bytes: index.files.values().map(|f| f.bytes).sum(),
+        available_bytes: storage::available(path),
     }
 }
 
 /// Save one independent version. Existing backups are never reused, rotated or pruned.
 pub fn create_backup(root: &Path, destination: &Path) -> Result<CopySummary, String> {
-    create_bound_backup(root, destination, None)
+    create_bound_backup(root, destination, None, |_, _| Ok(()))
 }
 
-/// A scheduled copy may disclose saved work only for the originally authorized project.
+/// Pin the open workspace before recovery can reconcile any interrupted project writes.
+pub fn create_reviewed_backup(
+    root: &Path,
+    destination: &Path,
+    project: &str,
+    resolved: &Path,
+) -> Result<CopySummary, String> {
+    create_bound_backup(root, destination, Some((project, resolved)), |_, _| Ok(()))
+}
+
+/// The scheduled writer records the verified staging identity before the exclusive rename.
 fn create_bound_backup(
     root: &Path,
     destination: &Path,
-    expected_id: Option<&str>,
+    expected: Option<(&str, &Path)>,
+    prepare: impl FnOnce(&Path, &BackupIndex) -> Result<(), String>,
 ) -> Result<CopySummary, String> {
     let (source, target) = endpoints(root, destination)?;
     let project_id = identity(&source)?;
-    if expected_id.is_some_and(|id| id != project_id) {
+    if expected.is_some_and(|(id, resolved)| id != project_id || resolved != source) {
         return Err("The project changed. Reopen it before backing up.".into());
     }
     // Recovery may read or create files in these locations before the full inventory.
@@ -414,13 +446,14 @@ fn create_bound_backup(
             Err(_) => return Err(CHANGED.into()),
         }
     }
-    let _lock = SaveTransaction::begin(&source).map_err(|_| {
+    let _lock = SaveTransaction::begin_bound(&source, &project_id, &source).map_err(|_| {
         "Cannot reconcile an interrupted save. Repair the project or make a rescue copy first."
     })?;
-    if identity(&source)? != project_id {
+    if identity(&source)? != project_id || root.canonicalize().map_err(|_| CHANGED)? != source {
         return Err(CHANGED.into());
     }
     let index = BackupIndex { version: 1, project_id, files: inventory(&source, false)? };
+    storage::check_space(target.parent().ok_or(CHANGED)?, &index)?;
     publish(&target, |stage| {
         let payload = stage.join("project");
         for key in index.files.keys() {
@@ -430,6 +463,12 @@ fn create_bound_backup(
         write_new(&stage.join(INDEX), bytes.as_slice())?;
         write_new(&stage.join(SEAL), format!("{:x}", Sha256::digest(&bytes)).as_bytes())?;
         if verify(stage)? != index || inventory(&source, false)? != index.files {
+            return Err(CHANGED.into());
+        }
+        prepare(stage, &index)?;
+        if identity(&source)? != index.project_id
+            || endpoints(root, destination)? != (source.clone(), target.clone())
+        {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -442,6 +481,7 @@ fn create_bound_backup(
 pub fn restore_backup(backup: &Path, destination: &Path) -> Result<CopySummary, String> {
     let (source, target) = endpoints(backup, destination)?;
     let index = verify(&source)?;
+    storage::check_space(target.parent().ok_or(CHANGED)?, &index)?;
     publish(&target, |stage| {
         for key in index.files.keys() {
             copy_file(&source.join("project"), key, &stage.join(key))?;

@@ -120,6 +120,7 @@ impl Evidence {
     /// Bind each permitted field to its source text and associated interpretation.
     fn depend(&mut self, source: &SourceKey, field: &str, text: &str) {
         self.dependencies.push(SourceDependency {
+            authority: None,
             source: source.clone(),
             field: field.into(),
             version: source_version(text),
@@ -340,6 +341,7 @@ pub(super) fn freeze(
     let mut active = None;
     let mut snapshots = Vec::new();
     let mut ranked = Vec::new();
+    let saved_root = root.canonicalize().ok().map(std::sync::Arc::new);
     let mut classifications = BTreeMap::new();
 
     // Index immutable metadata and input once per approval, never across author decisions.
@@ -369,6 +371,7 @@ pub(super) fn freeze(
     }
     let mut required_pin_bytes = 0usize;
     for mut doc in catalog {
+        super::operations::checkpoint()?;
         let key = owner(project, &doc.story_id, &doc.document_id);
         let is_target = doc.story_id == story && doc.document_id == target;
         let explicit_pin = pins.remove(&key);
@@ -519,6 +522,7 @@ pub(super) fn freeze(
                 }
             } else if !text.is_empty() {
                 ranked.push(RankedSource {
+                    saved_root: if open.is_some() { None } else { saved_root.clone() },
                     source: key,
                     field: "body".into(),
                     title: doc.title.clone(),
@@ -606,6 +610,7 @@ pub(super) fn freeze(
     if scope.semantic && scope.mode != "active" && !ranked.is_empty() {
         match rank_semantic_passages(&ranked, &query, Some(story), 12, max_bytes) {
             Ok(related) => passages = combine_passages(passages, related, 12, max_bytes),
+            Err(error) if error == "cancelled" || error == "deadline_exceeded" => return Err(error),
             Err(_) => result.blockers.push(
                 "Meaning search could not run. Check the local search model or turn off matches by meaning and review again.".into()
             ),
@@ -693,8 +698,10 @@ fn collect_records(
 ) -> Result<(), String> {
     let project = workspace.project_id.as_str();
     let exclusions: HashSet<_> = scope.excluded_sources.iter().collect();
+    let saved_root = root.canonicalize().ok().map(std::sync::Arc::new);
     // A note and its facts are independent choices. Excluding the owner closes both.
     for entry in &workspace.world_entries {
+        super::operations::checkpoint()?;
         let note = owner(project, "world-entry", &entry.id);
         let key = SourceKey { kind: "world_fact".into(), ..note.clone() };
         let mut row = json!({"source":key,"story_id":"world-fact","document_id":entry.id,"title":format!("{} — facts",entry.name),
@@ -731,12 +738,19 @@ fn collect_records(
             eligible = true;
             let text = fact_text(fact);
             let meta = serde_json::to_string(fact).map_err(|_| "invalid_fact")?;
-            result.evidence.depend(&key, &format!("metadata:{}", fact.id), &meta);
+            // A sibling dispute or broken link can revoke authority without changing this row.
+            result.evidence.dependencies.push(SourceDependency {
+                source: key.clone(),
+                field: format!("metadata:{}", fact.id),
+                version: source_version(&meta),
+                authority: Some(scope.temporal.clone().unwrap_or_default()),
+            });
             classifications.insert(
                 (key.clone(), fact.id.clone()),
                 format!("{} • {}", assessment.classification, assessment.reason),
             );
             ranked.push(RankedSource {
+                saved_root: saved_root.clone(),
                 source: key.clone(),
                 field: fact.id.clone(),
                 title: entry.name.clone(),
@@ -778,6 +792,7 @@ fn collect_records(
         .cloned()
         .collect();
     for event in &workspace.timeline_events {
+        super::operations::checkpoint()?;
         let key = SourceKey {
             kind: "timeline_event".into(),
             project_id: project.into(),
@@ -818,6 +833,7 @@ fn collect_records(
                 format!("{} • {}", status.classification, status.reason),
             );
             ranked.push(RankedSource {
+                saved_root: saved_root.clone(),
                 source: key.clone(),
                 field: field.into(),
                 title: event.title.clone(),

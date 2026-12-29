@@ -1,10 +1,31 @@
 // Exposes World store edit world entries operations as Tauri commands. Command functions
 // deserialize renderer payloads, delegate to services, and return frontend-safe errors.
+use crate::models::document_store_edit_manuscript_text::SaveGuard;
 use crate::models::world_store_edit_world_entries::{
     ApplyWorldEntryEditProposalRequest, ReadWorldEntryRequest, RejectWorldEntryEditProposalRequest,
-    UpdateWorldEntryRequest, WorldEntryDetailsResponse, WorldEntryEditProposalRequest,
-    WorldEntryEditProposalResponse,
+    SaveWorldNotesRequest, UpdateWorldEntryRequest, WorldEntryDetailsResponse,
+    WorldEntryEditProposalRequest, WorldEntryEditProposalResponse, WorldTabSnapshot,
 };
+use crate::services::world_store::edit_world_entries::tab;
+
+/// Read only a single tab. An explicit review also validates its cited sources.
+#[tauri::command]
+pub fn read_world_tab(
+    request: ReadWorldEntryRequest,
+    guard: SaveGuard,
+    loaded_documents: Option<Vec<crate::models::search_result::SearchLoadedDocument>>,
+) -> Result<WorldTabSnapshot, String> {
+    tab::read_world_tab(request, &guard, loaded_documents.as_deref())
+}
+
+/// Commit prose without replacing metadata, proposals or authored assertions.
+#[tauri::command]
+pub fn save_world_notes(
+    request: SaveWorldNotesRequest,
+    guard: SaveGuard,
+) -> Result<WorldTabSnapshot, String> {
+    tab::save_world_notes(request, &guard)
+}
 
 /// Handles the read world entry Tauri command by validating inputs and delegating to backend
 /// services.
@@ -86,11 +107,12 @@ pub fn update_world_entry_checked(
 ) -> Result<WorldEntryDetailsResponse, String> {
     let guard = guard.unwrap_or_default();
     super::project::reviewed_write_version(guard.expected_disk_version.as_deref())?;
-    crate::services::world_store::edit_world_entries::update_world_entry_with_revision(
+    crate::services::world_store::edit_world_entries::update_world_entry_bound(
         request,
         guard.revision_source.as_deref().unwrap_or("manual"),
         guard.revision_summary.as_deref().unwrap_or("Saved world entry"),
         guard.expected_disk_version.as_deref(),
+        Some(tab::owner(&guard)?),
     )
 }
 

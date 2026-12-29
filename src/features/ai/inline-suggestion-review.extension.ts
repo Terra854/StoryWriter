@@ -16,6 +16,7 @@ import {
 } from '@codemirror/view';
 
 import { resolveInlineSuggestionReview } from './inline-suggestion-review.store';
+import { decisionGroup } from './inline-suggestion-review.decisions';
 import type {
   InlineSuggestionReviewCallbacks,
   InlineSuggestionReviewSuggestion,
@@ -140,9 +141,16 @@ class InlineSuggestionWidget extends WidgetType {
     return (
       other.suggestion.id === this.suggestion.id &&
       other.hunk.id === this.hunk.id &&
+      other.suggestion.hunks.length === this.suggestion.hunks.length &&
+      other.grouped === this.grouped &&
       other.hunk.replacementText === this.hunk.replacementText &&
       other.sourceMode === this.sourceMode
     );
+  }
+
+  /** Coupled changes must never look like a one-change decision. */
+  private get grouped() {
+    return decisionGroup(this.suggestion, this.hunk.id).length > 1;
   }
 
   toDOM(): HTMLElement {
@@ -161,12 +169,12 @@ class InlineSuggestionWidget extends WidgetType {
     const actions = document.createElement('span');
     actions.className = 'cm-ai-diff-actions';
     actions.appendChild(
-      this.button('Accept', 'accept', () => {
+      this.button(this.grouped ? 'Accept group' : 'Accept', 'accept', () => {
         this.callbacks.onAccept(this.suggestion.id, this.hunk.id);
       }),
     );
     actions.appendChild(
-      this.button('Reject', 'reject', () => {
+      this.button(this.grouped ? 'Reject group' : 'Reject', 'reject', () => {
         this.callbacks.onReject(this.suggestion.id, this.hunk.id);
       }),
     );
@@ -184,6 +192,10 @@ class InlineSuggestionWidget extends WidgetType {
     button.type = 'button';
     button.className = `cm-ai-diff-${action}`;
     button.textContent = label;
+    if (this.suggestion.hunks.length > 1 && !this.grouped) {
+      const index = this.suggestion.hunks.findIndex((hunk) => hunk.id === this.hunk.id);
+      button.setAttribute('aria-label', `${label} change ${index + 1}`);
+    }
     // Keep Enter and Space on the native control. Letting them bubble into
     // CodeMirror would edit the manuscript before the button can fire click.
     button.addEventListener('keydown', (event) => event.stopPropagation());

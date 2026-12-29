@@ -3,6 +3,7 @@ import type {
   SelectionAiSuggestion,
   SelectionAiSuggestionHunk,
 } from './selection-ai-actions.types';
+import { repetitionWarnings } from './replacement-joins.repetition';
 
 /** A provider cannot supply or acknowledge the local review through a JSON field. */
 export const joinedReview = Symbol('reviewed replacement boundaries');
@@ -15,12 +16,16 @@ export interface JoinedReplacement {
   after: string;
   warnings: string[];
   correction?: string;
+  /** Preview of this change against the draft before any independent changes. */
+  individual?: JoinedReplacement;
 }
 
 const word = /[\p{L}\p{N}\p{M}]/u;
 const punctuation = /[.,!?;:…。，！？、；：؟،۔]/u;
 const quote = /["'“”‘’«»‹›「」『』]/u;
 const edgeMark = /[.,!?;:…。，！？、；：؟،۔"'“”‘’«»‹›「」『』]/u;
+const blockStart =
+  /^[ \t]{0,3}(?:#{1,6}[ \t]|>{1,3}[ \t]|[-+*][ \t]|\d+\.[ \t]|\x60{3,}|~{3,}|[-*#_]{3,}(?:\s|$))/u;
 
 /** Take one complete Unicode character, without copying the rest of a large passage. */
 function edge(text: string, left: boolean) {
@@ -51,6 +56,18 @@ function endsInQuote(text: string, start: boolean) {
   return false;
 }
 
+/** Offer a local correction only for a complete, verbatim following sentence.
+ * Leave the original proposal available until the author requests a fresh preview. */
+function withoutRepeatedSentence(replacement: string, after: string) {
+  const sentence = after.trimStart().match(/^[^.!?]+[.!?]/u)?.[0];
+  if (!sentence || sentence.length < 12 || sentence.split(/\s+/u).length < 3) return;
+  const text = replacement.trimEnd();
+  if (!text.endsWith(sentence)) return;
+  const preceding = text.slice(0, -sentence.length);
+  if (!/[.!?]["”]?\s+$/u.test(preceding)) return;
+  return preceding.trimEnd() + (/^\s/u.test(after) ? '' : ' ');
+}
+
 /** Compare *new* joins with the original. An existing word fragment or abbreviation
  * is not itself a reason to add spaces or remove punctuation. */
 function inspect(
@@ -70,6 +87,22 @@ function inspect(
     const prior = edge(original, left);
     if (!outside) continue;
     const side = left ? 'start' : 'end';
+    // A continuation can turn a following heading or scene break into ordinary
+    // inline text, or accidentally close an emphasis marker outside the range.
+    const lineBreak = /[\r\n]/;
+    if (
+      (outside === proposed && proposed !== prior && /[*_~#\x60]/.test(proposed)) ||
+      (left &&
+        !lineBreak.test(outside) &&
+        blockStart.test(replacement) &&
+        !blockStart.test(original)) ||
+      (!left &&
+        !lineBreak.test(proposed) &&
+        blockStart.test(after) &&
+        (!original || lineBreak.test(prior)))
+    ) {
+      warnings.push(`Check the Markdown boundary at the ${side}.`);
+    }
     const lostSpace = /\s/u.test(prior) && !/\s/u.test(proposed) && !/\s/u.test(outside);
     const joinedWords = word.test(outside) && word.test(proposed) && !word.test(prior);
     if (lostSpace || joinedWords) {
@@ -100,8 +133,16 @@ function inspect(
     else trimEnd = repeated.length;
   }
   const candidate = prefix + replacement.slice(trimStart, replacement.length - trimEnd) + suffix;
+  const cleaned =
+    !original && hunk.rangeStart === hunk.rangeEnd
+      ? withoutRepeatedSentence(replacement, after)
+      : undefined;
+  if (cleaned) warnings.push('The insertion repeats the next sentence.');
   const correction =
-    candidate.trim() && candidate !== original && candidate !== replacement ? candidate : undefined;
+    cleaned ??
+    (candidate.trim() && candidate !== original && candidate !== replacement
+      ? candidate
+      : undefined);
   return { id, before, replacement, after, warnings, correction };
 }
 
@@ -133,6 +174,14 @@ export function inspectReplacements(content: string, suggestion: SelectionAiSugg
     const start = before.length > radius && !/[\uDC00-\uDFFF]/.test(before.charAt(1)) ? 1 : 0;
     const end = /[\uD800-\uDBFF]/.test(after.charAt(radius - 1)) ? limit : radius;
     rows[i] = inspect(hunk, before.slice(start), after.slice(0, end));
+    rows[i].warnings.push(
+      ...repetitionWarnings(
+        content,
+        hunk,
+        suggestion.hunks[i - 1]?.rangeEnd ?? 0,
+        suggestion.hunks[i + 1]?.rangeStart ?? content.length,
+      ),
+    );
   }
   return rows;
 }

@@ -22,6 +22,14 @@ export function rewriteSelection(
   });
 }
 
+/** Request a single reviewed insertion without replacing either neighboring passage. */
+export function continueFromCursor(projectPath: string, input: SelectionAiActionInput) {
+  return invokeSelectionCommand('continue_from_cursor', projectPath, {
+    ...input,
+    workflow: 'continue',
+  });
+}
+
 /**
  * Performs the expand Selection operation used by the Selection ai actions workflow.
  */
@@ -63,6 +71,9 @@ function invokeSelectionCommand(
       document_id: input.documentId,
       workflow: input.workflow,
       instruction: input.instruction ?? null,
+      ...(input.workflow === 'continue'
+        ? { max_words: input.maxWords ?? 120, include_following: input.includeFollowing ?? false }
+        : {}),
       selection: {
         start: input.selection.start,
         end: input.selection.end,

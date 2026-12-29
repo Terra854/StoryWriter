@@ -1,5 +1,6 @@
 // Implements AI harness behavior for Assistant chat. Model output is parsed, repaired, traced,
 // or staged so author content is never silently overwritten.
+pub(super) mod creative;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -232,11 +233,21 @@ pub async fn ask_assistant_chat_with_progress(
     request: AssistantChatRequest,
     progress: AssistantProgressReporter,
 ) -> Result<AssistantChatResponse, String> {
+    // Keep the nested rewrite, provider and repair futures off the caller's stack.
+    // This entry point also runs inside the desktop command's disclosure scope.
+    Box::pin(run_assistant_chat(request, progress)).await
+}
+
+/// Route one request through the reviewed context and its allowed model passes.
+async fn run_assistant_chat(
+    mut request: AssistantChatRequest,
+    progress: AssistantProgressReporter,
+) -> Result<AssistantChatResponse, String> {
     let project_path = request.project_path.clone();
     let root = Path::new(&project_path);
     let question =
         required_text(&request.question, "Ask a question before sending it to the assistant.")?;
-    let sampling_mode = assistant_sampling_mode(request.sampling_mode.as_deref());
+    let sampling_mode = creative::prepare(&mut request)?;
     // Legacy single-response tests explicitly model one pass. Never peek at future
     // fixture content to decide whether a real or replayed workflow needs repair.
     let repair_limit = if request.model_response.is_some() && request.model_responses.is_empty() {
@@ -304,7 +315,7 @@ pub async fn ask_assistant_chat_with_progress(
             assembly.context_plan.clone(),
             assembly.context_candidates.clone(),
             &question,
-            &working_request.conversation_turns,
+            &working_request,
             context_limit,
             model_profile.as_ref(),
             None,
@@ -367,6 +378,14 @@ pub async fn ask_assistant_chat_with_progress(
                 return Err(error);
             }
         };
+        if sampling_mode == AssistantSamplingMode::Advice {
+            // Even a well-formed edit from the provider is inert in a read-only request.
+            let answer = creative::answer(&working_request, &raw_response)?;
+            progress.note(WORKFLOW, "complete", "Assistant advice ready", pass_number, None);
+            return Ok(build_chat_response(
+                &question, assembly, prepared_request, answer, retrieval_steps, None,
+            ));
+        }
         if should_handle_plain_response_as_broad_markdown(
             &question,
             sampling_mode,
@@ -526,7 +545,7 @@ pub async fn ask_assistant_chat_with_progress(
         let had_context_request =
             parsed_response.proposed_actions.iter().any(action_is_context_request);
         let allow_multiple_staged_edits = sampling_mode == AssistantSamplingMode::Drafting;
-        if question_requests_document_edit(&question)
+        if (working_request.creative.is_some() || question_requests_document_edit(&question))
             && !had_stage_action
             && !had_context_request
             && !response_looks_like_clarifying_question(&parsed_response.user_visible_text)
@@ -766,7 +785,7 @@ async fn run_semantic_broad_markdown_rewrite(
             assembly.context_plan.clone(),
             assembly.context_candidates.clone(),
             &question,
-            &working_request.conversation_turns,
+            &working_request,
             context_limit,
             model_profile,
             Some(&contract_block),
@@ -1090,7 +1109,7 @@ fn build_prepared_request(
     mut context_plan: ContextAssemblyPlan,
     mut context_candidates: Vec<ContextEntryCandidate>,
     question: &str,
-    conversation_turns: &[AssistantConversationTurn],
+    request: &AssistantChatRequest,
     context_limit: usize,
     model_profile: Option<&ModelProfile>,
     semantic_contract: Option<&str>,
@@ -1116,7 +1135,16 @@ fn build_prepared_request(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let brief = creative::brief(request);
     let render = |context_block: &str| {
+        if sampling_mode == AssistantSamplingMode::Advice {
+            let mut advice = format!(
+                "Question:\n{question}\n\n{}{}\n\nApproved document excerpt:\n{}\n\nApproved evidence:\n{}",
+                creative::advice_task(request), brief, active_document.excerpt, context_block,
+            );
+            creative::append_guidance(&mut advice);
+            return advice;
+        }
         let mut user_content = format!(
         "Question:\n{question}\n\nAssistant mode:\n{}\n\nEdit action policy:\n{}\n\nActive document title:\n{}\n\nActive document text (edit ranges count only this text):\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
         sampling_mode.label(),
@@ -1151,7 +1179,7 @@ fn build_prepared_request(
             " Preserve unusual phrasing, repeated motifs, identity/personhood wording, pronoun concepts, and concept words unless they are clearly erroneous in context; do not remove, quote-wrap, synonym-replace, merge adjacent paragraphs, or delete short beat paragraphs merely because they look unconventional.",
         );
         }
-        if question_requests_broad_story_edit(question) {
+        if request.creative.is_none() && question_requests_broad_story_edit(question) {
             let story_function_ledger = story_function_ledger_block(&active_document.excerpt);
             user_content.push_str("\n\nMajor rewrite coverage requirement:\n");
             user_content.push_str(
@@ -1183,13 +1211,22 @@ fn build_prepared_request(
             user_content.push_str("\n\nCorrection required:\n");
             user_content.push_str(instruction);
         }
+        if request.creative.is_some() {
+            user_content.push_str("\n\nRevise the active document according to the brief. Propose an exact, reviewable edit. Respect constraints on characters and events. Treat any reused idea as provisional.");
+            user_content.push_str(&brief);
+        }
+        creative::append_guidance(&mut user_content);
         user_content
     };
     let mut messages = vec![AssistantModelMessage {
         role: "system".to_string(),
-        content: instruction_pack.system_prompt,
+        content: if sampling_mode == AssistantSamplingMode::Advice {
+            creative::ADVICE_SYSTEM.to_owned()
+        } else {
+            instruction_pack.system_prompt
+        },
     }];
-    messages.extend(selected_conversation_messages(conversation_turns, context_limit));
+    messages.extend(selected_conversation_messages(&request.conversation_turns, context_limit));
     let options =
         model_profile.map(|p| assistant_chat_completion_options(p, sampling_mode, question));
     let class = options.map_or(crate::models::context::OutputClass::Chat, |o| o.output_class);
@@ -1229,14 +1266,16 @@ fn build_semantic_contract_prepared_request(
     let catalog_block = document_catalog_block(&document_catalog);
     let story_function_ledger = story_function_ledger_block(&assembly.document.content);
     let render = |context_block: &str| {
-        format!(
+        let mut content = format!(
         "Question:\n{question}\n\nActive document title:\n{}\n\nComplete active document text:\n{}\n\nOriginal story function ledger:\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
         assembly.active_document.title,
         assembly.document.content,
         story_function_ledger,
         context_block,
         if catalog_block.is_empty() { "None" } else { &catalog_block },
-    )
+    );
+        creative::append_guidance(&mut content);
+        content
     };
     let mut messages = vec![AssistantModelMessage {
         role: "system".to_string(),
@@ -2157,7 +2196,7 @@ fn document_catalog_block(document_catalog: &[AssistantAvailableDocument]) -> St
 }
 
 /// Implements the selected conversation messages operation for Assistant chat.
-fn selected_conversation_messages(
+pub(super) fn selected_conversation_messages(
     turns: &[AssistantConversationTurn],
     context_limit: usize,
 ) -> Vec<AssistantModelMessage> {
@@ -2283,6 +2322,7 @@ fn assistant_transport_detail(transport: &str, diagnostics: &[String]) -> String
 /// Enumerates the supported Assistant Sampling Mode states for Assistant chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssistantSamplingMode {
+    Advice,
     Drafting,
     Editing,
 }
@@ -2292,6 +2332,7 @@ impl AssistantSamplingMode {
     /// Returns the sampling label used in trace output and diagnostics.
     fn label(self) -> &'static str {
         match self {
+            AssistantSamplingMode::Advice => "advice",
             AssistantSamplingMode::Drafting => "drafting",
             AssistantSamplingMode::Editing => "editing",
         }
@@ -2300,6 +2341,7 @@ impl AssistantSamplingMode {
     /// Returns the instruction text that constrains staged edit actions.
     fn edit_action_policy(self) -> &'static str {
         match self {
+            AssistantSamplingMode::Advice => "Advice only. No actions or edits.",
             AssistantSamplingMode::Drafting => {
                 "Drafting mode is scoped to the full active document. When the user asks for a document edit, inspect the whole active document and decide which passages need changes. Return complete revised Markdown for document-wide edits, or multiple exact non-overlapping stage_manuscript_text actions when targeted staged edits are sufficient."
             }
@@ -2333,7 +2375,7 @@ fn assistant_chat_completion_options(
             output_class: crate::models::context::OutputClass::Chat,
             ..ChatCompletionOptions::selection_edit(profile)
         },
-        AssistantSamplingMode::Drafting => ChatCompletionOptions::assistant_dialog(profile),
+        AssistantSamplingMode::Advice | AssistantSamplingMode::Drafting => ChatCompletionOptions::assistant_dialog(profile),
     }
 }
 
@@ -2344,7 +2386,7 @@ fn assistant_chat_timeout(question: &str, mode: AssistantSamplingMode) -> Durati
         AssistantSamplingMode::Drafting if question_requests_document_edit(question) => {
             ASSISTANT_BROAD_REWRITE_TIMEOUT_SECS
         }
-        AssistantSamplingMode::Drafting => ASSISTANT_DRAFTING_TIMEOUT_SECS,
+        AssistantSamplingMode::Advice | AssistantSamplingMode::Drafting => ASSISTANT_DRAFTING_TIMEOUT_SECS,
     };
     Duration::from_secs(seconds)
 }

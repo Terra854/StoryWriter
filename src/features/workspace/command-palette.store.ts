@@ -487,6 +487,20 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     keywords: 'keyboard screen reader labels dialogs',
   },
   {
+    id: 'writing.craft',
+    group: 'AI',
+    title: 'Review Story Craft',
+    action: 'craftReview',
+    keywords: 'pacing repetition dialogue chapter manuscript offline',
+  },
+  {
+    id: 'ai.custom',
+    group: 'AI',
+    title: 'Custom Revision',
+    action: 'aiCustom',
+    keywords: 'style dialogue atmosphere writing brief',
+  },
+  {
     id: 'ai.continue',
     group: 'AI',
     title: 'Continue From Cursor',

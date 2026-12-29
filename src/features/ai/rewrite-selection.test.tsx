@@ -9,7 +9,6 @@ import { expect, it } from 'vitest';
 
 import {
   applyInlineSuggestion,
-  buildAskAssistantQuestionFromSelection,
   rangeFromSelection,
   resolveInlineSuggestionForContent,
   selectionHasText,
@@ -21,9 +20,9 @@ import type {
 } from './selection-ai-actions.types';
 
 /**
- * Covers the behavior where the app builds selection ranges and assistant questions from selected editor text.
+ * Covers the behavior where the app builds selection ranges from selected editor text.
  */
-it('builds selection ranges and assistant questions from selected editor text', () => {
+it('builds selection ranges from selected editor text', () => {
   const selection = {
     line: 1,
     column: 10,
@@ -36,11 +35,6 @@ it('builds selection ranges and assistant questions from selected editor text', 
 
   expect(selectionHasText(selection)).toBe(true);
   expect(rangeFromSelection(selection)).toEqual({ start: 4, end: 9, text: 'bell' });
-  expect(buildAskAssistantQuestionFromSelection('Chapter 1', 'bell')).toContain('Chapter 1');
-  expect(buildAskAssistantQuestionFromSelection('Chapter 1', 'bell')).toContain('bell');
-  expect(buildAskAssistantQuestionFromSelection('Chapter 1', 'bell', 'Who hears it?')).toContain(
-    'Who hears it?',
-  );
 });
 
 /**

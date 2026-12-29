@@ -236,6 +236,8 @@ fn assistant_request_from_selection(
     instruction: &str,
 ) -> AssistantChatRequest {
     AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: request.project_path.clone(),
         story_id: request
             .story_id
@@ -288,6 +290,12 @@ fn build_prepared_request(
         .collect::<Vec<_>>()
         .join("\n");
     let constraints = workflow_constraints(workflow, selection);
+    // Keep examples out of the retrieval query and the edit target. Their bytes
+    // remain mandatory when fitting the final rendered request or any repair.
+    let instruction = match super::disclosure::writing_guidance() {
+        Some(guidance) => format!("{instruction}\n\nApproved writing guidance:\n{guidance}"),
+        None => instruction.to_owned(),
+    };
     let render = |context_block: &str| {
         format!(
         "Instruction:\n{instruction}\n\nWorkflow constraints:\n{constraints}\n\nSelected range:\n{}..{}\n\nSelected text:\n{}\n\nActive document:\n# {}\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}\n\nReturn a stage_manuscript_text action with replacement_text for exactly the selected range. Request extra project documents first if needed.",

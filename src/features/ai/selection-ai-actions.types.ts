@@ -14,7 +14,7 @@ import type {
 /**
  * Names the Selection Ai Workflow contract so related code can share one typed shape.
  */
-export type SelectionAiWorkflow = 'rewrite' | 'expand' | 'condense';
+export type SelectionAiWorkflow = 'rewrite' | 'expand' | 'condense' | 'continue';
 /**
  * Names the Staged Ai Edit Workflow contract so related code can share one typed shape.
  */
@@ -38,6 +38,9 @@ export interface SelectionAiActionInput {
   documentId: string;
   workflow: SelectionAiWorkflow;
   instruction?: string | null;
+  /** Only continuation may insert at a collapsed cursor or request following prose. */
+  maxWords?: number;
+  includeFollowing?: boolean;
   selection: SelectionTextRange;
   loadedDocument: AssistantLoadedDocumentInput;
   loadedContextDocuments?: AssistantLoadedDocumentInput[];

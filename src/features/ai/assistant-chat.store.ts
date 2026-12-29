@@ -15,6 +15,8 @@ import {
 import type { PinContextCandidate } from '../context/pin-context-entries.types';
 import type {
   AssistantActiveDocumentInput,
+  AssistantAlternative,
+  AssistantCreativeRequest,
   AssistantChatInput,
   AssistantChatMessage,
   AssistantChatResponse,
@@ -162,6 +164,8 @@ export function assistantMessagesWithUser(
 export function assistantMessagesWithAssistant(
   currentMessages: AssistantChatMessage[],
   response: AssistantChatResponse,
+  intent?: Omit<AssistantCreativeRequest, 'reuse'>,
+  requiresAttachment = false,
 ): AssistantChatMessage[] {
   // Only the locally classified list can become dismissible editorial advice.
   const concerns = response.parsed_response?.metadata?.validation_concerns;
@@ -174,6 +178,10 @@ export function assistantMessagesWithAssistant(
     ...currentMessages,
     {
       ...message,
+      ...(intent ? { intent } : {}),
+      ...(requiresAttachment ? { requiresAttachment } : {}),
+      ...(response.parsed_response?.status !== 'success' ? { incomplete: true } : {}),
+      ...(intent?.action === 'explore' ? { alternatives: validatedAlternatives(response) } : {}),
       ...(reviewAdvice.length ? { reviewAdvice } : {}),
       ...(evidence.length ? { evidence } : {}),
     },
@@ -237,15 +245,25 @@ export function assistantDecomposedRewriteFromResponse(
 export function assistantConversationTurnsForRequest(
   messages: AssistantChatMessage[],
 ): AssistantConversationTurnInput[] {
-  return messages
-    .filter((message) => message.role === 'user' || message.role === 'assistant')
-    .filter((message) => message.kind !== 'error')
-    .filter((message) => message.text.trim().length > 0)
-    .slice(-MAX_ASSISTANT_HISTORY_TURNS)
-    .map((message) => ({
-      role: message.role,
-      text: message.text.trim(),
-    }));
+  return (
+    messages
+      .filter((message) => message.role === 'user' || message.role === 'assistant')
+      // Explicit excerpt follow-ups, selection advice and provisional ideas stay out of
+      // automatic history even when a later request authorizes whole-project research.
+      .filter(
+        (message) =>
+          message.kind !== 'error' &&
+          !message.requiresAttachment &&
+          !message.incomplete &&
+          message.intent?.action !== 'explore',
+      )
+      .filter((message) => message.text.trim().length > 0)
+      .slice(-MAX_ASSISTANT_HISTORY_TURNS)
+      .map((message) => ({
+        role: message.role,
+        text: message.text.trim(),
+      }))
+  );
 }
 
 /**
@@ -276,4 +294,25 @@ function normalizeAssistantError(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message.trim();
   const text = String(error).trim();
   return text.startsWith('Error: ') ? text.slice('Error: '.length).trim() : text;
+}
+
+/** Copy the native comparison fields only. Plain answers remain readable as prose. */
+function validatedAlternatives(response: AssistantChatResponse): AssistantAlternative[] {
+  const items = response.parsed_response?.metadata?.alternatives;
+  if (
+    response.parsed_response?.status !== 'success' ||
+    !Array.isArray(items) ||
+    items.length < 2 ||
+    items.length > 4
+  )
+    return [];
+  const choices: AssistantAlternative[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') return [];
+    const { title, idea, tradeoff } = item;
+    if (![title, idea, tradeoff].every((field) => typeof field === 'string' && field.trim()))
+      return [];
+    choices.push({ ordinal: choices.length + 1, title, idea, tradeoff });
+  }
+  return choices;
 }

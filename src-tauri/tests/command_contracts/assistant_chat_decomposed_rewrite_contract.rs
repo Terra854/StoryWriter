@@ -17,6 +17,8 @@ fn assistant_chat_command_returns_decomposed_rewrite_trace_and_staged_edit() {
     let section = detect_document_sections(content).remove(0);
 
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(true, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),

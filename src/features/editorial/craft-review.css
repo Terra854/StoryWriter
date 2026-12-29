@@ -1,0 +1,93 @@
+/* Fit the existing manuscript sidebar and preserve whitespace in exact source quotations. */
+.craft-review .mode-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px;
+}
+.craft-review .mode-sub {
+  grid-column: 1/-1;
+  overflow-wrap: anywhere;
+}
+.craft-review .craft-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 14px;
+  color: var(--text-md);
+  line-height: 1.5;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.craft-review label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.craft-review input,
+.craft-review select {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  background: var(--chrome-1);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-hi);
+}
+.craft-review :is(p, h4, blockquote, ol) {
+  margin: 0;
+}
+.craft-review ol {
+  padding-inline-start: 20px;
+}
+.craft-review summary {
+  cursor: pointer;
+  color: var(--text-hi);
+}
+.craft-review details > :is(p, ol) {
+  margin-top: 6px;
+}
+.craft-review progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.craft-review .craft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.craft-review .chip {
+  max-width: 100%;
+  white-space: normal;
+}
+.craft-review button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.craft-review article {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.craft-review :is(h4, strong) {
+  color: var(--text-hi);
+}
+.craft-review .craft-passage {
+  margin: 10px 0;
+}
+.craft-review blockquote {
+  margin: 5px 0 8px;
+  padding: 5px 9px;
+  border-left: 2px solid var(--accent-line);
+  background: var(--chrome-1);
+  color: var(--text-hi);
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+.craft-review [role='alert'] {
+  border-left: 2px solid var(--accent);
+  padding-left: 8px;
+  color: var(--text-hi);
+}

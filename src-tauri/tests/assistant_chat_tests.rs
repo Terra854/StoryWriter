@@ -38,3 +38,7 @@ mod chat_provider;
 /// Bounded section targeting and gaps in rewrite coverage.
 #[path = "ai_harness/bounded_sections.rs"]
 mod bounded_sections;
+
+/// Creative requests cannot promote alternatives into manuscript changes.
+#[path = "ai_harness/assistant_creative_service.rs"]
+mod assistant_creative_service;

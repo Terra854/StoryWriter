@@ -1,0 +1,45 @@
+/* Keep long excerpts and opt-in guidance inside the existing review dialog. */
+.writing-brief[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: min(88vh, 850px);
+}
+.writing-brief .modal-body {
+  min-height: 0;
+  overflow: auto;
+  font-size: 13px;
+}
+.writing-brief .field :is(textarea, input, select) {
+  box-sizing: border-box;
+  width: 100%;
+}
+.writing-brief pre,
+.ai-operation-review pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12rem;
+  overflow: auto;
+}
+.writing-brief p {
+  margin: 0;
+  color: var(--text-mid);
+  line-height: 1.5;
+}
+.writing-tools {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.writing-tools button {
+  padding: 4px 7px;
+  color: var(--text-hi);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: 12px;
+  background: var(--chrome-3);
+}
+.writing-tools button:hover {
+  color: var(--accent);
+  border-color: var(--accent-line);
+}

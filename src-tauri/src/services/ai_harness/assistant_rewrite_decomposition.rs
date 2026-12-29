@@ -135,7 +135,10 @@ pub async fn run_decomposed_broad_rewrite(
         .iter()
         .filter(|c| super::budget::required(c))
         .fold(0usize, |n, c| n.saturating_add(c.content.len()));
-    let allowance = rewrite_section_allowance(state.context_limit, state.question.len(), pinned);
+    let guidance_bytes = super::disclosure::writing_guidance().map_or(0, |text| text.len());
+    let allowance = rewrite_section_allowance(
+        state.context_limit, state.question.len().saturating_add(guidance_bytes), pinned,
+    );
     let sections = bounded_sections(&assembly.document.content, allowance)?;
     if sections.len().saturating_mul(2).saturating_add(3) > 128 {
         return Err(
@@ -825,6 +828,7 @@ fn build_decomposed_prepared_request(
                 user_content.push_str(block);
             }
         }
+        super::assistant_chat::creative::append_guidance(&mut user_content);
         user_content
     };
     let mut messages = vec![AssistantModelMessage {

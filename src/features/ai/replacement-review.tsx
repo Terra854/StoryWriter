@@ -3,13 +3,14 @@ import { type ComponentRef, useEffect, useRef, useState } from 'react';
 import { sourceOffset } from '../editor/scene-boundaries';
 import type { InlineSuggestionReviewSuggestion } from './inline-suggestion-review.types';
 import { joinedReview, type JoinedReplacement } from './replacement-joins';
+import { decisionGroups } from './inline-suggestion-review.decisions';
 import './replacement-review.css';
 
 /** Corrections return to the existing review lifecycle, never to the model or editor. */
 interface ReviewProps {
   suggestion: InlineSuggestionReviewSuggestion;
   onRevise: (hunkId: string, text: string) => void;
-  onConfirm: () => void;
+  onConfirm: (hunkId?: string) => void;
 }
 
 /** Keep risky joins visible. Only this explicit acknowledgement accepts flagged text unchanged. */
@@ -17,38 +18,75 @@ export function ReplacementReview({ suggestion, onRevise, onConfirm }: ReviewPro
   const joins = suggestion[joinedReview];
   if (!joins) return null;
   const flagged = joins.some((join) => join.warnings.length);
+  const groups = decisionGroups(suggestion);
+  const coupled = new Set(
+    groups.filter((group) => group.length > 1).flatMap((group) => group.map((h) => h.id)),
+  );
   return (
     <section className="replacement-review" aria-label="Joined text preview">
-      {joins.map((join, index) => (
-        <div key={join.id}>
-          {joins.length > 1 && (
-            <strong>
-              Change {index + 1} of {joins.length}
-            </strong>
-          )}
-          <p className="joined-passage">
-            {join.before}
-            <mark>{join.replacement}</mark>
-            {join.after}
-          </p>
-          {join.warnings.length > 0 && <p role="alert">{join.warnings.join(' ')}</p>}
-          <div className="ai-staged-edit-actions">
-            {join.correction && (
-              <button type="button" onClick={() => onRevise(join.id, join.correction!)}>
-                Preview correction
-              </button>
+      {coupled.size > 0 && (
+        <p role="note">
+          {suggestion.auditIssues?.length
+            ? 'These continuity changes rely on the same manuscript evidence. Accept or reject them together.'
+            : 'Changes with a shared boundary form a group. Accept or reject each group together.'}
+        </p>
+      )}
+      {joins.map((combined, index) => {
+        const join = combined.individual ?? combined;
+        const different =
+          join.before !== combined.before ||
+          join.after !== combined.after ||
+          join.warnings.join('\n') !== combined.warnings.join('\n');
+        return (
+          <div key={join.id}>
+            {joins.length > 1 && (
+              <strong>
+                Change {index + 1} of {joins.length}
+                {coupled.has(join.id) && ' · Grouped'}
+              </strong>
             )}
-            <EditReplacement
-              join={join}
-              original={suggestion.hunks[index].originalText}
-              onRevise={onRevise}
-            />
+            <p className="joined-passage">
+              {join.before}
+              <mark>{join.replacement}</mark>
+              {join.after}
+            </p>
+            {join.warnings.length > 0 && <p role="alert">{join.warnings.join(' ')}</p>}
+            {different && (
+              <>
+                <small>If all changes are accepted</small>
+                <p className="joined-passage">
+                  {combined.before}
+                  <mark>{combined.replacement}</mark>
+                  {combined.after}
+                </p>
+                {combined.warnings.length > 0 && <p role="alert">{combined.warnings.join(' ')}</p>}
+              </>
+            )}
+            <div className="ai-staged-edit-actions">
+              {join.correction && (
+                <button type="button" onClick={() => onRevise(join.id, join.correction!)}>
+                  Preview correction
+                </button>
+              )}
+              <EditReplacement
+                join={join}
+                original={suggestion.hunks[index].originalText}
+                onRevise={onRevise}
+              />
+              {!!combined.individual && join.warnings.length > 0 && (
+                <button type="button" onClick={() => onConfirm(join.id)}>
+                  {coupled.has(join.id)
+                    ? 'Accept group as shown'
+                    : `Accept change ${index + 1} as shown`}
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
       {flagged && (
         <div className="ai-staged-edit-actions">
-          <button type="button" className="primary" onClick={onConfirm}>
+          <button type="button" className="primary" onClick={() => onConfirm()}>
             Accept all as shown
           </button>
         </div>

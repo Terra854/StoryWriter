@@ -10,15 +10,46 @@ use super::context_pin_context_entries::ContextEntryCandidate;
 use super::project_workspace::ProjectWorkspace;
 use super::structured_response::StructuredResponse;
 
+/// The author widens a passage only through another reviewed projection.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AskSelectionScope {
+    #[default]
+    Selection,
+    Scene,
+    Chapter,
+}
+
+/// Exact, half-open UTF-16 offsets into the original editor draft, including raw CRLF pairs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AskSelectionAttachment {
+    pub project_id: String,
+    pub story_id: String,
+    pub document_id: String,
+    pub generation: u64,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    #[serde(default)]
+    pub scope: AskSelectionScope,
+}
+
 /// Carries Assistant Chat Request data across the Ai harness assistant chat backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssistantChatRequest {
+    /// Keep the optional passage off the stack of every nested general chat future.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_attachment: Option<Box<AskSelectionAttachment>>,
     pub project_path: String,
     #[serde(default)]
     pub story_id: Option<String>,
     #[serde(default)]
     pub document_id: Option<String>,
     pub question: String,
+    /// Missing for legacy general chat. Explicit actions take priority over wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creative: Option<Box<AssistantCreativeRequest>>,
     #[serde(default)]
     pub model_profile_id: Option<String>,
     #[serde(default)]
@@ -35,6 +66,43 @@ pub struct AssistantChatRequest {
     pub loaded_context_documents: Vec<AssistantLoadedDocument>,
     #[serde(default)]
     pub context_documents: Vec<AssistantContextDocumentRequest>,
+}
+
+/// The author can elect to use one answer without granting access to the rest of chat.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantCreativeRequest {
+    pub action: CreativeAction,
+    pub focus: CreativeFocus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<CreativeReuse>,
+}
+
+/// Explicitly separate advice and provisional ideas from manuscript revision.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreativeAction {
+    Ask,
+    Explore,
+    Revise,
+}
+
+/// A craft lens can shape the answer but never changes authorized retrieval.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreativeFocus {
+    General,
+    Plot,
+    Scene,
+    Motivation,
+}
+
+/// The literal reviewed text is bounded separately from the author's current question.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CreativeReuse {
+    pub label: String,
+    pub text: String,
 }
 
 /// Carries Assistant Conversation Turn data across the Ai harness assistant chat backend

@@ -128,6 +128,28 @@ Each preview starts with **Current document only**. Choose **Current story**, **
 
 A pin requires a complete source within scope. Resolve a missing, excluded, blank or oversized pin before sending. For optional sources, the app can use a shorter relevant passage. Model follow-ups stay within the approved evidence. Previous messages are available only in whole-project research without exclusions. Approving a request does not accept its edits.
 
+### Get feedback on a passage
+
+Select text and choose **Ask**. Write your question separately. The preview starts with the exact passage. Choose the scene or chapter only if you want to share more. Other documents and chat history stay out of passage questions. Remove unrelated required pins first. If the draft changes or you switch tabs, select the text again or leave Ask mode.
+
+### Choose how the assistant helps
+
+**General chat** can propose edits. Choose **Ask for advice** for feedback or **Explore alternatives** to compare ways forward. Both keep the draft untouched. Try a plot consequence, a scene obstacle or a character’s motivation. If the model returns plain prose, you can still use its answer in a follow-up. Reusing one option or answer shows the excerpt for review and excludes other chat turns. Unrestricted project research can include up to 12 recent eligible turns. Check the history in the preview.
+
+For a draft change, choose **Revise** or select prose and choose **Custom…**. Pick a revision approach, such as tightening dialogue, and add any instructions and scene constraints. For new text, place the caret without a selection and press **Ctrl+Enter** or choose **Continue from cursor**. Set a limit of 1–500 words. A blank chapter works too. Share preceding prose or also include following text only when useful. Check the exact excerpt around the cursor before sending. Moving the caret or changing the draft invalidates the insertion.
+
+Compare the proposed result with the surrounding prose. Review a change separately when it is independent. Changes that overlap, touch or share evidence may require one decision. Use **Accept all** to apply all remaining changes. Review repeated actions and Markdown joins before keeping them. For a short sentence copied exactly from the following prose, **Preview correction** can remove the duplicate from the proposed insertion. Check the revised text before accepting. Undo works in the editor. Save the accepted draft normally.
+
+### Keep writing guides in the project
+
+Expand **Writing guides** in the assistant or writing brief. Create a style, narrator preference, character dialogue guide, constraint, reusable preset or example passage. Save example chapters first. Check up to eight entries for this request. Confirm their text in **Included writing guidance**. If an example changed, update it or remove it. To use another chapter, explicitly allow its source. Scene plans are never attached automatically as writing directions.
+
+### Review story craft offline
+
+Choose **Review story craft**. Review the chapter or current story, optionally track a phrase, and select **Start review**. Open drafts take priority over saved chapters. Check coverage and omissions. Stop finishes the current chapter and lets you resume while the panel stays open. Discard or close to clear the review.
+
+Open a passage to judge whether a repetition is deliberate. Mark an intentional refrain or a resolved thread to set it aside. **Ask about this passage** prepares a question about a verified excerpt. You can edit the question and inspect the scope before anything is sent.
+
 ## Continuity
 
 Continuity audits inspect the active manuscript against requested worldbuilding context. Findings should be actionable and grouped by severity.

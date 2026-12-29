@@ -38,6 +38,8 @@ fn assistant_chat_decomposes_broad_rewrite_into_section_hunks() {
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -107,6 +109,8 @@ fn assistant_chat_decomposed_progress_uses_readable_section_labels() {
     let content = "# Scene 1\nAiko waved from the wing.\n\n# Scene 2\nSayuri watched the stage.";
     let sections = detect_document_sections(content);
     let request = AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -178,6 +182,8 @@ fn assistant_chat_decomposed_rewrite_uses_semantic_contract_when_supplied() {
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -233,6 +239,8 @@ fn assistant_chat_uses_plain_markdown_rewrite_when_decomposition_not_requested()
     let replacement = "# Scene 1\nYuzuki carried two remembered lives into the wing.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -276,6 +284,8 @@ fn assistant_chat_recovers_plain_markdown_section_output() {
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -328,6 +338,8 @@ fn assistant_chat_uses_generic_blueprint_before_section_prose() {
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -384,6 +396,8 @@ fn assistant_chat_repairs_invalid_section_target_before_assembly() {
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -438,6 +452,8 @@ fn assistant_chat_fails_closed_when_decomposed_sections_remain_invalid() {
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -493,6 +509,8 @@ fn assistant_chat_repairs_malformed_section_json_instead_of_recovering_it_as_pro
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),
@@ -549,6 +567,8 @@ fn assistant_chat_anchors_section_rewrite_to_known_section_when_original_text_dr
         true,
         ask_assistant_chat,
         AssistantChatRequest {
+            selection_attachment: None,
+            creative: None,
             project_path: project.path,
             story_id: Some("story-main".to_string()),
             document_id: Some("chapter-1".to_string()),

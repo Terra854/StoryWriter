@@ -17,7 +17,7 @@
     "test:full": "npm run test:release && npm run test:tauri && npm run test:perf && npm run test:e2e:smoke",
     "test:unit": "vitest run",
     "test:e2e": "playwright test",
-    "test:e2e:smoke": "playwright test tests/e2e/command-palette.spec.ts tests/e2e/create-a-project.spec.ts tests/e2e/settings-management.spec.ts tests/e2e/accessibility-basics.spec.ts tests/e2e/keyboard-shortcuts.spec.ts tests/e2e/toasts-and-feedback.spec.ts tests/e2e/clean-prototype-removal.spec.ts tests/e2e/platform-neutral-title-bar.spec.ts tests/e2e/working-menu-bar.spec.ts tests/e2e/start-from-home.spec.ts tests/e2e/ai-review.spec.ts tests/e2e/story-memory.spec.ts",
+    "test:e2e:smoke": "playwright test tests/e2e/command-palette.spec.ts tests/e2e/create-a-project.spec.ts tests/e2e/settings-management.spec.ts tests/e2e/accessibility-basics.spec.ts tests/e2e/keyboard-shortcuts.spec.ts tests/e2e/toasts-and-feedback.spec.ts tests/e2e/clean-prototype-removal.spec.ts tests/e2e/platform-neutral-title-bar.spec.ts tests/e2e/working-menu-bar.spec.ts tests/e2e/start-from-home.spec.ts tests/e2e/ai-review.spec.ts tests/e2e/ask-selection.spec.ts tests/e2e/writing-assistance.spec.ts tests/e2e/story-memory.spec.ts",
     "test:a11y": "playwright test tests/e2e/accessibility-basics.spec.ts",
     "test:tauri": "cargo test --locked --manifest-path src-tauri/Cargo.toml",
     "test:tauri:core": "cargo test --locked --manifest-path src-tauri/Cargo.toml --tests -- --skip stress_runner --skip stress_batch --skip stress_context_refinement",

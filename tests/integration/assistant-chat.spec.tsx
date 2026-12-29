@@ -186,6 +186,8 @@ it('opens assistant chat in the right panel and sends active document context', 
  */
 it('keeps assistant history per document and sends recent turns with follow-up asks', async () => {
   const firstResponse = {
+    // Only a completed response is eligible for a future history preview.
+    parsed_response: { status: 'success' },
     assistant_message: {
       id: 'assistant_chapter-1_first',
       role: 'assistant',

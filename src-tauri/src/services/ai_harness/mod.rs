@@ -1,6 +1,8 @@
 // Implements AI harness behavior for Mod. Model output is parsed, repaired, traced, or staged
 // so author content is never silently overwritten.
 pub mod assistant_chat;
+/// Restrict advice about a selection to a reviewed excerpt of its author-owned draft.
+mod ask_selection;
 /// Groups assistant rewrite decomposition backend code under the Mod module.
 pub mod assistant_rewrite_decomposition;
 /// Groups context assembly backend code under the Mod module.
@@ -45,6 +47,8 @@ pub mod response_parser;
 pub mod response_recovery;
 /// Groups selection edit backend code under the Mod module.
 pub mod selection_edit;
+/// Reviewed cursor insertion, including blank manuscripts.
+pub mod continue_writing;
 /// Groups structured responses backend code under the Mod module.
 pub mod structured_responses;
 /// Groups template loader backend code under the Mod module.
@@ -56,3 +60,6 @@ pub mod trace_writer;
 
 /// Shared conservative token accounting for every rendered attempt.
 pub mod budget;
+
+/// Project-local, deliberately attached author guidance and manuscript examples.
+pub mod writing_guides;

@@ -323,7 +323,6 @@ export const commandCatalog: AppCommand[] = [
   {
     id: 'ai.workflow.continue',
     title: 'AI Continue Writing',
-    availability: 'disabled',
-    disabledReason: 'Configure and validate a model profile first.',
+    availability: 'available',
   },
 ];

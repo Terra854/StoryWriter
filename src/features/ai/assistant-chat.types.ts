@@ -9,10 +9,39 @@ import type { PinContextCandidate } from '../context/pin-context-entries.types';
 import type { ContextAssemblyPlan } from './context-assembly-from-worldbuilding.types';
 import type { AssistantChatStagedEdit } from './assistant-chat-staged-edits.types';
 
+// Author intent is request-local and does not grant access to additional documents.
+export interface AssistantCreativeRequest {
+  action: 'ask' | 'explore' | 'revise';
+  focus: 'general' | 'plot' | 'scene' | 'motivation';
+  reuse?: { label: string; text: string };
+}
+
+/** Stable ordinals prevent dismissing one idea from relabeling the remaining options. */
+export interface AssistantAlternative {
+  ordinal: number;
+  title: string;
+  idea: string;
+  tradeoff: string;
+}
+
+/** A passage is bound to its original draft, never searched for by text in a different tab. */
+export interface AskSelectionAttachment {
+  projectId: string;
+  storyId: string;
+  documentId: string;
+  generation: number;
+  start: number;
+  end: number;
+  text: string;
+  scope: 'selection' | 'scene' | 'chapter';
+}
+
 /**
  * Describes the Assistant Chat Input shape used by the Assistant chat workflow.
  */
 export interface AssistantChatInput {
+  selectionAttachment?: AskSelectionAttachment;
+  creative?: AssistantCreativeRequest;
   aiOperation?: AiApproval;
   storyId: string;
   documentId: string;
@@ -81,6 +110,12 @@ export interface AssistantContextDocumentInput {
  * Describes the Assistant Chat Message shape used by the Assistant chat workflow.
  */
 export interface AssistantChatMessage {
+  /** Regeneration may repeat an intent, never an attachment or a dismissed option. */
+  intent?: Omit<AssistantCreativeRequest, 'reuse'>;
+  requiresAttachment?: boolean;
+  alternatives?: AssistantAlternative[];
+  /** Failed responses must not be offered as a source for another request. */
+  incomplete?: boolean;
   /** Local validation guidance is never attached to subsequent prompt messages. */
   reviewAdvice?: string[];
   /** Local links stay out of the historical role/text prompt projection. */
@@ -97,6 +132,7 @@ export interface AssistantChatMessage {
  * Describes the Assistant Retry Action shape used by the Assistant chat workflow.
  */
 export interface AssistantRetryAction {
+  intent?: Omit<AssistantCreativeRequest, 'reuse'>;
   kind: 'chat' | 'selection_edit' | string;
   question?: string;
   workflow?: string;

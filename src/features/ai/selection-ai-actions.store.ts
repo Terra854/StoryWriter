@@ -4,6 +4,7 @@
  */
 import type { ManuscriptCursorPosition } from '../../shared/components/ManuscriptEditor';
 import { sourceOffset } from '../editor/scene-boundaries';
+import { dividesSourceUnit, validInsertion } from './inline-suggestion-review.cursor';
 import type {
   SelectionAiActionResponse,
   SelectionAiSuggestion,
@@ -15,6 +16,7 @@ import type {
  * Stores the WORKFLOW LABELS value used by the Selection ai actions workflow.
  */
 const WORKFLOW_LABELS: Record<SelectionAiWorkflow, string> = {
+  continue: 'Continue from cursor',
   rewrite: 'Rewrite selection',
   expand: 'Expand selection',
   condense: 'Condense selection',
@@ -24,6 +26,8 @@ const WORKFLOW_LABELS: Record<SelectionAiWorkflow, string> = {
  * Stores the WORKFLOW INSTRUCTIONS value used by the Selection ai actions workflow.
  */
 const WORKFLOW_INSTRUCTIONS: Record<SelectionAiWorkflow, string> = {
+  continue:
+    'Draft new prose at the cursor. Preserve the established voice, viewpoint and tense. Do not repeat surrounding prose or resolve open questions without direction.',
   rewrite:
     'Rewrite the selected passage while preserving narrative intent, point of view, tense, and canon facts.',
   expand:
@@ -72,30 +76,6 @@ export function defaultSelectionInstruction(workflow: SelectionAiWorkflow): stri
 }
 
 /**
- * Performs the build Ask Assistant Question From Selection operation used by the Selection ai
- * actions workflow.
- */
-export function buildAskAssistantQuestionFromSelection(
-  documentTitle: string,
-  selectedText: string,
-  userQuestion?: string,
-): string {
-  const lines = [
-    `Answer about this selected passage from "${documentTitle}".`,
-    'Use the active document and available context. Do not rewrite unless I ask for a rewrite.',
-    '',
-    selectedText.trim(),
-  ];
-
-  const trimmedQuestion = userQuestion?.trim();
-  if (trimmedQuestion) {
-    lines.push('', 'User question:', trimmedQuestion);
-  }
-
-  return lines.join('\n');
-}
-
-/**
  * Performs the apply Inline Suggestion operation used by the Selection ai actions workflow.
  */
 export function applyInlineSuggestion(content: string, suggestion: SelectionAiSuggestion): string {
@@ -133,6 +113,7 @@ export function resolveInlineSuggestionForContent(
   content: string,
   suggestion: SelectionAiSuggestion,
 ): SelectionAiSuggestion | null {
+  if (suggestion.workflow === 'continue' && !validInsertion(content, suggestion)) return null;
   const hunks = suggestion.hunks?.length
     ? suggestion.hunks
     : [
@@ -172,7 +153,7 @@ function resolveMultiHunkSuggestionForContent(
   for (const hunk of suggestion.hunks) {
     if (!hunk.id || seen.has(hunk.id) || hunk.status !== 'pending') return null;
     seen.add(hunk.id);
-    const resolved = resolveHunkForContent(content, hunk);
+    const resolved = resolveHunkForContent(content, hunk, suggestion.workflow === 'continue');
     if (!resolved) return null;
     if (
       resolvedHunks.some((existing) =>
@@ -186,7 +167,11 @@ function resolveMultiHunkSuggestionForContent(
     ) {
       return null;
     }
-    resolvedHunks.push(resolved);
+    // Show exactly what will be inserted. Retain explicit CRLF/CR in the proposal and
+    // adapt only bare generated LF breaks to the local manuscript convention.
+    const replacementText = localLineBreaks(content, resolved);
+    if (resolved.originalText === replacementText) return null;
+    resolvedHunks.push({ ...resolved, replacementText });
   }
 
   resolvedHunks.sort((left, right) => left.rangeStart - right.rangeStart);
@@ -204,12 +189,28 @@ function resolveMultiHunkSuggestionForContent(
   };
 }
 
+/** Prefer line breaks in the selected passage, then its local paragraph. There is
+ * no author convention to inherit in an empty document or an unbroken first line. */
+function localLineBreaks(content: string, hunk: SelectionAiSuggestion['hunks'][number]) {
+  const proposed = hunk.replacementText;
+  if (!/(?<!\r)\n/.test(proposed)) return proposed;
+  const breaks = /\r\n?|\n/;
+  const near = content.slice(Math.max(0, hunk.rangeStart - 512), hunk.rangeStart);
+  const separator =
+    hunk.originalText.match(breaks)?.[0] ??
+    near.match(/\r\n?|\n/g)?.slice(-1)[0] ??
+    content.slice(hunk.rangeEnd, hunk.rangeEnd + 512).match(breaks)?.[0] ??
+    content.match(breaks)?.[0];
+  return separator && separator !== '\n' ? proposed.replace(/(?<!\r)\n/g, separator) : proposed;
+}
+
 /**
  * Performs the resolve Hunk For Content operation used by the Selection ai actions workflow.
  */
 function resolveHunkForContent(
   content: string,
   hunk: SelectionAiSuggestion['hunks'][number],
+  insertion: boolean,
 ): SelectionAiSuggestion['hunks'][number] | null {
   const { rangeStart: start, rangeEnd: end } = hunk;
   if (
@@ -222,11 +223,8 @@ function resolveHunkForContent(
     hunk.originalText === hunk.replacementText
   )
     return null;
-  const splitsSurrogate = (position: number) =>
-    /[\uD800-\uDBFF]/.test(content.charAt(position - 1)) &&
-    /[\uDC00-\uDFFF]/.test(content.charAt(position));
-  if (splitsSurrogate(start) || splitsSurrogate(end)) return null;
-  if (!hunk.originalText && (content.length !== 0 || start !== 0)) return null;
+  if (dividesSourceUnit(content, start) || dividesSourceUnit(content, end)) return null;
+  if (!hunk.originalText && !insertion && (content.length !== 0 || start !== 0)) return null;
 
   if (content.slice(start, end) === hunk.originalText) {
     return { ...hunk, rangeStart: start, rangeEnd: end };
@@ -238,6 +236,11 @@ function resolveHunkForContent(
   if (firstMatch < 0) return null;
   const secondMatch = content.indexOf(hunk.originalText, firstMatch + 1);
   if (secondMatch >= 0) return null;
+  if (
+    dividesSourceUnit(content, firstMatch) ||
+    dividesSourceUnit(content, firstMatch + hunk.originalText.length)
+  )
+    return null;
 
   return {
     ...hunk,

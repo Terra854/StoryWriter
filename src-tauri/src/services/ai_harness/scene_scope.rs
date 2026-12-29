@@ -91,6 +91,65 @@ pub(super) fn selection_context(
     })
 }
 
+/// Resolve one exact raw cursor. A UTF-16 offset cannot split a surrogate pair
+/// or a Windows line ending, and a continuation cannot consume any source text.
+pub(super) fn cursor_byte(text: &str, cursor: &SelectionTextRange) -> Result<usize, String> {
+    if cursor.start != cursor.end || !cursor.text.is_empty() {
+        return Err("invalid_cursor".into());
+    }
+    let point = super::text_edit::slice_by_utf16_range(text, cursor.start, cursor.end)
+        .ok_or("invalid_cursor")?;
+    let byte = point.as_ptr() as usize - text.as_ptr() as usize;
+    if text[..byte].ends_with('\r') && text[byte..].starts_with('\n') {
+        return Err("invalid_cursor".into());
+    }
+    Ok(byte)
+}
+
+/// The default exposes only the insertion marker, even at the end of the chapter.
+/// Following text needs a second explicit choice, independent of scene vs nearby.
+pub(super) fn cursor_context(
+    text: &str,
+    cursor: &Value,
+    window: usize,
+    mode: SelectionMode,
+    include_following: bool,
+) -> Result<SelectionPreview, String> {
+    let range: SelectionTextRange =
+        serde_json::from_value(cursor.clone()).map_err(|_| "invalid_cursor")?;
+    let at = cursor_byte(text, &range)?;
+    let bounds = match mode {
+        SelectionMode::Selection => Some(at..at),
+        SelectionMode::Nearby => Some(0..text.len()),
+        SelectionMode::Scene if text.trim().is_empty() => Some(at..at),
+        SelectionMode::Scene => ranges(text).into_iter().find(|r| at >= r.start && at <= r.end),
+    };
+    let needs_choice = bounds.is_none();
+    let bounds = bounds.unwrap_or(at..at);
+    let radius = (window / 16).min(2048);
+    let mut left = at.saturating_sub(radius).max(bounds.start);
+    let mut right = if include_following { at.saturating_add(radius).min(bounds.end) } else { at };
+    while !text.is_char_boundary(left) {
+        left += 1;
+    }
+    while !text.is_char_boundary(right) {
+        right -= 1;
+    }
+    if text[..left].ends_with('\r') && text[left..].starts_with('\n') {
+        left += 1;
+    }
+    if text[..right].ends_with('\r') && text[right..].starts_with('\n') {
+        right -= 1;
+    }
+    Ok(SelectionPreview {
+        selected: String::new(),
+        excerpt: format!("{}[cursor]{}", &text[left..at], &text[at..right]),
+        before_bytes: at - left,
+        after_bytes: right - at,
+        needs_choice,
+    })
+}
+
 const UNKNOWN: &str = "Missing or uncertain scene details";
 
 /// Exact events supply their author's position unless the scene explicitly overrides it.

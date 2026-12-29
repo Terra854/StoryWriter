@@ -11,7 +11,16 @@ import type {
   InlineSuggestionReviewSuggestion,
 } from './inline-suggestion-review.types';
 import { revisionSplice } from '../revisions/revision-history.store';
-import { inspectReplacements, joinedReview } from './replacement-joins';
+import { joinedReview } from './replacement-joins';
+import { validInsertion } from './inline-suggestion-review.cursor';
+import {
+  decisionGroup,
+  remainingProposal,
+  reviewJoins,
+  sameJoin,
+  subset,
+} from './inline-suggestion-review.decisions';
+export { bindCursorInsertion } from './inline-suggestion-review.cursor';
 
 /**
  * Performs the resolve Inline Suggestion Review operation used by the Inline suggestion review
@@ -75,12 +84,19 @@ export function stageInlineReview(
   content: string,
   suggestion: InlineSuggestionReviewSuggestion,
   targetId: string,
+  cursor: number | null = null,
+  generation?: number,
 ) {
   if (!targetId || !suggestion || (suggestion.targetId && suggestion.targetId !== targetId))
     return null;
+  if (
+    suggestion.workflow === 'continue' &&
+    !validInsertion(content, suggestion, cursor, generation)
+  )
+    return null;
   const resolved = resolveInlineSuggestionReview(content, { ...suggestion, targetId });
   if (!resolved || resolved[revisionSplice]) return resolved;
-  return { ...resolved, [joinedReview]: inspectReplacements(content, resolved) };
+  return { ...resolved, [joinedReview]: reviewJoins(content, resolved) };
 }
 
 /** Change one pending proposal only. Staging again rechecks all ranges, retains
@@ -116,10 +132,15 @@ export function reviewInlineAcceptance(
   suggestion: InlineSuggestionReviewSuggestion,
   targetId: string,
   acknowledged?: InlineSuggestionReviewSuggestion,
+  hunkId?: string,
+  cursor: number | null = null,
+  generation?: number,
 ) {
   if (!targetId || suggestion?.targetId !== targetId) return { status: 'invalid' as const };
-  const current = stageInlineReview(content, suggestion, targetId);
+  const current = stageInlineReview(content, suggestion, targetId, cursor, generation);
   if (!current) return { status: 'invalid' as const };
+  const chosen = decisionGroup(current, hunkId);
+  if (!chosen.length) return { status: 'invalid' as const };
   const relocated = current.hunks.some((hunk, index) => {
     const previous = suggestion.hunks[index];
     return (
@@ -137,20 +158,56 @@ export function reviewInlineAcceptance(
       !preview ||
       !original ||
       preview.length !== original.length ||
-      preview.some((join, index) => {
-        const old = original[index];
-        return (
-          join.id !== old.id ||
-          join.before !== old.before ||
-          join.after !== old.after ||
-          join.replacement !== old.replacement
-        );
-      })
+      preview.some((join, index) => !sameJoin(join, original[index]))
     )
       return { status: 'changed' as const, suggestion: current };
     // Only the explicit acknowledgement beside this exact preview can override a warning.
-    if (preview.some((join) => join.warnings.length) && acknowledged !== suggestion)
+    const ids = new Set(chosen.map((h) => h.id));
+    if (
+      preview.some(
+        (join) =>
+          ids.has(join.id) &&
+          (hunkId === undefined ? join : (join.individual ?? join)).warnings.length,
+      ) &&
+      acknowledged !== suggestion
+    )
       return { status: 'warning' as const };
   }
-  return { status: 'accepted' as const, content: applyInlineSuggestionReview(content, current) };
+  const next = applyInlineSuggestionReview(content, subset(current, chosen));
+  const pending = remainingProposal(current, chosen, true);
+  if (!pending) return { status: 'accepted' as const, content: next };
+  const remaining = stageInlineReview(next, pending, targetId);
+  if (!remaining) return { status: 'invalid' as const };
+  return { status: 'accepted' as const, content: next, remaining };
+}
+
+/** Rejection never changes the manuscript. Restage any surviving edits against
+ * the current text, without requiring the rejected target to remain present. */
+export function reviewInlineRejection(
+  content: string,
+  suggestion: InlineSuggestionReviewSuggestion,
+  targetId: string,
+  hunkId?: string,
+) {
+  if (!targetId || targetId !== suggestion.targetId) return { status: 'invalid' as const };
+  const chosen = decisionGroup(suggestion, hunkId);
+  if (!chosen.length) return { status: 'invalid' as const };
+  if (hunkId !== undefined && suggestion.hunks.length > 1) {
+    // The editor can independently redraw relocated hunks before the shell gets
+    // this click. Never let an old group action decide a newly independent edit.
+    const current = stageInlineReview(content, suggestion, targetId);
+    if (current) {
+      const group = decisionGroup(current, hunkId);
+      if (
+        group.length !== chosen.length ||
+        group.some((item, index) => item.id !== chosen[index].id)
+      ) {
+        return { status: 'changed' as const, suggestion: current };
+      }
+    }
+  }
+  const pending = remainingProposal(suggestion, chosen, false);
+  if (!pending) return { status: 'rejected' as const, remaining: null };
+  const remaining = stageInlineReview(content, pending, targetId);
+  return remaining ? { status: 'rejected' as const, remaining } : { status: 'invalid' as const };
 }

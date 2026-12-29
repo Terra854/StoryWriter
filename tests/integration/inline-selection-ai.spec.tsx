@@ -308,6 +308,18 @@ it('keeps selected text attached to assistant Ask mode without filling the compo
       documentContent="The bell rang quickly, then stopped."
       modelProfiles={modelProfiles}
       activeModelProfileId="profile-local"
+      activeDocumentTabId="chapter-1"
+      openDocumentTabs={[
+        {
+          id: 'chapter-1',
+          kind: 'manuscript',
+          storyId: 'story-main',
+          documentId: 'chapter-1',
+          title: 'Chapter 1',
+          content: 'The bell rang quickly, then stopped.',
+          generation: 3,
+        },
+      ]}
       onAskAssistant={onAskAssistant}
     />,
   );
@@ -336,8 +348,16 @@ it('keeps selected text attached to assistant Ask mode without filling the compo
 
   await waitFor(() => expect(onAskAssistant).toHaveBeenCalledTimes(1));
   const assistantInput = onAskAssistant.mock.calls[0][0];
-  expect(assistantInput.question).toContain('rang quickly');
-  expect(assistantInput.question).toContain('What should I know about this?');
+  // Keep the passage separate so the question cannot silently widen the approved excerpt.
+  expect(assistantInput.question).toBe('What should I know about this?');
+  expect(assistantInput.selectionAttachment).toMatchObject({
+    start: 9,
+    end: 21,
+    text: 'rang quickly',
+    scope: 'selection',
+    generation: 3,
+  });
+  expect(assistantInput.conversationTurns).toEqual([]);
   expect(screen.getByText('What should I know about this?')).toBeInTheDocument();
   expect(screen.queryByText(/Answer about this selected passage/)).not.toBeInTheDocument();
   expect(screen.queryByText('Ask mode enabled')).not.toBeInTheDocument();

@@ -21,6 +21,8 @@ pub mod ai_harness_model_connection_profiles;
 pub mod ai_harness_response_recovery;
 /// Groups ai harness selection edit backend code under the Mod module.
 pub mod ai_harness_selection_edit;
+/// Approval-gated insertion at a manuscript cursor.
+pub mod ai_harness_continue;
 /// Groups ai harness structured responses backend code under the Mod module.
 pub mod ai_harness_structured_responses;
 /// Groups app shell command palette backend code under the Mod module.
@@ -101,6 +103,8 @@ pub mod progress_events;
 pub mod project;
 /// Verified local backups and independent restoration.
 pub mod project_backup;
+/// Author-managed local writing guidance.
+pub mod writing_guides;
 /// Device-private receipts for interrupted multi-document saves.
 pub mod save_batch;
 /// Groups project store continue recent work backend code under the Mod module.

@@ -53,17 +53,28 @@ import { AiOperationSession, AiOperationStopped, AiPreviewCancelled } from '../f
 import { AiOperationReview } from '../features/ai/context-selection-transparency';
 import { assistantAskSelectionExtension } from '../features/ai/assistant-ask-selection.extension';
 import {
+  askSelectionCurrent,
+  askSelectionHighlight,
+  captureAskSelection,
+} from '../features/ai/assistant-ask-selection';
+import {
   assistantErrorMessage,
   assistantConversationKey,
   assistantConversationTurnsForRequest,
   buildAssistantContextCandidates,
 } from '../features/ai/assistant-chat.store';
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
+import { WritingBrief } from '../features/ai/writing-brief';
+import { WritingGuidePicker } from '../features/ai/writing-guides';
+import { CraftReview } from '../features/editorial/craft-review';
+import { bindCursorInsertion } from '../features/ai/inline-suggestion-review.store';
 import { inlineSuggestionReviewExtension } from '../features/ai/inline-suggestion-review.extension';
 import { ReplacementReview } from '../features/ai/replacement-review';
 import { joinedReview } from '../features/ai/replacement-joins';
+import { insertionCursor } from '../features/ai/inline-suggestion-review.cursor';
 import {
   reviewInlineAcceptance,
+  reviewInlineRejection,
   reviseInlineProposal,
   stageInlineReview,
   resolveInlineSuggestionReview,
@@ -92,7 +103,6 @@ import { validOrder } from '../features/world/chronology';
 import { responseEvidence } from '../features/search/story-memory.types';
 import { ProjectSearchPanel } from '../features/search/project-search';
 import {
-  buildAskAssistantQuestionFromSelection,
   defaultSelectionInstruction,
   sourceSelectionRange,
   selectionHasText,
@@ -2062,7 +2072,7 @@ function Editor({
           </div>
           <div className="ai-staged-edit-actions">
             <button type="button" onClick={() => onRejectInlineSuggestion?.(inlineSuggestion.id)}>
-              Reject
+              {inlineSuggestion.hunks.length > 1 ? 'Reject all' : 'Reject'}
             </button>
             {!joinWarning && (
               <button type="button" className="primary" onClick={() => onAcceptInlineSuggestion?.(inlineSuggestion.id)}>
@@ -2076,14 +2086,18 @@ function Editor({
         <ReplacementReview
           suggestion={inlineSuggestion}
           onRevise={onReviseInlineSuggestion}
-          onConfirm={() => onAcceptInlineSuggestion?.(inlineSuggestion.id, undefined, inlineSuggestion)}
+          onConfirm={(hunkId) => onAcceptInlineSuggestion?.(inlineSuggestion.id, hunkId, inlineSuggestion)}
         />
       )}
       {assistantAskSelection && activeDocument && (
         <div className="ai-ask-mode-bar" role="status" aria-live="polite">
           <div>
-            <span>Ask mode enabled</span>
-            <small>Selected passage is attached to your next Assistant question.</small>
+            <span>{assistantAskSelection.invalidated ? 'Passage changed' : 'Ask mode enabled'}</span>
+            <small>
+              {assistantAskSelection.invalidated
+                ? 'Select a passage again or exit Ask mode before sending.'
+                : 'Selection only · Review the passage and choose any extra context before sending.'}
+            </small>
           </div>
           <button
             type="button"
@@ -2115,7 +2129,7 @@ function Editor({
         inlineSuggestion={inlineSuggestion}
         onAcceptInlineSuggestion={onAcceptInlineSuggestion}
         onRejectInlineSuggestion={onRejectInlineSuggestion}
-        assistantAskSelection={assistantAskSelection}
+        assistantAskSelection={assistantAskSelection?.invalidated ? null : assistantAskSelection}
         continuityWarnings={continuityWarnings}
         selectedContinuityIssueId={selectedContinuityIssueId}
         onSelectContinuityIssue={onSelectContinuityIssue}
@@ -4199,6 +4213,8 @@ const MENUS = [
     label: 'AI',
     items: [
       { label: 'Ask assistant...', icon: 'sparkles', action: 'aiAsk' },
+      { label: 'Review story craft…', action: 'craftReview', icon: 'feather' },
+      { label: 'Custom revision…', action: 'aiCustom', icon: 'sparkles' },
       {
         label: 'Continue from cursor',
         shortcut: shortcutLabel('aiContinue'),
@@ -5527,6 +5543,8 @@ function RevisionsMode() {
 // ----- app.jsx -----
 function selectionAiTaskLabel(workflow) {
   switch (workflow) {
+    case 'continue':
+      return 'Continue from cursor';
     case 'rewrite':
       return 'Rewrite selected text';
     case 'expand':
@@ -5750,6 +5768,9 @@ export function StoryWriterWorkspace({
   const entityPeekRequestRef = useRef(0);
   const [editorExternalValueRevision, setEditorExternalValueRevision] = useState(0);
   const [assistantDraftQuestion, setAssistantDraftQuestion] = useState({ text: '', revision: 0 });
+  const [writingTarget, setWritingTarget] = useState(null);
+  const [guideChoice, setGuideChoice] = useState(null);
+  const [craftQuestion, setCraftQuestion] = useState(null);
   const [assistantComposerFocusRevision, setAssistantComposerFocusRevision] = useState(0);
   const [assistantAskSelection, setAssistantAskSelection] = useState(null);
   // Hiding a suggestion belongs to this exact draft and never changes send authorization.
@@ -5790,11 +5811,15 @@ export function StoryWriterWorkspace({
     setInlineSuggestion(null);
   };
 
-  const stageInlineSuggestion = (suggestion, message, icon) => {
+  const stageInlineSuggestion = (suggestion, message, icon, source = documentContentRef.current) => {
     if (!reviewTargetId || reviewTargetId !== reviewTargetRef.current) return;
-    const bound = stageInlineReview(documentContentRef.current, suggestion, reviewTargetId);
+    const insert = suggestion.workflow === 'continue';
+    const cursor = insert ? insertionCursor(activeManuscriptEditorView(), source) : null;
+    const generation = writingGeneration.current;
+    const bound = stageInlineReview(source, suggestion, reviewTargetId, cursor, generation);
     if (!bound) {
-      toast('The draft changed. Review the source before trying again.', 'info');
+      toast(insert ? 'The cursor or draft changed. Request a new continuation.' :
+        'The draft changed. Review the source before trying again.', 'info');
       return;
     }
     const token = inlineSuggestionStageTokenRef.current + 1;
@@ -5806,12 +5831,18 @@ export function StoryWriterWorkspace({
     // Continuity fixes from stacking decorations.
     const applySuggestion = () => {
       if (inlineSuggestionStageTokenRef.current !== token || reviewTargetId !== reviewTargetRef.current) return;
+      if (insert && (documentContentRef.current !== source || generation !== writingGeneration.current ||
+          insertionCursor(activeManuscriptEditorView(), source) !== cursor)) {
+        toast('The cursor or draft changed. Request a new continuation.', 'info');
+        return;
+      }
       setInlineSuggestion(bound);
       const firstHunk = bound.hunks?.[0];
       const scrollPosition = Number.isFinite(firstHunk?.rangeStart)
         ? firstHunk.rangeStart
         : suggestion?.rangeStart;
-      if (Number.isFinite(scrollPosition)) {
+      // The continuation is already at the caret. Leave the editor selection alone.
+      if (!insert && Number.isFinite(scrollPosition)) {
         setEditorScrollTarget((current) => ({
           position: editorOffset(documentContentRef.current, scrollPosition),
           revision: (current?.revision || 0) + 1,
@@ -5855,6 +5886,8 @@ export function StoryWriterWorkspace({
     clearInlineSuggestion();
     setEditorExternalValueRevision(0);
     setAssistantDraftQuestion({ text: '', revision: 0 });
+    setWritingTarget(null);
+    setGuideChoice(null);
     setAssistantAskSelection(null);
     setSelectionAiState({ action: null, error: null });
     setEntityPeek((current) => ({ ...current, open: false }));
@@ -6254,7 +6287,31 @@ export function StoryWriterWorkspace({
   const nativeProgress = React.useSyncExternalStore(aiSession.subscribe, aiSession.progressSnapshot);
   const activeOperation = nativeProgress.get(activeAssistantConversationKey);
   useEffect(() => () => aiSession.dispose(), [aiSession]);
-  useEffect(() => aiSession.reconcile(openDocumentTabs), [aiSession, openDocumentTabs]);
+  const askProjectId = project?.id ?? workspace?.project_id;
+  const askSelectionValid = assistantAskSelection &&
+    askSelectionCurrent(assistantAskSelection, askProjectId, activeOpenDocumentTab) &&
+    activeOpenDocumentTab?.content === (documentContent ?? activeDocument?.content ?? '');
+  const activeAssistantAskSelection =
+    assistantAskSelection &&
+    assistantAskSelection.storyId === activeDocument?.story_id &&
+    assistantAskSelection.documentId === activeDocument?.document_id
+      ? askSelectionValid ? assistantAskSelection : { ...assistantAskSelection, invalidated: true }
+      : null;
+  // Keep a stale marker until the author explicitly detaches or reselects. Otherwise an old
+  // question could silently become an ordinary full-chapter request after an edit or tab switch.
+  React.useLayoutEffect(() => {
+    aiSession.reconcile(openDocumentTabs, activeDocumentTabId);
+    if (assistantAskSelection && !askSelectionValid && !assistantAskSelection.invalidated)
+      setAssistantAskSelection({ ...assistantAskSelection, invalidated: true, text: '' });
+  }, [aiSession, openDocumentTabs, activeDocumentTabId, assistantAskSelection, askSelectionValid]);
+  const currentAskSnapshot = useRef(null);
+  currentAskSnapshot.current = askSelectionValid ? activeAssistantAskSelection : null;
+  const askHighlight = useMemo(
+    () => activeAssistantAskSelection && askSelectionValid
+      ? askSelectionHighlight(activeAssistantAskSelection, activeOpenDocumentTab.content)
+      : activeAssistantAskSelection,
+    [activeAssistantAskSelection, askSelectionValid, activeOpenDocumentTab?.content],
+  );
   const aiApproval = (profileId = null) => aiSession.bind(
     activeAssistantConversationKey,
     profileId || assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId,
@@ -6475,6 +6532,14 @@ export function StoryWriterWorkspace({
           sceneCount: activeDocument.scene_count || 0,
         },
       };
+      if (activeAssistantAskSelection) {
+        if (activeAssistantAskSelection.invalidated) {
+          toast('Select the passage again or exit Ask mode before sending.', 'info');
+          throw new AiPreviewCancelled();
+        }
+        assistantInput.selectionAttachment = activeAssistantAskSelection;
+        assistantInput.conversationTurns = [];
+      }
       if (pinnedDocumentContextDocuments.length > 0) {
         assistantInput.contextDocuments = pinnedDocumentContextDocuments;
       }
@@ -6484,6 +6549,7 @@ export function StoryWriterWorkspace({
       activeDocument,
       activeDocumentTitle,
       assistantSessionForActiveDocument.modelProfileId,
+      activeAssistantAskSelection,
       defaultAssistantModelProfileId,
       documentContent,
       pinnedDocumentContextDocuments,
@@ -7211,14 +7277,40 @@ export function StoryWriterWorkspace({
       ? sourceSelectionRange(editorSelection, documentContent ?? activeDocument?.content ?? '')
       : null;
 
-  const selectionEditInput = (workflow) => {
-    if (!activeDocument || !activeSelectionRange) return null;
+  // Capture the cursor from CodeMirror before a dialog can take focus. Its LF positions
+  // must never be used as offsets in a raw CRLF manuscript.
+  const writingGeneration = useRef(null);
+  writingGeneration.current = activeOpenDocumentTab?.generation;
+  const captureWritingTarget = (continuing) => {
+    if (!activeDocumentIsManuscript || !reviewTargetId) {
+      toast('Open a manuscript chapter to use writing tools.', 'info');
+      return;
+    }
+    const source = documentContentRef.current;
+    const offset = continuing ? insertionCursor(activeManuscriptEditorView(), source) : 0;
+    if (offset === null) {
+      toast('Place the cursor where new prose should begin, without selecting text.', 'info');
+      return;
+    }
+    if (!continuing && !activeSelectionRange) {
+      toast('Select text for a custom revision.', 'info');
+      return;
+    }
+    setWritingTarget({
+      owner: reviewTargetId, generation: writingGeneration.current, source, continuing,
+      range: continuing ? {start: offset, end: offset, text: ''} : activeSelectionRange,
+    });
+  };
+  const selectionEditInput = (workflow, range, directions) => {
+    if (!activeDocument || !range) return null;
     return {
       storyId: activeDocument.story_id,
       documentId: activeDocument.document_id,
       workflow,
-      instruction: defaultSelectionInstruction(workflow),
-      selection: activeSelectionRange,
+      instruction: directions?.instruction ?? defaultSelectionInstruction(workflow),
+      maxWords: directions?.maxWords,
+      includeFollowing: directions?.includeFollowing,
+      selection: range,
       loadedDocument: {
         storyId: activeDocument.story_id,
         documentId: activeDocument.document_id,
@@ -7231,13 +7323,6 @@ export function StoryWriterWorkspace({
     };
   };
 
-  const activeAssistantAskSelection =
-    assistantAskSelection &&
-    activeDocument &&
-    assistantAskSelection.storyId === activeDocument.story_id &&
-    assistantAskSelection.documentId === activeDocument.document_id
-      ? assistantAskSelection
-      : null;
   const selectionAiProgressEvents =
     selectionAiState.action && activeDocument
       ? [
@@ -7250,7 +7335,7 @@ export function StoryWriterWorkspace({
             task: selectionAiState.action,
             label: selectionAiTaskLabel(selectionAiState.action),
             status: 'running',
-            detail: 'Generating an inline diff for the selected text.',
+            detail: selectionAiState.action === 'continue' ? 'Drafting an insertion for review.' : 'Generating an inline diff for the selected text.',
             pass_number: 1,
             attempt: null,
             task_elapsed_seconds: 0,
@@ -7260,36 +7345,60 @@ export function StoryWriterWorkspace({
         ]
       : [];
 
-  const questionWithAskSelectionContext = React.useCallback(
-    (question) => {
-      if (!activeAssistantAskSelection || !activeDocument) return question;
-      return buildAskAssistantQuestionFromSelection(
-        activeDocumentTitle || activeDocument.title || 'Current document',
-        activeAssistantAskSelection.text,
-        question,
-      );
-    },
-    [activeAssistantAskSelection, activeDocument, activeDocumentTitle],
-  );
-
-  const askAssistantAboutSelection = () => {
-    if (!activeDocument || !activeSelectionRange) {
+  // Toolbar and craft observations use exactly the same owner and raw-range checks.
+  const attachAssistantSelection = (range) => {
+    const attachment = captureAskSelection(askProjectId, activeOpenDocumentTab, range);
+    if (!attachment || attachment.storyId !== activeDocument?.story_id ||
+        attachment.documentId !== activeDocument?.document_id ||
+        activeOpenDocumentTab.content !== (documentContent ?? activeDocument?.content ?? '')) {
       toast('Select text before asking the assistant about it.', 'info');
+      return false;
+    }
+    revealAssistantPanel();
+    setAssistantAskSelection(attachment);
+    setAssistantComposerFocusRevision((revision) => revision + 1);
+    return true;
+  };
+  const askAssistantAboutSelection = () => attachAssistantSelection(activeSelectionRange);
+
+  // Craft review can jump across chapters. Never copy the old quote into the
+  // question. Navigation first resolves a single current passage in its owner.
+  const askAboutCraft = async (question, anchor) => {
+    if (await openCitation(anchor)) setCraftQuestion({question, anchor});
+  };
+  useEffect(() => {
+    if (!craftQuestion) return;
+    const {question, anchor} = craftQuestion;
+    setCraftQuestion(null);
+    if (!focusAnchor || focusAnchor.quote !== anchor.quote ||
+        focusAnchor.version !== anchor.version || focusAnchor.field !== anchor.field ||
+        focusAnchor.start !== anchor.start || focusAnchor.end !== anchor.end ||
+        focusAnchor.source.project_id !== anchor.source.project_id ||
+        focusAnchor.source.document_id !== anchor.source.document_id ||
+        focusAnchor.source.story_id !== anchor.source.story_id ||
+        !attachAssistantSelection({ start:focusAnchor.start, end:focusAnchor.end, text:focusAnchor.quote })) {
+      toast('The observation changed. Review the passage again.', 'info');
       return;
     }
+    setGuideChoice(null);
+    setAssistantDraftQuestion((prior) => ({ text: question, revision: prior.revision + 1 }));
+  }, [craftQuestion, focusAnchor]);
 
-    revealAssistantPanel();
-    setAssistantAskSelection({
-      ...activeSelectionRange,
-      storyId: activeDocument.story_id,
-      documentId: activeDocument.document_id,
-    });
-    setAssistantComposerFocusRevision((revision) => revision + 1);
-  };
-
-  const runSelectionEdit = async (workflow) => {
-    const input = selectionEditInput(workflow);
-    if (!input || !activeSelectionRange) {
+  const runSelectionEdit = async (workflow, target = null, directions = null) => {
+    const range = target?.range ?? activeSelectionRange;
+    const input = selectionEditInput(workflow, range, directions);
+    const current = () => {
+      if (!target) return true;
+      if (target.owner !== reviewTargetRef.current || target.generation !== writingGeneration.current ||
+          target.source !== documentContentRef.current) return false;
+      if (!target.continuing) return true;
+      return insertionCursor(activeManuscriptEditorView(), target.source) === range.start;
+    };
+    if (!current()) {
+      toast('The draft or cursor changed. Review your writing target again.', 'info');
+      return;
+    }
+    if (!input || !range) {
       toast('Select text before asking AI to revise it.', 'info');
       return;
     }
@@ -7302,7 +7411,10 @@ export function StoryWriterWorkspace({
     revealAssistantPanel();
     setSelectionAiState({ action: workflow, error: null, startedAtMs: Date.now() });
     try {
-      const response = await onRunSelectionEdit({...input, aiOperation: aiApproval()});
+      const response = await onRunSelectionEdit({...input, aiOperation: {
+        ...aiApproval(), writingGuides: directions?.writingGuides, excerpt: directions?.excerpt,
+        stillCurrent: current,
+      }});
       if (!response) {
         setSelectionAiState({ action: null, error: null, startedAtMs: null });
         return;
@@ -7310,8 +7422,13 @@ export function StoryWriterWorkspace({
       if (response.parsed_response?.status !== 'success') {
         throw new Error('Selection response incomplete. No changes were staged.');
       }
+      if (!current()) throw new Error('The writing target changed. No edit was staged.');
+      const proposal = workflow === 'continue'
+        ? bindCursorInsertion(response.suggestion, target.source, range.start, reviewTargetId, target.generation)
+        : suggestionFromResponse(response, range, workflow);
+      if (!proposal) throw new Error('Could not verify this continuation at the reviewed cursor.');
       const suggestion = {
-        ...suggestionFromResponse(response, activeSelectionRange, workflow),
+        ...proposal,
         targetId: reviewTargetId,
         editEvidence: bindEditEvidence(response.parsed_response.metadata, aiSession.interpretationSnapshot().get(sessionKey)),
       };
@@ -7343,7 +7460,7 @@ export function StoryWriterWorkspace({
     if (revised) stageInlineSuggestion(revised, 'Review the revised proposal before accepting.', 'info');
   };
 
-  const acceptInlineSuggestion = async (suggestionId, _hunkId, acknowledged) => {
+  const acceptInlineSuggestion = async (suggestionId, hunkId, acknowledged) => {
     if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
     if (inlineSuggestion.editEvidence) {
       const token = inlineSuggestionStageTokenRef.current;
@@ -7362,13 +7479,15 @@ export function StoryWriterWorkspace({
       if (!(await requireFreshIssues(inlineSuggestion.auditIssues)) ||
           token !== inlineSuggestionStageTokenRef.current) return;
     }
-    const review = reviewInlineAcceptance(documentContentRef.current, inlineSuggestion, reviewTargetRef.current, acknowledged);
+    const cursor = inlineSuggestion.workflow === 'continue'
+      ? insertionCursor(activeManuscriptEditorView(), documentContentRef.current) : null;
+    const review = reviewInlineAcceptance(documentContentRef.current, inlineSuggestion, reviewTargetRef.current, acknowledged, hunkId, cursor, writingGeneration.current);
     if (review.status === 'changed') {
       stageInlineSuggestion(review.suggestion, 'The surrounding text changed. Check the new preview and accept again.', 'info');
       return;
     }
     if (review.status === 'warning') {
-      toast('Check the highlighted text above the manuscript. Preview a correction or accept all as shown.', 'info');
+      toast('Check the highlighted text above the manuscript. Revise the change or confirm the wording shown.', 'info');
       return;
     }
     if (review.status === 'relocated') {
@@ -7376,6 +7495,15 @@ export function StoryWriterWorkspace({
       return;
     }
     if (review.status === 'invalid') {
+      if (inlineSuggestion.workflow === 'continue') {
+        clearInlineSuggestion();
+        toast('The cursor or draft changed. Request a new continuation.', 'info');
+        return;
+      }
+      if (hunkId !== undefined && inlineSuggestion.hunks.length > 1) {
+        toast('A pending passage changed. Review the draft or reject the stale proposal.', 'info');
+        return;
+      }
       clearInlineSuggestion();
       toast(
         inlineSuggestion.workflow === 'revision_history'
@@ -7398,6 +7526,13 @@ export function StoryWriterWorkspace({
             revisionSummary: inlineSuggestion.title || 'Accepted AI edit',
           },
     );
+    // React has not yet published the changed draft to documentContentRef. Bind the
+    // remaining ranges against this exact accepted text, including its raw line endings.
+    if (review.remaining) {
+      stageInlineSuggestion(review.remaining, 'Change accepted. Review the remaining changes.', 'check', review.content);
+      activeManuscriptEditorView()?.focus();
+      return;
+    }
     clearInlineSuggestion();
     activeManuscriptEditorView()?.focus();
     toast(
@@ -7406,8 +7541,22 @@ export function StoryWriterWorkspace({
     );
   };
 
-  const rejectInlineSuggestion = (suggestionId) => {
+  const rejectInlineSuggestion = (suggestionId, hunkId) => {
     if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
+    const review = reviewInlineRejection(documentContentRef.current, inlineSuggestion, reviewTargetRef.current, hunkId);
+    if (review.status === 'changed') {
+      stageInlineSuggestion(review.suggestion, 'The grouping changed. Review the new choices before rejecting.', 'info');
+      return;
+    }
+    if (review.status === 'invalid') {
+      toast('The draft changed. Review the remaining passages or reject all changes.', 'info');
+      return;
+    }
+    if (review.remaining) {
+      stageInlineSuggestion(review.remaining, 'Change rejected. Review the remaining changes.', 'info');
+      activeManuscriptEditorView()?.focus();
+      return;
+    }
     clearInlineSuggestion();
     activeManuscriptEditorView()?.focus();
     toast('Rejected staged edit', 'x');
@@ -8050,7 +8199,14 @@ export function StoryWriterWorkspace({
         revealAssistantPanel();
         break;
       case 'aiContinue':
-        toast('Continue writing is planned for a later selection workflow.', 'sparkles');
+        captureWritingTarget(true);
+        break;
+      case 'aiCustom':
+        captureWritingTarget(false);
+        break;
+      case 'craftReview':
+        if (activeDocumentIsManuscript) changeActivity('craft');
+        else toast('Open a chapter to review story craft.', 'info');
         break;
       case 'aiRewrite':
         runSelectionEdit('rewrite');
@@ -8297,6 +8453,16 @@ export function StoryWriterWorkspace({
               onStale:()=>toast('The scene changed. Refresh the story outline and choose it again.','info')
             }}));
           }}/>}
+        {sidebarVisible && activity === 'craft' && isRealProject && (
+          activeDocumentIsManuscript ? (
+            <CraftReview key={JSON.stringify([workspace.project_id, workspace.resolved_root, activeDocument.story_id])}
+              workspace={workspace} storyId={activeDocument.story_id} documentId={activeDocument.document_id}
+              loadedDocuments={loadedSearchDocuments} onOpen={openCitation} onAsk={askAboutCraft}
+              onClose={() => setActivity('files')} />
+          ) : (
+            <aside className="sidebar mode-aside"><button onClick={() => setActivity('files')}>Open a chapter in Files</button></aside>
+          )
+        )}
         {sidebarVisible && activity === 'files' && (
           <Sidebar
             activeFileId={renderedActiveTabId}
@@ -8454,7 +8620,7 @@ export function StoryWriterWorkspace({
           onAcceptInlineSuggestion={acceptInlineSuggestion}
           onRejectInlineSuggestion={rejectInlineSuggestion}
           onReviseInlineSuggestion={reviseInlineSuggestion}
-          assistantAskSelection={activeAssistantAskSelection}
+          assistantAskSelection={askHighlight}
           onCancelAssistantAskSelection={() => setAssistantAskSelection(null)}
           continuityWarnings={inlineContinuityWarnings}
           selectedContinuityIssueId={selectedContinuityIssueId}
@@ -8482,7 +8648,7 @@ export function StoryWriterWorkspace({
         )}
         <InlineSelectionToolbar
           selection={
-            activeDocument && !inlineSuggestion && !activeAssistantAskSelection
+            activeDocument && !inlineSuggestion && (!activeAssistantAskSelection || activeAssistantAskSelection.invalidated)
               ? editorSelection
               : null
           }
@@ -8491,11 +8657,23 @@ export function StoryWriterWorkspace({
           onRewrite={() => runSelectionEdit('rewrite')}
           onExpand={() => runSelectionEdit('expand')}
           onCondense={() => runSelectionEdit('condense')}
+          onCustomize={() => captureWritingTarget(false)}
         />
         {contextVisible &&
           (isRealProject ? (
             rightPanelMode === 'assistant' ? (
               <AssistantChatView
+                selectionAttached={!!activeAssistantAskSelection}
+                creativeTools={!activeAssistantAskSelection && workspace && activeDocumentIsManuscript ? (
+                  <>
+                    <div className="writing-tools">
+                      <button type="button" onClick={() => captureWritingTarget(true)}>Continue from cursor</button>
+                      <button type="button" onClick={() => changeActivity('craft')}>Review story craft</button>
+                    </div>
+                    <WritingGuidePicker key={reviewTargetId} workspace={workspace} tabs={openDocumentTabs}
+                      selection={guideChoice} onChange={setGuideChoice} />
+                  </>
+                ) : null}
                 key={activeAssistantConversationKey || 'assistant'}
                 onOpenCitation={openCitation}
                 activeDocument={activeDocument}
@@ -8530,35 +8708,51 @@ export function StoryWriterWorkspace({
                 onStopRequest={() => stopAssistantRequestForKey(activeAssistantConversationKey)}
                 onRetryOperation={(retry) => {
                   if (retry?.kind === 'selection_edit' && retry.workflow) {
-                    void runSelectionEdit(retry.workflow);
+                    if (retry.workflow === 'continue') captureWritingTarget(true);
+                    else void runSelectionEdit(retry.workflow);
                   }
                 }}
                 onStagedEditProposal={stageAssistantChatEdit}
-                onAsk={async (question, priorMessages = [], modelProfileId = null) => {
+                onAsk={async (question, priorMessages = [], modelProfileId = null, creative = undefined) => {
                   const sessionKey = activeAssistantConversationKey;
                   if (!activeDocument) {
                     toast('Open a document before asking the assistant.', 'info');
                     return null;
                   }
-                  const assistantSamplingMode = activeAssistantAskSelection
+                  const assistantSamplingMode = activeAssistantAskSelection || creative?.action === 'revise'
                     ? 'editing'
                     : 'drafting';
                   const assistantInput = buildAssistantInputForQuestion(
-                    questionWithAskSelectionContext(question),
+                    question,
                     priorMessages,
                     assistantSamplingMode,
                   );
                   if (assistantInput && modelProfileId) {
                     assistantInput.modelProfileId = modelProfileId;
                   }
+                  if (!assistantInput) return null;
+                  assistantInput.creative = activeAssistantAskSelection
+                    ? {action:'ask', focus:'general'} : creative;
                   if (!onAskAssistant) {
                     toast('Assistant is not available.', 'info');
                     return null;
                   }
                   const requestId = beginAssistantRequestForKey(sessionKey);
                   try {
-                    const response = await onAskAssistant({...assistantInput, aiOperation: aiApproval(modelProfileId)});
-                    if (activeAssistantAskSelection && sessionKey === activeAssistantConversationKeyRef.current) {
+                    const writingGuides = activeAssistantAskSelection ? undefined : guideChoice;
+                    setGuideChoice(null);
+                    const response = await onAskAssistant({
+                      ...assistantInput,
+                      aiOperation: {
+                        ...aiApproval(modelProfileId),
+                        writingGuides: activeAssistantAskSelection ? undefined : writingGuides,
+                        stillCurrent: activeAssistantAskSelection
+                          ? () => currentAskSnapshot.current === activeAssistantAskSelection
+                          : undefined,
+                      },
+                    });
+                    if (activeAssistantAskSelection && currentAskSnapshot.current === activeAssistantAskSelection &&
+                        sessionKey === activeAssistantConversationKeyRef.current && response) {
                       setAssistantAskSelection(null);
                       setEditorSelection(null);
                     }
@@ -8796,6 +8990,19 @@ export function StoryWriterWorkspace({
         }}
         onConfirm={confirmDeleteWorldEntry}
       />
+      {writingTarget && workspace && writingTarget.owner === reviewTargetId && (
+        <WritingBrief selected={writingTarget.range.text} location={activeDocumentTitle || activeDocument?.title}
+          guides={(value, change) => (
+            <WritingGuidePicker workspace={workspace} tabs={openDocumentTabs}
+              selection={value ?? null} onChange={(choice) => change(choice ?? undefined)} />
+          )}
+          onCancel={() => setWritingTarget(null)}
+          onReview={(directions) => {
+            setWritingTarget(null);
+            void runSelectionEdit(directions.workflow, writingTarget, directions);
+          }}
+        />
+      )}
       <AiOperationReview session={aiSession} viewpoints={workspace?.world_entries} onOpenCitation={openCitation} />
       {activeOperation && (!contextVisible || rightPanelMode !== 'assistant') && (
         <div className="ai-operation-stop">

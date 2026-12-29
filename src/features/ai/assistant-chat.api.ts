@@ -16,6 +16,7 @@ export function askAssistantChat(
   projectPath: string,
   input: AssistantChatInput,
 ): Promise<AssistantChatResponse> {
+  const attachment = input.selectionAttachment;
   return invokeReviewed<AssistantChatResponse>(
     input.aiOperation,
     'chat',
@@ -25,10 +26,28 @@ export function askAssistantChat(
         project_path: projectPath,
         story_id: input.storyId,
         document_id: input.documentId,
+        ...(attachment && {
+          selection_attachment: {
+            project_id: attachment.projectId,
+            story_id: attachment.storyId,
+            document_id: attachment.documentId,
+            generation: attachment.generation,
+            start: attachment.start,
+            end: attachment.end,
+            text: attachment.text,
+            scope: attachment.scope,
+          },
+        }),
         question: input.question,
+        ...(input.creative && {
+          creative: attachment ? { action: 'ask', focus: 'general' } : input.creative,
+        }),
         model_profile_id: input.modelProfileId ?? null,
         sampling_mode: input.samplingMode ?? null,
-        conversation_turns: (input.conversationTurns ?? []).map((turn) => ({
+        conversation_turns: (attachment || input.creative?.reuse
+          ? []
+          : (input.conversationTurns ?? [])
+        ).map((turn) => ({
           role: turn.role,
           text: turn.text,
         })),
@@ -44,14 +63,16 @@ export function askAssistantChat(
               scene_count: input.loadedDocument.sceneCount,
             }
           : null,
-        loaded_context_documents: (input.loadedContextDocuments ?? []).map((document) => ({
-          story_id: document.storyId,
-          document_id: document.documentId,
-          title: document.title,
-          content: document.content,
-          word_count: document.wordCount,
-          scene_count: document.sceneCount,
-        })),
+        loaded_context_documents: (attachment ? [] : (input.loadedContextDocuments ?? [])).map(
+          (document) => ({
+            story_id: document.storyId,
+            document_id: document.documentId,
+            title: document.title,
+            content: document.content,
+            word_count: document.wordCount,
+            scene_count: document.sceneCount,
+          }),
+        ),
         context_documents: (input.contextDocuments ?? []).map((document) => ({
           story_id: document.storyId,
           document_id: document.documentId,

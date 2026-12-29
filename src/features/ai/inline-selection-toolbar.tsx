@@ -15,6 +15,7 @@ interface InlineSelectionToolbarProps {
   onRewrite: () => void;
   onExpand: () => void;
   onCondense: () => void;
+  onCustomize?: () => void;
 }
 
 /**
@@ -27,19 +28,22 @@ export function InlineSelectionToolbar({
   onRewrite,
   onExpand,
   onCondense,
+  onCustomize,
 }: InlineSelectionToolbarProps) {
   if (!selection?.selectionRect || selection.selectedText.trim().length === 0) return null;
 
   const rect = selection.selectionRect;
   const viewportWidth = typeof window === 'undefined' ? 1024 : window.innerWidth;
-  const left = Math.min(Math.max(rect.left + rect.width / 2, 16), viewportWidth - 16);
+  // Reserve space for the full row, including the custom action at the right edge.
+  const inset = Math.min(viewportWidth / 2, 210);
+  const left = Math.min(Math.max(rect.left + rect.width / 2, inset), viewportWidth - inset);
   const top = Math.max(8, rect.top - 48);
   const disabled = !!processingAction;
 
   return (
     <div
       className="inline-selection-toolbar"
-      style={{ left, top }}
+      style={{ left, top, maxWidth: 'calc(100vw - 24px)', overflowX: 'auto' }}
       onMouseDown={(event) => event.preventDefault()}
       role="toolbar"
       aria-label="Selected text AI actions"
@@ -57,6 +61,11 @@ export function InlineSelectionToolbar({
       <button type="button" onClick={onCondense} disabled={disabled}>
         {processingAction === 'condense' ? 'Condensing...' : 'Condense'}
       </button>
+      {onCustomize && (
+        <button type="button" disabled={disabled} onClick={onCustomize}>
+          Custom…
+        </button>
+      )}
     </div>
   );
 }

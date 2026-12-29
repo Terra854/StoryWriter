@@ -50,6 +50,8 @@ fn assistant_chat_command_prepares_model_request_with_pinned_context() {
     .expect("save document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),

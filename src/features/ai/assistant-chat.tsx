@@ -2,8 +2,14 @@
  * Renders the Assistant chat interface for the ai feature. Components here translate props and
  * store state into author-facing controls.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
+import {
+  CreativeControls,
+  CreativeAnswer,
+  type ComposerAction,
+  type ReuseSource,
+} from './assistant-creative';
 import { SourceEvidence } from '../search/source-evidence';
 import type { EvidenceAnchor } from '../search/story-memory.types';
 import type { PinContextCandidate } from '../context/pin-context-entries.types';
@@ -21,6 +27,7 @@ import { ContextSelectionTransparencyView } from './context-selection-transparen
 import { ContextBudgetAwarenessView } from '../context/context-budget-awareness';
 import type {
   AssistantActiveDocumentInput,
+  AssistantCreativeRequest,
   AssistantChatMessage,
   AssistantChatProgressEvent,
   AssistantChatResponse,
@@ -38,6 +45,8 @@ import { modelProfileIsUsable } from './model-connection-profiles.store';
  * Describes the Assistant Chat View Props shape used by the Assistant chat workflow.
  */
 interface AssistantChatViewProps {
+  selectionAttached?: boolean;
+  creativeTools?: ReactNode;
   onOpenCitation?: (anchor: EvidenceAnchor) => void;
   activeDocument: AssistantActiveDocumentInput | null;
   contextCandidates: PinContextCandidate[];
@@ -63,6 +72,7 @@ interface AssistantChatViewProps {
     question: string,
     priorMessages: AssistantChatMessage[],
     modelProfileId?: string | null,
+    creative?: AssistantCreativeRequest,
   ) => Promise<AssistantChatResponse | null | undefined>;
   onMessagesChange?: (messages: AssistantChatMessage[]) => void;
   onContextDetailsChange?: (
@@ -109,6 +119,8 @@ function assistantNowMs(): number {
  * Renders or coordinates Assistant Chat View for the Assistant chat UI flow.
  */
 export function AssistantChatView({
+  selectionAttached = false,
+  creativeTools,
   onOpenCitation,
   activeDocument,
   contextCandidates,
@@ -140,6 +152,9 @@ export function AssistantChatView({
   onStopRequest,
   onRetryOperation,
 }: AssistantChatViewProps) {
+  const [action, setAction] = useState<ComposerAction>('general');
+  const [focus, setFocus] = useState<AssistantCreativeRequest['focus']>('general');
+  const [reuseSource, setReuseSource] = useState<ReuseSource>();
   const [question, setQuestion] = useState('');
   const [uncontrolledMessages, setUncontrolledMessages] =
     useState<AssistantChatMessage[]>(messages);
@@ -159,6 +174,12 @@ export function AssistantChatView({
     Record<string, AssistantChatStagedEdit>
   >({});
   const visibleMessages = onMessagesChange ? messages : uncontrolledMessages;
+  // Object identity binds the selected excerpt to this exact answer and conversation.
+  // Replacing a message or dismissing an option invalidates it.
+  const reuse =
+    !selectionAttached && reuseSource && visibleMessages.includes(reuseSource.message)
+      ? reuseSource
+      : undefined;
   const visibleContextPlan = onContextDetailsChange ? contextPlan : uncontrolledContextPlan;
   const visibleRetrievalSteps = onContextDetailsChange
     ? retrievalSteps
@@ -360,6 +381,7 @@ export function AssistantChatView({
   };
 
   const clearChat = () => {
+    setReuseSource(undefined);
     applyLocalMessages([]);
     applyContextDetails(null, []);
     applyDecomposedRewrite(null);
@@ -405,6 +427,7 @@ export function AssistantChatView({
     rawQuestion: string,
     priorMessagesForRequest: AssistantChatMessage[],
     retryExcludeMessageIds: string[] = [],
+    creative?: AssistantCreativeRequest,
   ) => {
     if (!activeDocument || isProcessing) return;
     if (modelProfileSelectionRequired && !resolvedSelectedModelProfileId) return;
@@ -415,6 +438,13 @@ export function AssistantChatView({
     activeRequestIdRef.current = requestId;
     const messagesWithUser = assistantMessagesWithUser(visibleMessages, nextQuestion);
     const failedUserMessage = messagesWithUser[messagesWithUser.length - 1];
+    const intent = creative && { action: creative.action, focus: creative.focus };
+    const adviceOnly =
+      selectionAttached || intent?.action === 'ask' || intent?.action === 'explore';
+    const requiresAttachment = selectionAttached || !!creative?.reuse;
+    // Keep intent for safe regeneration, without caching prior text or passage offsets.
+    if (intent) failedUserMessage.intent = intent;
+    if (requiresAttachment) failedUserMessage.requiresAttachment = true;
     if (mountedRef.current) {
       setLocalLoading(true);
       setLocalError(null);
@@ -424,16 +454,20 @@ export function AssistantChatView({
     setQuestion('');
     applyLocalMessages(messagesWithUser);
     try {
-      const response = await onAsk(
-        nextQuestion,
-        priorMessagesForRequest,
-        resolvedSelectedModelProfileId,
-      );
+      const response = creative
+        ? await onAsk(
+            nextQuestion,
+            requiresAttachment ? [] : priorMessagesForRequest,
+            resolvedSelectedModelProfileId,
+            creative,
+          )
+        : await onAsk(nextQuestion, priorMessagesForRequest, resolvedSelectedModelProfileId);
       if (activeRequestIdRef.current !== requestId || stoppedRequestIdsRef.current.has(requestId)) {
         return;
       }
       if (response) {
-        const stagedEdit = assistantStagedEditFromResponse(response);
+        if (mountedRef.current) setReuseSource(undefined);
+        const stagedEdit = adviceOnly ? null : assistantStagedEditFromResponse(response);
         if (stagedEdit) {
           applyStagedEdits({
             ...visibleStagedEditsByMessageKey,
@@ -445,12 +479,16 @@ export function AssistantChatView({
             response.prepared_request?.active_document ?? activeDocument ?? null,
           );
         }
-        applyLocalMessages(assistantMessagesWithAssistant(messagesWithUser, response));
+        applyLocalMessages(
+          assistantMessagesWithAssistant(messagesWithUser, response, intent, requiresAttachment),
+        );
         applyContextDetails(
           response.prepared_request?.context_plan ?? null,
           response.retrieval_steps ?? [],
         );
-        applyDecomposedRewrite(assistantDecomposedRewriteFromResponse(response));
+        applyDecomposedRewrite(
+          adviceOnly ? null : assistantDecomposedRewriteFromResponse(response),
+        );
       }
     } catch (err) {
       if (activeRequestIdRef.current !== requestId || stoppedRequestIdsRef.current.has(requestId)) {
@@ -466,11 +504,20 @@ export function AssistantChatView({
         }
         return;
       }
-      const failedMessages = assistantMessagesWithError(messagesWithUser, err, {
-        kind: 'chat',
-        question: nextQuestion,
-        excludeMessageIds: [...retryExcludeMessageIds, failedUserMessage.id],
-      });
+      // A retry cannot silently replace a removed attachment with the whole chapter.
+      if (requiresAttachment && mountedRef.current) setQuestion(nextQuestion);
+      const failedMessages = assistantMessagesWithError(
+        messagesWithUser,
+        err,
+        requiresAttachment
+          ? null
+          : {
+              kind: 'chat',
+              ...(intent ? { intent } : {}),
+              question: nextQuestion,
+              excludeMessageIds: [...retryExcludeMessageIds, failedUserMessage.id],
+            },
+      );
       applyLocalMessages(failedMessages);
       if (mountedRef.current) setLocalError(null);
     } finally {
@@ -484,7 +531,12 @@ export function AssistantChatView({
 
   const submit = async () => {
     if (!canAsk) return;
-    await submitQuestion(question, visibleMessages);
+    const creative: AssistantCreativeRequest | undefined = selectionAttached
+      ? { action: 'ask', focus: 'general' }
+      : action === 'general'
+        ? undefined
+        : { action, focus, ...(reuse ? { reuse: reuse.excerpt } : {}) };
+    await submitQuestion(question, visibleMessages, [], creative);
   };
 
   const retryAssistantMessage = (message: AssistantChatMessage) => {
@@ -496,6 +548,7 @@ export function AssistantChatView({
         retry.question,
         visibleMessages.filter((candidate) => !excludedIds.has(candidate.id)),
         Array.from(excludedIds),
+        retry.intent,
       );
       return;
     }
@@ -532,7 +585,7 @@ export function AssistantChatView({
         <button
           type="button"
           className="btn-ghost assistant-clear-chat"
-          disabled={!hasChatState}
+          disabled={!hasChatState || isProcessing}
           onClick={() => setClearConfirmOpen(true)}
         >
           Clear
@@ -592,7 +645,34 @@ export function AssistantChatView({
                       onView={onStagedEditProposal}
                     />
                   )}
-                  {message.kind === 'error' && message.retry && (
+                  {message.role === 'assistant' && !stagedEdit && !selectionAttached && (
+                    <CreativeAnswer
+                      message={message}
+                      disabled={isProcessing}
+                      onReuse={(source) => {
+                        setReuseSource(source);
+                        if (action === 'general') setAction('ask');
+                        composerRef.current?.focus();
+                      }}
+                      onDismiss={(ordinal) => {
+                        // Preserve the other option numbers, including an independently attached option.
+                        const next = {
+                          ...message,
+                          alternatives: message.alternatives?.filter(
+                            (item) => item.ordinal !== ordinal,
+                          ),
+                        };
+                        if (reuse?.message === message)
+                          setReuseSource(
+                            reuse.ordinal === ordinal ? undefined : { ...reuse, message: next },
+                          );
+                        applyLocalMessages(
+                          visibleMessages.map((item, i) => (i === index ? next : item)),
+                        );
+                      }}
+                    />
+                  )}
+                  {message.kind === 'error' && message.retry && !selectionAttached && !reuse && (
                     <button
                       type="button"
                       className="assistant-error-retry"
@@ -605,13 +685,21 @@ export function AssistantChatView({
                   {message.role === 'assistant' &&
                     message.kind !== 'error' &&
                     original?.role === 'user' &&
+                    !original.requiresAttachment &&
+                    !selectionAttached &&
+                    !reuse &&
                     (!stagedEdit || stagedEdit.workflow === 'assistant_chat') && (
                       <button
                         type="button"
                         className="assistant-error-retry"
                         disabled={isProcessing}
                         onClick={() =>
-                          void submitQuestion(original.text, visibleMessages.slice(0, index - 1))
+                          void submitQuestion(
+                            original.text,
+                            visibleMessages.slice(0, index - 1),
+                            [],
+                            original.intent,
+                          )
                         }
                       >
                         Regenerate
@@ -669,6 +757,20 @@ export function AssistantChatView({
               }}
             />
           )}
+          <CreativeControls
+            action={action}
+            focus={focus}
+            disabled={isProcessing}
+            selectionAttached={selectionAttached}
+            reuse={reuse}
+            onAction={(next) => {
+              setAction(next);
+              if (next === 'general') setReuseSource(undefined);
+            }}
+            onFocus={setFocus}
+            onRemove={() => setReuseSource(undefined)}
+          />
+          {creativeTools}
           <textarea
             aria-label="Ask assistant"
             ref={(element) => {
@@ -684,7 +786,15 @@ export function AssistantChatView({
             disabled={!isProcessing && !canAsk}
             onClick={isProcessing ? stopAssistant : submit}
           >
-            {isProcessing ? 'Stop' : 'Ask'}
+            {isProcessing
+              ? 'Stop'
+              : selectionAttached
+                ? 'Ask'
+                : action === 'explore'
+                  ? 'Explore'
+                  : action === 'revise'
+                    ? 'Revise'
+                    : 'Ask'}
           </button>
         </div>
       </div>

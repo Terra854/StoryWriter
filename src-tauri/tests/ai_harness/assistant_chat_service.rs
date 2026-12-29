@@ -94,6 +94,8 @@ fn assistant_chat_includes_pinned_and_automatic_context_candidates() {
     .expect("save document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -149,6 +151,8 @@ fn assistant_chat_reports_active_model_profile_context() {
     let profile_id = saved_profiles.active_profile_id.expect("active profile id");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -182,6 +186,8 @@ fn assistant_chat_sends_complete_active_document_to_model() {
         .expect("save active document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -218,6 +224,8 @@ fn assistant_chat_returns_unique_message_ids_per_response() {
         project_lifecycle::create_project(parent.path(), "Assistant Message Ids").expect("create");
 
     let first = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path.clone(),
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -233,6 +241,8 @@ fn assistant_chat_returns_unique_message_ids_per_response() {
     }))
     .expect("first assistant response");
     let second = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -282,6 +292,8 @@ fn assistant_chat_includes_bounded_prior_conversation_turns_for_follow_up_questi
     });
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -367,6 +379,8 @@ fn assistant_chat_sends_complete_context_documents_to_model() {
         .expect("save active document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -433,6 +447,8 @@ fn assistant_chat_accepts_world_entry_documents_as_active_document() {
     .expect("notes");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("world-entry".to_string()),
         document_id: Some(entry.id),
@@ -473,6 +489,8 @@ fn assistant_chat_uses_loaded_document_snapshot_before_saved_content() {
     .expect("save document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -546,6 +564,8 @@ fn assistant_chat_uses_loaded_open_version_for_pinned_world_entry_context() {
     .expect("save document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -611,6 +631,8 @@ fn assistant_chat_uses_loaded_open_version_for_requested_context_document() {
     .expect("save requested document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -701,6 +723,8 @@ fn assistant_chat_uses_blank_loaded_open_version_for_requested_world_entry() {
     .expect("save active document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -833,6 +857,8 @@ fn assistant_chat_allows_model_to_request_more_documents_across_multiple_passes(
     let final_response = r#"{"workflow":"assistant_chat","status":"success","user_visible_text":"Sayuri guards Yuzuki; Aiko is the rival choreographer.","proposed_actions":[],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -937,6 +963,8 @@ fn assistant_chat_allows_model_to_request_story_documents_from_catalog() {
     let final_response = r#"{"workflow":"assistant_chat","status":"success","user_visible_text":"The bridge was sabotaged before dawn, and the seventh bell warns of a flood.","proposed_actions":[],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1013,6 +1041,8 @@ fn assistant_chat_reads_unopened_pinned_context_document_from_disk() {
     .expect("save pinned document");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),

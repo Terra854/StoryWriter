@@ -317,6 +317,7 @@ impl<'a> SaveTransaction<'a> {
             }
             ["stories", _, "manuscript", name] => name.ends_with(".md") || name.ends_with(".json"),
             ["stories", _, "story.json" | "outline.json" | "publication.json"]
+            | ["ai", "writing-guides.json"]
             | ["storywriter.project.json"]
             | ["world", "categories.json"] => true,
             ["revisions", "repair", name] => name.ends_with(".jsonl"),

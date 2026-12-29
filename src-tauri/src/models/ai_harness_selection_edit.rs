@@ -32,6 +32,23 @@ pub struct SelectionEditRequest {
     pub context_documents: Vec<AssistantContextDocumentRequest>,
 }
 
+/// Continue shares the edit command's snapshot and review response, but its target
+/// is always a zero-width UTF-16 cursor. Only this operation accepts an empty target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinueRequest {
+    #[serde(flatten)]
+    pub edit: SelectionEditRequest,
+    #[serde(default = "default_continuation_limit")]
+    pub max_words: usize,
+    #[serde(default)]
+    pub include_following: bool,
+}
+
+/// Bound unsolicited prose even for a caller that omitted its preferred length.
+fn default_continuation_limit() -> usize {
+    120
+}
+
 /// Carries Selection Text Range data across the Ai harness selection edit backend boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SelectionTextRange {

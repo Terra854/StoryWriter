@@ -154,7 +154,7 @@ fn allowed(path: &str, directory: bool) -> bool {
         [MANIFEST | "calendar.json"]
         | ["world", "categories.json" | "retired-entry-ids.json"]
         | ["timeline", "events.jsonl"]
-        | ["ai", "continuity-issue-states.json"]
+        | ["ai", "continuity-issue-states.json" | "writing-guides.json"]
         | ["stories", _, "story.json" | "outline.json" | "publication.json"]
         | ["revisions", "manifest.jsonl" | "imports.json"]
         | ["trash", "retired.json"] => true,

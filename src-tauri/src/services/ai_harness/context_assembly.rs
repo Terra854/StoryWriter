@@ -49,6 +49,8 @@ pub fn assemble_context_from_worldbuilding(
     let question = request.question.as_deref().unwrap_or_default();
     let context_limit = request.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
     let assistant_request = AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: request.project_path.clone(),
         story_id: request.story_id.clone(),
         document_id: request.document_id.clone(),

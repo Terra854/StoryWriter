@@ -305,6 +305,11 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
+  if (['aiContinue', 'aiCustom', 'craftReview'].includes(key) &&
+      (!context.activeDocument || context.activeManuscript === false)) {
+    return { enabled: false, disabledReason: 'Open a manuscript chapter first.' };
+  }
+
   if (key === 'aiAsk' && !context.activeDocument) {
     return {
       enabled: false,

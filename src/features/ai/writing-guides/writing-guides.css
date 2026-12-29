@@ -1,0 +1,64 @@
+/* Keep the library usable inside the narrow assistant and in the writing brief dialog. */
+.writing-guides {
+  min-width: 0;
+  color: var(--text-md);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.writing-guides > summary {
+  cursor: pointer;
+  padding-block: 5px;
+}
+.writing-guides > fieldset {
+  margin: 0;
+  max-height: min(48vh, 450px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.writing-guides .guide-row,
+.writing-guides .guide-editor,
+.writing-guides .guide-editor label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.writing-guides .guide-row {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 7px;
+}
+.writing-guides .guide-choice,
+.writing-guides .guide-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.writing-guides .guide-editor :is(input, textarea, select) {
+  min-width: 0;
+  width: 100%;
+  padding: 6px;
+  font: inherit;
+  color: var(--text-hi);
+  background: var(--chrome-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+}
+.writing-guides .guide-editor textarea {
+  resize: vertical;
+  height: auto;
+  max-height: 32vh;
+}
+.writing-guides .guide-text,
+.writing-guides blockquote {
+  white-space: pre-wrap;
+  max-height: 10em;
+  overflow: auto;
+}
+.writing-guides blockquote {
+  margin: 0;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--border-soft);
+}
+.writing-guides [role='alert'] {
+  color: var(--danger, var(--text-hi));
+}

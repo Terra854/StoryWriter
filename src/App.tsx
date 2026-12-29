@@ -89,6 +89,7 @@ import type {
 } from './features/ai/assistant-chat.types';
 import {
   condenseSelection,
+  continueFromCursor,
   expandSelection,
   rewriteSelection,
 } from './features/ai/selection-ai-actions.api';
@@ -1871,6 +1872,7 @@ function App() {
 
       setLaunchError(null);
       const request = attachSelectedOpenSnapshotsToSelectionInput(input);
+      if (request.workflow === 'continue') return continueFromCursor(project.path, request);
       if (request.workflow === 'expand') {
         return expandSelection(project.path, request);
       }

@@ -24,6 +24,8 @@ fn assistant_chat_stages_edit_without_applying_it() {
     let end = start + original.len();
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path.clone(),
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -75,6 +77,8 @@ fn assistant_chat_drafting_mode_stages_multiple_non_overlapping_edits() {
     let content = "The bell rang quickly.\nLyra ran through the gate.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -138,6 +142,8 @@ fn assistant_chat_reprompts_prose_only_revamp_into_full_document_edit() {
     );
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -194,6 +200,8 @@ fn assistant_chat_accepts_plain_markdown_document_polish_as_full_document_diff()
         "# Chapter\n\nThe bell rang with quick, bright urgency.\n\nThe child hurried after it.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -246,6 +254,8 @@ fn assistant_chat_sanitizes_polish_that_adds_markdown_emphasis() {
     let sanitized_replacement = "# Chapter\n\nI knew the singular I would remain more clearly.\n";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -297,6 +307,8 @@ fn assistant_chat_keeps_the_first_complete_polish_for_review() {
     let sparse_replacement = format!("{}\n", sparse_lines.join("\n"));
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -350,6 +362,8 @@ fn assistant_chat_repairs_truncated_long_document_polish() {
     let complete_replacement = format!("{}\n", complete_lines.join("\n"));
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -401,6 +415,8 @@ fn assistant_chat_accepts_plain_markdown_broad_rewrite_as_full_document_diff() {
     let replacement = "# Crimson Matinee\n\nYuzuki waited in the wing with two remembered hearts.\nThe balcony stayed empty because Aiko and Sayuri were no longer separate girls.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -456,6 +472,8 @@ fn assistant_chat_uses_local_validation_on_default_semantic_broad_rewrite_path()
         "# Crimson Matinee\n\nYuzuki carried Aiko and Sayuri as remembered courage in the wing.";
 
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -499,6 +517,8 @@ fn assistant_chat_flags_contradictory_relationship_without_sending_again() {
         "# Archive Night\n\nRowan and Ilya sealed the vault together before Meridian woke.";
     let invalid_replacement = "# Archive Night\n\nMeridian woke with Rowan and Ilya inside its memory, although Rowan and Ilya had never known each other.";
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -553,6 +573,8 @@ fn assistant_chat_flags_shallow_relationship_trace_without_sending_again() {
     let shallow_replacement =
         "# Lantern House\n\nAurora carried Mira and Sol as two remembered keepers of the lantern house.";
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -600,6 +622,8 @@ fn assistant_chat_flags_missing_place_names_without_sending_again() {
     let content = "# Crossing\n\nThe Observatory lowered its signal over North Bridge before dawn.";
     let invalid_replacement = "# Crossing\n\nThe Signal Choir lowered its signal before dawn.";
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -669,6 +693,8 @@ Yuzuki waited in the wing again.
         "# Crimson Matinee\n\nYuzuki waited in the wing with two remembered hearts.";
 
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -722,6 +748,8 @@ fn assistant_chat_flags_missing_character_names_without_sending_again() {
     let content = "# Chapter\n\nAiko and Sayuri waited in the wing.\nYuzuki danced alone.";
     let shallow_replacement = "# Chapter\n\nYuzuki danced alone with two unnamed halves.";
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -809,6 +837,8 @@ Mara wrote that down, because someone had to keep the true record."#;
 
 Meridian remembered Rowan and Ilya when the warning bell rang before dawn. The old gate had once belonged to their separate hands, but now their shared will moved inside one guardian. Meridian sealed the river gate, saved the lower city, and kept the ferry lamps burning. The council later recorded that the crisis ended at sunrise."#;
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -857,6 +887,8 @@ fn assistant_chat_flags_unbalanced_quote_without_sending_again() {
     let malformed_replacement =
         "# Chapter\n\nYuzuki whispered, \"Aiko and Sayuri are still with me.\nThe theatre waited.";
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -903,6 +935,8 @@ fn assistant_chat_flags_possible_stale_reference_without_sending_again() {
     let content = "# Dawn Trial\n\nLena crossed the trial bridge under arrow fire. One arrow cut her palm, but she kept the oath-stone raised until the gate opened.\n\nAfterward, the wound healed under the morning bell.";
     let stale_replacement = "# Dawn Trial\n\nLena crossed the trial bridge in silence and raised the oath-stone until the gate opened.\n\nAfterward, she healed before the morning bell.";
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -953,6 +987,8 @@ fn assistant_chat_stages_broad_rewrite_with_optional_review_notes() {
     let stale_replacement = "# Dawn Trial\n\nLena crossed the trial bridge in silence and raised the oath-stone until the gate opened.\n\nAfterward, she healed before the morning bell.";
 
     let response = tauri::async_runtime::block_on(crate::chat_provider::chat(false, ask_assistant_chat, AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1013,6 +1049,8 @@ fn assistant_chat_reprompts_non_schema_response_before_staging_edit() {
     let corrected_response = r#"{"workflow":"assistant_chat","status":"success","user_visible_text":"I staged the slower bell beat.","proposed_actions":[{"action_type":"stage_manuscript_text","original_text":"The bell rang quickly.","replacement_text":"The bell tolled once, slow and low.","review_mode":"replace"}],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1056,6 +1094,8 @@ fn assistant_chat_accepts_markdown_fenced_schema_response_without_reprompt() {
 ```"#;
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1099,6 +1139,8 @@ fn assistant_chat_reprompts_tiny_revamp_patch_into_broader_coverage() {
     let broader_response = r#"{"workflow":"assistant_chat","status":"success","user_visible_text":"I broadened the revamp across the chapter.","proposed_actions":[{"action_type":"stage_manuscript_text","original_text":"Scene one keeps old Yuzuki alone.","replacement_text":"Scene one frames Yuzuki as Aiko and Sayuri's shared future.","review_mode":"replace"},{"action_type":"stage_manuscript_text","original_text":"Scene two keeps Aiko and Sayuri separate.","replacement_text":"Scene two shows Aiko's courage and Sayuri's discipline moving together inside Yuzuki.","review_mode":"replace"},{"action_type":"stage_manuscript_text","original_text":"Scene three still treats the fusion as rumor.","replacement_text":"Scene three treats the fusion as the central truth everyone must respond to.","review_mode":"replace"}],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1153,6 +1195,8 @@ fn assistant_chat_escalates_repeated_tiny_revamp_patch_to_full_document_replacem
     );
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1198,6 +1242,8 @@ fn assistant_chat_editing_mode_rejects_multiple_actions_as_a_set() {
     let content = "The bell rang quickly.\nLyra ran through the gate.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1236,6 +1282,8 @@ fn assistant_chat_drafting_mode_rejects_overlapping_staged_edits() {
     let content = "The bell rang quickly.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1276,6 +1324,8 @@ fn assistant_chat_drafting_mode_rejects_all_edits_when_one_hunk_is_invalid() {
     let content = "The bell rang quickly.\nLyra ran through the gate.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1311,6 +1361,8 @@ fn assistant_chat_finds_unique_original_text_when_range_is_absent() {
     let content = "Lyra opened the bronze gate.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1348,6 +1400,8 @@ fn assistant_chat_accepts_common_rewrite_field_aliases() {
     let content = "Old premise paragraph.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1386,6 +1440,8 @@ fn assistant_chat_rejects_replacement_misfiled_as_original_text() {
     let replacement = "# Chapter\n\nNew premise paragraph.\nNew ending paragraph.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1429,6 +1485,8 @@ fn assistant_chat_falls_back_to_unique_original_text_when_range_mismatches() {
     let content = "The bell rang quickly.";
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1476,6 +1534,8 @@ fn assistant_chat_requests_corrected_diff_when_staged_edit_target_is_invalid() {
     let corrected_response = r#"{"workflow":"assistant_chat","status":"success","user_visible_text":"I corrected the staged revision.","proposed_actions":[{"action_type":"stage_manuscript_text","original_text":"The bell rang quickly.","replacement_text":"The bell tolled once.","review_mode":"replace"}],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),
@@ -1519,6 +1579,8 @@ fn assistant_chat_rejects_ambiguous_chat_edit_without_changing_content() {
         .expect("create");
 
     let response = tauri::async_runtime::block_on(ask_assistant_chat(AssistantChatRequest {
+        selection_attachment: None,
+        creative: None,
         project_path: project.path,
         story_id: Some("story-main".to_string()),
         document_id: Some("chapter-1".to_string()),

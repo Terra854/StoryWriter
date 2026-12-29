@@ -69,6 +69,12 @@ A manuscript reference includes the project, story and chapter IDs. Other refere
 
 AI suggestions must remain reviewable. They must not overwrite Markdown files until the user accepts them.
 
+### Writing guides
+
+The optional `ai/writing-guides.json` library belongs to one project. Existing format `1.0.0` projects start with an empty library. App-managed backups include the file. It can contain private directions, character names and source references. Store independent copies accordingly.
+
+The library accepts up to 100 entries. Writes check the project and the last reviewed library version. Refresh before editing again after an external change. Example passages reference a saved manuscript version and a range of up to 4,000 UTF-16 units. The library does not store a second copy of that prose. A changed draft, excluded source or invalid range can block use until you review the source again. Strict scene filtering requires a single eligible scene. Craft review progress, dismissals and per-request guide choices are temporary.
+
 ## Saving and recovery
 
 The project format remains `1.0.0`. Keep both members of each chapter pair and the complete set of world files. Creation chooses an unused identity if a source file already exists. Ordinary editor saves compare the reviewed bytes with the current source files. The lock in `revisions/.editor-save.lock` coordinates application writers. A pending `revisions/.pending-editor-save` contains private before and after text. Opening can finish publication when the affected files still match one of those states. A bound journal can also record a null after-image for an existing world facts companion. This restores a reviewed absence and is distinct from writing an empty file. Recovery rejects deletion of required files and any unbound removal. Reopen in the current version to finish interrupted saves before reviewing another change. Preserve a divergent journal for comparison. A rescue copy keeps it under `.rescue/` outside the automatic replay path.

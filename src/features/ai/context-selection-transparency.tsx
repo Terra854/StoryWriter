@@ -328,6 +328,54 @@ export function AiOperationReview({
             <section className="model-profile-form-section">
               <h3>{preview.model}</h3>
               <p>{preview.destination}</p>
+              {preview.continuation && (
+                <p>
+                  Continue from cursor · up to {preview.continuation.max_words} words.
+                  {preview.continuation.include_following
+                    ? ' Following text may appear in the reviewed excerpt.'
+                    : ' Following prose is excluded from the cursor excerpt.'}
+                </p>
+              )}
+              {review.direction && (
+                <>
+                  <h4>Writing directions</h4>
+                  <pre style={{ whiteSpace: 'pre-wrap' }}>{review.direction}</pre>
+                </>
+              )}
+              {preview.creative && (
+                <>
+                  <h4>Assistant intent</h4>
+                  <p>
+                    {preview.creative.action} · {preview.creative.focus}
+                  </p>
+                  {preview.creative.reuse && (
+                    <>
+                      <h4>Reusing {preview.creative.reuse.label}</h4>
+                      <pre style={{ whiteSpace: 'pre-wrap' }}>{preview.creative.reuse.text}</pre>
+                    </>
+                  )}
+                </>
+              )}
+              {preview.history &&
+                (preview.history.length ? (
+                  <details>
+                    <summary>Conversation history · {preview.history.length} turns</summary>
+                    <p>Older turns may be trimmed to fit the model’s context limit.</p>
+                    {preview.history.map((turn, index) => (
+                      <pre key={index}>
+                        {turn.role}: {turn.text}
+                      </pre>
+                    ))}
+                  </details>
+                ) : (
+                  <p>Conversation history excluded.</p>
+                ))}
+              {preview.writing_guidance && (
+                <>
+                  <h4>Included writing guidance</h4>
+                  <pre style={{ whiteSpace: 'pre-wrap' }}>{preview.writing_guidance.text}</pre>
+                </>
+              )}
               <p>Context limit {preview.context_limit} tokens</p>
               <p>
                 {Object.entries(preview.settings)
@@ -349,22 +397,24 @@ export function AiOperationReview({
                 </p>
               )}
             </section>
-            <label className="field">
-              <span>Allowed context</span>
-              <select
-                aria-label="Allowed context"
-                disabled={!!draft}
-                value={scope.mode}
-                onChange={(event) => changeScope(event.target.value as AiScope['mode'])}
-              >
-                <option value="active">Current document only</option>
-                {review.targetStoryId !== 'world-entry' && (
-                  <option value="story">Current story</option>
-                )}
-                <option value="selected">Current and selected documents</option>
-                <option value="project">Entire project</option>
-              </select>
-            </label>
+            {!review.askSelection && (
+              <label className="field">
+                <span>Allowed context</span>
+                <select
+                  aria-label="Allowed context"
+                  disabled={!!draft}
+                  value={scope.mode}
+                  onChange={(event) => changeScope(event.target.value as AiScope['mode'])}
+                >
+                  <option value="active">Current document only</option>
+                  {review.targetStoryId !== 'world-entry' && (
+                    <option value="story">Current story</option>
+                  )}
+                  <option value="selected">Current and selected documents</option>
+                  <option value="project">Entire project</option>
+                </select>
+              </label>
+            )}
             {scope.mode !== 'active' && (
               <label className="checkbox-row">
                 <input
@@ -378,7 +428,7 @@ export function AiOperationReview({
                 Include matches by meaning from allowed sources (local search)
               </label>
             )}
-            {review.scene && (
+            {!review.askSelection && review.scene && (
               <div className="scene-policy-notice">
                 <p>
                   {review.scene.label}
@@ -404,19 +454,67 @@ export function AiOperationReview({
                 )}
               </div>
             )}
-            <ScenePolicyFields
-              value={draft ?? scope.temporal}
-              viewpoints={viewpoints}
-              dirty={!!draft}
-              onChange={(policy) => setSceneDraft({ id, policy })}
-              onApply={() => {
-                if (draft) session.refresh(id, { ...scope, temporal: draft });
-              }}
-            />
-            {preview.selection && (
+            {!review.askSelection && (
+              <ScenePolicyFields
+                value={draft ?? scope.temporal}
+                viewpoints={viewpoints}
+                dirty={!!draft}
+                onChange={(policy) => setSceneDraft({ id, policy })}
+                onApply={() => {
+                  if (draft) session.refresh(id, { ...scope, temporal: draft });
+                }}
+              />
+            )}
+            {review.askSelection && preview.selection && (
               <section className="model-profile-form-section">
-                <h3>Selection and surrounding text</h3>
-                {scope.strict_scene && scope.temporal.mode === 'scene' && (
+                <h3>Ask about this passage</h3>
+                <p>Question</p>
+                <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {review.askSelection.question}
+                </pre>
+                <p>Selected text</p>
+                <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {preview.selection.selected}
+                </pre>
+                <label className="field">
+                  Passage context
+                  <select
+                    value={review.askSelection.scope}
+                    onChange={(event) =>
+                      session.refreshAskSelection(
+                        id,
+                        event.target.value as 'selection' | 'scene' | 'chapter',
+                      )
+                    }
+                  >
+                    <option value="selection">Selection only</option>
+                    {review.targetStoryId !== 'world-entry' && (
+                      <option value="scene">Selected scene</option>
+                    )}
+                    <option value="chapter">
+                      {review.targetStoryId === 'world-entry' ? 'Entire entry' : 'Whole chapter'}
+                    </option>
+                  </select>
+                </label>
+                {review.askSelection.scope !== 'selection' && !preview.selection.needs_choice && (
+                  <>
+                    <p>Approved excerpt if sent</p>
+                    <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                      {preview.selection.excerpt}
+                    </pre>
+                  </>
+                )}
+                <p>Advice only. Other documents and earlier messages are excluded.</p>
+              </section>
+            )}
+            {!review.askSelection && preview.selection && (
+              <section className="model-profile-form-section">
+                <h3>
+                  {preview.continuation
+                    ? 'Cursor and surrounding text'
+                    : 'Selection and surrounding text'}
+                </h3>
+                {!preview.continuation && scope.strict_scene && scope.temporal.mode === 'scene' && (
                   <p>
                     The cutoff checks supporting sources. Even the current scene can reveal later
                     events. Selection only leaves out surrounding prose.
@@ -435,11 +533,13 @@ export function AiOperationReview({
                     }
                   >
                     <option value="scene">Within the selected scene</option>
-                    <option value="selection">Selection only</option>
+                    <option value="selection">
+                      {preview.continuation ? 'Cursor only' : 'Selection only'}
+                    </option>
                     <option value="nearby">Nearby text across scene breaks</option>
                   </select>
                 </label>
-                <p>Selected text</p>
+                {!preview.continuation && <p>Selected text</p>}
                 <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                   {preview.selection.selected}
                 </pre>
@@ -585,17 +685,21 @@ export function AiOperationReview({
                   : undefined
               }
             />
-            <p>
-              Available sources can be requested later. Excluding a note also excludes its facts.
-              Include required pins or unpin them before sending.
-            </p>
-            <p>
-              {scope.mode === 'project' &&
-              !scope.excluded_sources.length &&
-              scope.temporal.mode === 'research'
-                ? 'Chat history may be included.'
-                : 'Prior chat messages are excluded in this scope.'}
-            </p>
+            {!review.askSelection && (
+              <p>
+                Available sources can be requested later. Excluding a note also excludes its facts.
+                Include required pins or unpin them before sending.
+              </p>
+            )}
+            {!preview.history && (
+              <p>
+                {scope.mode === 'project' &&
+                !scope.excluded_sources.length &&
+                scope.temporal.mode === 'research'
+                  ? 'Chat history may be included.'
+                  : 'Prior chat messages are excluded in this scope.'}
+              </p>
+            )}
             {(['included', 'omitted'] as const).map((group) => (
               <section key={group} className="context-selection-group">
                 <h3>{group === 'included' ? 'Included' : 'Excluded'}</h3>

@@ -10,6 +10,8 @@ import type { joinedReview, JoinedReplacement } from './replacement-joins';
  * shape.
  */
 export type InlineSuggestionReviewSuggestion = ReviewedSplice & {
+  /** Continuity edits sharing a manuscript version must be reviewed as a group. */
+  auditIssues?: readonly unknown[];
   /** Only a locally staged AI edit has a reviewed combined preview. */
   [joinedReview]?: JoinedReplacement[];
 };

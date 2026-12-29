@@ -295,6 +295,11 @@ pub(super) fn freeze(
     target: &str,
     window: usize,
 ) -> Result<Snapshot, String> {
+    // An attachment has a smaller permission set than a general chat turn. Resolve
+    // its owner and approved slice before touching any unrelated project source.
+    if input["selection_attachment"].is_object() {
+        return super::ask_selection::freeze(workspace, scope, input, story, target);
+    }
     let mut result = Snapshot::default();
     let project = workspace.project_id.as_str();
     let catalog = super::assistant_chat::build_document_catalog(workspace);
@@ -547,18 +552,30 @@ pub(super) fn freeze(
         };
         if is_target {
             if input["selection"].is_object() {
-                let selection = selection_context(
-                    text,
-                    &input["selection"],
-                    window,
-                    scope.selection_context.unwrap_or_else(|| {
-                        if strict.is_some() {
-                            super::scene_scope::SelectionMode::Selection
-                        } else {
-                            super::scene_scope::SelectionMode::Scene
-                        }
-                    }),
-                )?;
+                let selection = if input["workflow"] == "continue" {
+                    super::scene_scope::cursor_context(
+                        text,
+                        &input["selection"],
+                        window,
+                        scope
+                            .selection_context
+                            .unwrap_or(super::scene_scope::SelectionMode::Selection),
+                        input["include_following"].as_bool().unwrap_or(false),
+                    )?
+                } else {
+                    selection_context(
+                        text,
+                        &input["selection"],
+                        window,
+                        scope.selection_context.unwrap_or_else(|| {
+                            if strict.is_some() {
+                                super::scene_scope::SelectionMode::Selection
+                            } else {
+                                super::scene_scope::SelectionMode::Scene
+                            }
+                        }),
+                    )?
+                };
                 if selection.needs_choice {
                     result.blockers.push("The selection crosses a scene boundary or falls outside a scene. Choose how much surrounding text to include.".into());
                 }
@@ -669,7 +686,15 @@ pub(super) fn freeze(
     if required_pin_bytes >= window {
         result.blockers.push("Required pins exceed the context window. Remove a pin or choose a larger model window.".into());
     }
-    let active_text = input["loaded_document"]["content"].as_str().unwrap_or_default();
+    // Never use off-screen prose or its links to choose sources for a continuation.
+    let continuation = input["workflow"] == "continue";
+    let excerpt =
+        result.evidence.selection.as_ref().filter(|_| continuation).map(|s| s.excerpt.clone());
+    let active_text = if continuation {
+        excerpt.as_deref().unwrap_or_default()
+    } else {
+        input["loaded_document"]["content"].as_str().unwrap_or_default()
+    };
     let question = input["question"].as_str().or(input["instruction"].as_str()).unwrap_or_default();
     let selection = input["selection"]["text"].as_str().unwrap_or_default();
     let query = if !selection.is_empty() {
@@ -716,7 +741,8 @@ pub(super) fn freeze(
     // A saved link can resolve a shared alias that plain lexical ranking must leave
     // ambiguous. Use only permitted entries and do not read note bodies again.
     if remaining > 0 && !result.world.is_empty() {
-        let links = if story != "world-entry"
+        let links = if !continuation
+            && story != "world-entry"
             && workspace.documents.iter().any(|doc| {
                 doc.story_id == story && doc.id == target && !doc.entity_links.is_empty()
             }) {

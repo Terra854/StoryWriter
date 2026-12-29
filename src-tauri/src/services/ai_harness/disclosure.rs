@@ -6,7 +6,7 @@ use super::{
 };
 use crate::models::{
     ai_harness_assistant_chat::{AssistantAvailableDocument, AssistantChatRequest},
-    ai_harness_selection_edit::SelectionEditRequest,
+    ai_harness_selection_edit::{ContinueRequest, SelectionEditRequest},
     context_pin_context_entries::ContextEntryCandidate,
     continuity_audit::ContinuityAuditRequest,
     model_profile::ModelProfile,
@@ -37,6 +37,9 @@ pub struct Execution {
 /// Scope resets to the active target when a new session begins.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Scope {
+    /// A request opts in to an exact version and list of local writing guides.
+    #[serde(default)]
+    pub writing_guides: Option<super::writing_guides::GuideSelection>,
     /// Opt in per preview. This cannot broaden permissions or replace a required pin.
     #[serde(default)]
     pub semantic: bool,
@@ -210,6 +213,8 @@ pub fn project_input(input: &mut Value, allowed: &Sources, project: bool) -> Res
 
 /// The private snapshot travels with the future across Tokio worker threads.
 pub struct Approved {
+    /// Only the explicitly selected, resolved guide text travels with this operation.
+    writing_guidance: Option<String>,
     pub profile: ModelProfile,
     pub allowed: Sources,
     catalog: Vec<AssistantAvailableDocument>,
@@ -265,6 +270,11 @@ pub fn approved_candidates() -> Option<Vec<ContextEntryCandidate>> {
     CURRENT.try_with(|a| a.evidence.candidates.clone()).ok()
 }
 
+/// Supply the exact previewed guide without reopening notes or mixing it into retrieval.
+pub(super) fn writing_guidance() -> Option<String> {
+    CURRENT.try_with(|a| a.writing_guidance.clone()).ok().flatten()
+}
+
 /// Persisted reviews include the approved time interpretation. Independent
 /// diagnostic requests do not claim any character's knowledge.
 pub fn approved_scene() -> ScenePolicy {
@@ -280,6 +290,16 @@ pub(super) fn selection_context() -> Option<(usize, String)> {
         .try_with(|a| a.evidence.selection.as_ref().map(|s| (s.bytes(), s.excerpt.clone())))
         .ok()
         .flatten()
+}
+
+/// Only bytes actually rendered after the cursor may influence a provider retry.
+/// Do not infer this boundary by splitting author text on a literal marker.
+pub(super) fn following_bytes() -> usize {
+    CURRENT
+        .try_with(|approved| {
+            approved.evidence.selection.as_ref().map_or(0, |selection| selection.after_bytes)
+        })
+        .unwrap_or_default()
 }
 
 /// Recover an exact source only for an unchanged, locally resolved candidate.
@@ -429,6 +449,17 @@ fn normalize(workflow: &str, input: Value) -> Result<Value, String> {
     match workflow {
         "chat" => typed::<AssistantChatRequest>(input),
         "continuity" => typed::<ContinuityAuditRequest>(input),
+        "continue" if input["workflow"] == workflow => {
+            let request: ContinueRequest =
+                serde_json::from_value(input).map_err(|_| "invalid_ai_request")?;
+            if !(1..=500).contains(&request.max_words) {
+                return Err("invalid_word_limit".into());
+            }
+            if request.edit.loaded_document.story_id == "world-entry" {
+                return Err("invalid_cursor".into());
+            }
+            serde_json::to_value(request).map_err(|_| "invalid_ai_request".into())
+        }
         "rewrite" | "expand" | "condense" if input["workflow"] == workflow => {
             typed::<SelectionEditRequest>(input)
         }
@@ -438,6 +469,7 @@ fn normalize(workflow: &str, input: Value) -> Result<Value, String> {
 
 /// Only permitted, frozen document snapshots are used for follow-up retrieval.
 struct Projection {
+    writing_guidance: Option<String>,
     digest: String,
     project_id: String,
     profile: ModelProfile,
@@ -474,6 +506,23 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         return Err("invalid_destination".into());
     }
     let mut input = original.clone();
+    // Reusing one excerpt is never permission to send the rest of the thread.
+    let reuse = &original["creative"]["reuse"];
+    let mut reuse_bytes = 0;
+    if !reuse.is_null() {
+        let text = reuse["text"].as_str().ok_or("invalid_reuse")?;
+        let label = reuse["label"].as_str().ok_or("invalid_reuse")?;
+        if text.trim().is_empty()
+            || text.len() > 12_000
+            || label.trim().is_empty()
+            || label.len() > 100
+            || label.chars().any(char::is_control)
+        {
+            return Err("invalid_reuse".into());
+        }
+        reuse_bytes = text.len() + label.len();
+        input["conversation_turns"] = json!([]);
+    }
     let root = Path::new(original["project_path"].as_str().ok_or("invalid_project")?);
     let workspace = crate::services::project_store::project_lifecycle::read_workspace_with_check(
         root,
@@ -509,6 +558,22 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     if request.workflow == "chat" {
         input["model_profile_id"] = json!(profile.id);
     }
+    if request.scope.writing_guides.is_some() && request.workflow == "continuity" {
+        return Err("invalid_scope".into());
+    }
+    // Preserve the local scope selector when an example needs another permission.
+    // A blocked projection can neither send the prompt nor silently omit a guide.
+    let writing_guidance =
+        match super::writing_guides::resolve(root, &workspace, &request.scope, &allowed, &input) {
+            Ok(text) => (!text.is_empty()).then_some(text),
+            Err(error) if matches!(error.as_str(), "cancelled" | "deadline_exceeded") => {
+                return Err(error);
+            }
+            Err(error) => {
+                blockers.push(super::writing_guides::blocker(&error).into());
+                None
+            }
+        };
     let digest = fingerprint(&(
         &request.workflow,
         &request.session_id,
@@ -522,14 +587,20 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         &catalog,
         &world,
         &evidence,
+        &writing_guidance,
     ))?;
     total = total
+        .saturating_add(reuse_bytes)
+        .saturating_add(writing_guidance.as_ref().map_or(0, String::len))
         .saturating_add(input["question"].as_str().map_or(0, str::len))
         .saturating_add(input["instruction"].as_str().map_or(0, str::len));
     use crate::models::context::OutputClass;
     let question = input["question"].as_str().unwrap_or_default();
     let mode = input["sampling_mode"].as_str().unwrap_or_default().trim().to_lowercase();
+    let creative_action = input["creative"]["action"].as_str();
     let broad = request.workflow == "chat"
+        && !input["selection_attachment"].is_object()
+        && creative_action.is_none()
         && !matches!(mode.as_str(), "editing" | "edit" | "ask" | "ask_mode")
         && (super::assistant_chat::question_requests_broad_story_edit(question)
             || super::assistant_chat::question_requests_document_wide_edit(question));
@@ -560,12 +631,21 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     {
         blockers.push("Required pins leave no room for a response. Remove a pin or choose a larger context window.".into());
     }
-    // This is an offline projection. Each rendered prompt is independently checked at admission.
-    for turn in input["conversation_turns"].as_array().into_iter().flatten() {
+    // Use the renderer's same bounded, normalized turns, after source restrictions
+    // and explicit reuse have removed any unauthorized history. The final prompt
+    // can still drop oldest turns for budget, never append older ones.
+    let history = if let Some(turns) = input.get("conversation_turns") {
+        let turns: Vec<crate::models::ai_harness_assistant_chat::AssistantConversationTurn> =
+            serde_json::from_value(turns.clone()).map_err(|_| "invalid_ai_request")?;
+        super::assistant_chat::selected_conversation_messages(&turns, profile.context_limit)
+    } else {
+        Vec::new()
+    };
+    for turn in &history {
         total = total
             .saturating_add(8)
-            .saturating_add(turn["role"].as_str().map_or(0, str::len))
-            .saturating_add(turn["text"].as_str().map_or(0, str::len));
+            .saturating_add(turn.role.len())
+            .saturating_add(turn.content.len());
     }
     total = total.saturating_add(
         evidence
@@ -595,6 +675,15 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             "decomposition":profile.decomposition_enabled},
         "included":included,"omitted":omitted,"blockers":blockers,"routes":routes,
         "selection":evidence.selection,
+        "creative":input["creative"],
+        "history":history.iter().map(|turn|json!({
+            "role":turn.role,
+            "text":turn.content.strip_prefix("Previous chat turn:\n").unwrap_or(&turn.content)
+        })).collect::<Vec<_>>(),
+        "writing_guidance":writing_guidance.as_ref().map(|text|json!({"text":text})),
+        "continuation":(request.workflow=="continue").then(||json!({
+            "max_words":input["max_words"],"include_following":input["include_following"],
+        })),
         "target_warning":evidence.target_warning,
         "active_text":if evidence.selection.is_none() && request.scope.temporal.as_ref().is_some_and(|p| p.mode == "scene") {
             input["loaded_document"]["content"].as_str()
@@ -606,6 +695,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         "expires_in_ms":PREVIEW_MS
     });
     Ok(Projection {
+        writing_guidance,
         digest,
         project_id: workspace.project_id,
         profile,
@@ -707,6 +797,7 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
         super::document_sections::bounded_sections(body, allowance)?.len()
     };
     let approved = Approved {
+        writing_guidance: view.writing_guidance,
         section_targets,
         scene,
         project_id: view.project_id,

@@ -3,12 +3,17 @@ import type { SceneSuggestion } from '../editor/scene-defaults';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ScenePolicy, SourceExcerpt, SourceKey } from '../search/story-memory.types';
 import type { OpenDocumentTab } from '../editor/multiple-document-tabs.types';
+import type { AskSelectionAttachment } from './assistant-chat.types';
 
 /** UI workflows share disclosure and approval even though their wire requests differ. */
-export type AiWorkflow = 'chat' | 'rewrite' | 'expand' | 'condense' | 'continuity';
+export type AiWorkflow = 'chat' | 'rewrite' | 'expand' | 'condense' | 'continue' | 'continuity';
 
 /** A local renderer handle. Only explicit workflow fields cross the Tauri boundary. */
 export interface AiApproval {
+  writingGuides?: AiScope['writing_guides'];
+  excerpt?: AiScope['selection_context'];
+  /** Never dispatch an insertion after the editor moves or the source is replaced. */
+  stillCurrent?: () => boolean;
   scene?: SceneSuggestion;
   session: AiOperationSession;
   key: string;
@@ -39,6 +44,14 @@ export interface Source {
 
 /** Display only settings returned by the local planner, including effective overrides. */
 interface Preview {
+  history?: { role: string; text: string }[];
+  creative?: {
+    action: string;
+    focus: string;
+    reuse?: { label: string; text: string } | null;
+  } | null;
+  writing_guidance?: { text: string } | null;
+  continuation?: { max_words: number; include_following: boolean } | null;
   execution: Execution;
   expires_in_ms: number;
   destination: string;
@@ -71,6 +84,7 @@ interface Preview {
 
 /** Replacing scope always creates a new preview and revision. */
 export interface AiScope {
+  writing_guides?: { version: string; ids: string[] };
   /** Keep scene-only admission separate from author research and target size. */
   strict_scene?: boolean;
   allow_full_target?: boolean;
@@ -88,6 +102,16 @@ export interface AiScope {
 
 /** The renderer's immutable wire snapshot, shared by prepare and dispatch. */
 interface WireRequest extends Record<string, unknown> {
+  selection_attachment?: {
+    generation: number;
+    scope: AskSelectionAttachment['scope'];
+    start: number;
+    end: number;
+    text: string;
+    project_id: string;
+    story_id: string;
+    document_id: string;
+  };
   document_id: string;
   story_id: string;
   project_path: string;
@@ -107,6 +131,8 @@ interface DraftSnapshot {
 
 /** The dialog may remain open while refreshing or reporting a local planning error. */
 interface Review {
+  askSelection?: { scope: AskSelectionAttachment['scope']; question: string };
+  direction?: string;
   scene?: SceneSuggestion;
   id: string;
   selectedRoute?: string;
@@ -416,6 +442,8 @@ export class AiOperationSession {
       };
       this.pending.set(binding.key, task);
       void this.prepare(task, {
+        ...(binding.writingGuides ? { writing_guides: binding.writingGuides } : {}),
+        ...(binding.excerpt ? { selection_context: binding.excerpt } : {}),
         mode: 'active',
         strict_scene: true,
         source_keys: [],
@@ -435,12 +463,28 @@ export class AiOperationSession {
   /** Late planning replies cannot replace a renewed preview or a different tab's approval. */
   private async prepare(task: Pending, scope: AiScope) {
     const id = task.id;
+    const attachment = task.input.selection_attachment;
+    if (attachment) {
+      // Passage advice has one reviewed source. A broader choice from a previous chat
+      // must not carry additional prose, writing samples or hidden overlays into this one.
+      scope = {
+        mode: 'active',
+        source_keys: [],
+        pinned_sources: [],
+        excluded_sources: [],
+        temporal: { mode: 'research' },
+        document_ids: [],
+        revision: scope.revision,
+      };
+    }
     // Strict dates apply to supporting records, not every sentence in a selection's scene.
     if (task.input.selection && !scope.selection_context) {
       scope = {
         ...scope,
         selection_context:
-          scope.strict_scene && scope.temporal.mode === 'scene' ? 'selection' : 'scene',
+          task.workflow === 'continue' || (scope.strict_scene && scope.temporal.mode === 'scene')
+            ? 'selection'
+            : 'scene',
       };
     }
     // Never mutate a previously reviewed payload. A scope change creates a new local snapshot.
@@ -449,6 +493,10 @@ export class AiOperationSession {
       loaded_context_documents: permittedOverlays(task.overlays, task.input, scope),
     };
     const base = {
+      askSelection: attachment
+        ? { scope: attachment.scope, question: String(task.input.question) }
+        : undefined,
+      direction: typeof task.input.instruction === 'string' ? task.input.instruction : undefined,
       id,
       scene: task.binding.scene,
       selectedRoute: task.selectedRoute,
@@ -472,6 +520,22 @@ export class AiOperationSession {
         },
       });
       if (this.review?.id !== id) return;
+      // An older or incompatible native bridge may treat an attachment as ordinary chat.
+      // Never expose approval for a missing selection or an expanded default excerpt.
+      if (attachment) {
+        const passage = preview.selection;
+        const body = task.input.loaded_document?.content;
+        if (
+          !passage ||
+          passage.selected !== attachment.text ||
+          !body?.includes(passage.excerpt) ||
+          !passage.excerpt.includes(attachment.text) ||
+          (attachment.scope === 'selection' && passage.excerpt !== attachment.text) ||
+          (attachment.scope === 'chapter' && passage.excerpt !== body) ||
+          (passage.needs_choice && !preview.blockers.length)
+        )
+          throw new Error('Mismatched passage preview');
+      }
       if (
         preview.execution.operation_id !== id ||
         preview.execution.scope_revision !== scope.revision ||
@@ -492,6 +556,15 @@ export class AiOperationSession {
   /** Find only a current operation. No stale callback can select a newer one by tab alone. */
   private find(id: string) {
     return [...this.pending.values()].find((task) => task.id === id);
+  }
+
+  /** An excerpt expansion creates a new request and a fresh native approval ticket. */
+  refreshAskSelection(id: string, scope: AskSelectionAttachment['scope']) {
+    const task = this.find(id);
+    const attachment = task?.input.selection_attachment;
+    if (!task || !attachment || this.review?.id !== id) return;
+    task.input = { ...task.input, selection_attachment: { ...attachment, scope } };
+    this.refresh(id, this.review.scope);
   }
 
   /** Never bundle a renewed approval with an automatic retry. */
@@ -565,6 +638,8 @@ export class AiOperationSession {
         else this.publish(key, next);
       });
       if (this.find(id) !== task) return;
+      if (task.binding.stillCurrent && !task.binding.stillCurrent())
+        throw new Error('The writing target changed. Start a new request at the intended passage.');
       task.awaitingDispatch = undefined;
       const result = await invokeCommand(task.command, { request: task.input, execution });
       if (this.find(id) !== task) return;
@@ -605,7 +680,7 @@ export class AiOperationSession {
   }
 
   /** Stop affected requests on tab close. A preview is invalid after its captured draft changes. */
-  reconcile(tabs: OpenDocumentTab[]) {
+  reconcile(tabs: OpenDocumentTab[], activeId?: string | null) {
     for (const task of this.pending.values()) {
       const tab = tabs.find(
         (tab) =>
@@ -620,7 +695,12 @@ export class AiOperationSession {
       const review = this.review?.id === task.id ? this.review : task.awaitingDispatch;
       if (!review) continue;
       const target = task.input.loaded_document;
+      const attachment = task.input.selection_attachment;
       if (
+        (attachment &&
+          (attachment.generation !== tab.generation ||
+            (activeId !== undefined && activeId !== tab.id) ||
+            tab.content.slice(attachment.start, attachment.end) !== attachment.text)) ||
         (target && (target.content !== tab.content || target.title !== tab.title)) ||
         changedOverlays(task, review)
       ) {

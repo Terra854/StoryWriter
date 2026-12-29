@@ -28,7 +28,7 @@ struct ContinuityIssueStateFile {
 /// Use the qualified manuscript and ordered evidence, never provider-generated IDs,
 /// descriptions, section labels or narrative wording, to reconnect a verified decision.
 pub(super) fn decision_key(issue: &ContinuityIssue) -> Option<String> {
-    if issue.verification != "verified" || issue.evidence.is_empty() {
+    if issue.verification != "verified" || !super::finding_evidence::has_proof(issue) {
         return None;
     }
     let mut anchors = issue
@@ -42,6 +42,8 @@ pub(super) fn decision_key(issue: &ContinuityIssue) -> Option<String> {
     entries.sort();
     let mut facts = issue.related_fact_ids.clone();
     facts.sort();
+    // Keep the existing identity for decisions with complete proof. A change
+    // between record and internal evidence already changes the source identities.
     let payload = serde_json::to_string(&(
         &issue.story_id,
         &issue.document_id,
@@ -188,7 +190,7 @@ pub(super) fn apply_persisted_issue_states(
             continue;
         }
         let mut matching = issues.iter_mut().filter(|issue| {
-            if issue.story_id.as_deref() != Some(story_id) || issue.verification != "verified" {
+            if issue.story_id.as_deref() != Some(story_id) || decision_key(issue).is_none() {
                 return false;
             }
             if legacy {
@@ -200,7 +202,12 @@ pub(super) fn apply_persisted_issue_states(
                 && decision_key(issue) == state.decision_key
                 && issue.dependencies == state.dependencies
         });
-        let Some(issue) = matching.next() else { continue };
+        let Some(issue) = matching.next() else {
+            if legacy && issues.iter().any(|item| item.id == state.issue_id) {
+                unresolved.push(state.clone());
+            }
+            continue;
+        };
         if matching.next().is_some() {
             unresolved.push(state.clone());
             continue;

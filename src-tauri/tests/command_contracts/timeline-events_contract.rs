@@ -21,6 +21,7 @@ fn timeline_event_commands_create_update_and_delete_events() {
         description: "The old ring broke.".to_string(),
         date_mode: "exact".to_string(),
         year: Some(1247),
+        time_order: None,
         relative_to_event_id: None,
         tags: vec!["cataclysm".to_string()],
     })

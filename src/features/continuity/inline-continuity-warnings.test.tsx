@@ -6,6 +6,8 @@
  * Covers the behavior where the app continuity review frontend behavior for Inline Continuity Warnings.
  */
 import { expect, it } from 'vitest';
+import { render } from '@testing-library/react';
+import { InlineContinuityWarningSummary } from './inline-continuity-warnings';
 
 import {
   buildInlineContinuityWarnings,
@@ -69,6 +71,60 @@ it('maps both ends of a multiline warning without changing the source citation',
   expect(warnings[0].range).toEqual({ start: 3, end: 11 });
   expect(warnings[0].sourceStart).toBe(4);
   expect(range).toEqual({ start: 4, end: 13 });
+});
+
+/** A located diagnostic cannot mark stale text, other chapters or arbitrary provider offsets. */
+it('highlights only the exact local quote for an unsupported correction', () => {
+  const source = {
+    project_id: 'book',
+    kind: 'manuscript' as const,
+    story_id: 'a',
+    document_id: 'chapter-1',
+  };
+  const local = {
+    source,
+    field: 'body',
+    quote: 'red',
+    start: 5,
+    end: 8,
+    version: 'v',
+    before: 'Blue ',
+    after: '',
+    title: 'Title',
+    story_name: 'A',
+  };
+  const foreign = {
+    ...local,
+    source: { ...source, document_id: 'other' },
+    start: 0,
+    end: 4,
+    quote: 'Blue',
+  };
+  const diagnostic: ContinuityIssue = {
+    ...issue('color', { start: 0, end: 4 }),
+    story_id: 'a',
+    verification: 'unverified',
+    evidence: [local, foreign],
+  };
+  const inspect = (content: string) =>
+    buildInlineContinuityWarnings({
+      documentId: 'chapter-1',
+      content,
+      issues: [diagnostic],
+      evidence: { color: [{ section_id: 'x', start: 0, end: 4 }] },
+    }).warnings;
+  expect(inspect('Blue red')).toEqual([
+    expect.objectContaining({
+      message: expect.stringContaining('Review only'),
+      suggestedAction: null,
+      range: { start: 5, end: 8 },
+    }),
+  ]);
+  const summary = render(
+    <InlineContinuityWarningSummary warning={inspect('Blue red')[0]} issue={diagnostic} />,
+  );
+  expect(summary.queryByText(diagnostic.suggested_action!)).not.toBeInTheDocument();
+  expect(inspect('Blue sky')).toEqual([]);
 });
 
 /** Build an open finding for the active chapter. */

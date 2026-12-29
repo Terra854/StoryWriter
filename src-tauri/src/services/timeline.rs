@@ -18,6 +18,9 @@ pub fn validate_chronology(events: &[TimelineEvent]) -> Result<(), String> {
             "relative" | "exact" | "approximate" | "unknown" => {}
             _ => return Err(format!("Event {} has an unknown date mode.", event.id)),
         }
+        if event.time_order.is_some_and(|position| position < 0 || event.date_mode != "exact") {
+            return Err("Within-year order needs an exact year and a nonnegative position.".into());
+        }
         if event.date_mode != "relative" && parent.is_some() {
             return Err(format!("Event {} has an unexpected parent.", event.id));
         }

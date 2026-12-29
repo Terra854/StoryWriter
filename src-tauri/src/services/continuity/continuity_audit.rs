@@ -1,5 +1,6 @@
 // Implements continuity-review behavior for Continuity audit. Findings and suggested edits
 // stay reviewable instead of mutating manuscript files directly.
+mod citation_repair;
 use super::finding_evidence;
 use super::record_disputes::review_record_disputes;
 use super::section_evidence::{direct_comparisons, Ledger, SceneMemory};
@@ -417,7 +418,7 @@ pub async fn run_continuity_audit(
         }
         let (context_plan, selected) =
             build_context_plan(&active_document, &context_candidates, context_limit);
-        let prepared_request = build_prepared_request(
+        let mut prepared_request = build_prepared_request(
             &active_document,
             worldbuilding_catalog.clone(),
             context_plan,
@@ -503,6 +504,24 @@ pub async fn run_continuity_audit(
         }
 
         review_record_disputes(&prepared_request, &mut parsed_response);
+        let mut citation_attempted = false;
+        if gap.is_none() && pass_index + 1 < max_passes && repair_instruction.is_none() {
+            if let Some(mut amended) = citation_repair::retry(
+                root,
+                &parsed_response,
+                &mut prepared_request,
+                pass_index + 1,
+                &mock_responses,
+                model_profile.as_ref(),
+                None,
+            )
+            .await?
+            {
+                citation_attempted = true;
+                review_record_disputes(&prepared_request, &mut amended);
+                parsed_response = amended;
+            }
+        }
         let mut build_result = continuity_issues_from_response(
             &active_document,
             &mut parsed_response,
@@ -512,6 +531,7 @@ pub async fn run_continuity_audit(
         let mut issues = build_result.issues;
 
         if gap.is_none()
+            && !citation_attempted
             && !build_result.edit_problems.is_empty()
             && can_request_model_repair(
                 pass_index,
@@ -731,8 +751,22 @@ fn section_findings(
         if citations.iter().any(|c| c.section_id != target.id && !ledger.includes(c)) {
             return Err("earlier quote outside supplied evidence");
         }
-        issue.range =
-            citations.first().map(|a| ContinuityIssueRange { start: a.start, end: a.end });
+        issue.range = citations
+            .iter()
+            .find(|c| {
+                c.section_id == target.id
+                    && issue
+                        .suggested_edit
+                        .as_ref()
+                        .and_then(|edit| edit.range.as_ref())
+                        .is_none_or(|at| c.start <= at.start && at.end <= c.end)
+                    && issue
+                        .current_fact
+                        .as_ref()
+                        .is_none_or(|fact| citation_contains(target, c, fact))
+            })
+            .or_else(|| citations.iter().find(|c| c.section_id == target.id))
+            .map(|a| ContinuityIssueRange { start: a.start, end: a.end });
         // New replies identify the disputed phrase separately from the surrounding
         // sentence. A nearby sentence about the same character is insufficient.
         let claim = if let Some(fact) = action["current_fact"].as_str() {
@@ -808,6 +842,7 @@ async fn audit_sections(
     let mut memory = SceneMemory::default();
     let mut retrieval_steps = Vec::new();
     let mut pass = 0;
+    let mut citation_attempted = false;
     let mut warnings = Vec::new();
     let mut last = None;
     push_audit_phase(
@@ -938,7 +973,40 @@ async fn audit_sections(
                 Ok((response, found))
             });
             match review {
-                Ok((response, found)) => {
+                Ok((mut response, mut found)) => {
+                    // Keep the original review if a citation retry goes outside the
+                    // target or earlier excerpts actually supplied to this section.
+                    if !citation_attempted && attempt == 0 && target_pass < max_passes {
+                        if let Some(mut amended) = citation_repair::retry(
+                            root,
+                            &response,
+                            prepared,
+                            pass,
+                            mock_responses,
+                            profile,
+                            Some(target.id.clone()),
+                        )
+                        .await?
+                        {
+                            pass += 1;
+                            citation_attempted = true;
+                            review_record_disputes(prepared, &mut amended);
+                            if let Ok(updated) = section_findings(
+                                doc,
+                                &workspace,
+                                prepared,
+                                &local,
+                                target,
+                                &sections[..index],
+                                &ledger,
+                                &mut amended,
+                                &coverage,
+                            ) {
+                                response = amended;
+                                found = updated;
+                            }
+                        }
+                    }
                     for (issue, citations) in found {
                         if !coverage.evidence.contains_key(&issue.id) {
                             coverage.evidence.insert(issue.id.clone(), citations);
@@ -1654,8 +1722,21 @@ fn continuity_issues_from_response(
                 continue;
             }
             let citations = direct_citations(&active_document.content, action, &issue);
-            issue.range =
-                citations.first().map(|c| ContinuityIssueRange { start: c.start, end: c.end });
+            issue.range = citations
+                .iter()
+                .find(|c| {
+                    issue
+                        .suggested_edit
+                        .as_ref()
+                        .and_then(|edit| edit.range.as_ref())
+                        .is_none_or(|at| c.start <= at.start && at.end <= c.end)
+                        && issue.current_fact.as_ref().is_none_or(|fact| {
+                            slice_by_utf16_range(&active_document.content, c.start, c.end)
+                                .is_some_and(|q| q.contains(fact))
+                        })
+                })
+                .or_else(|| citations.first())
+                .map(|c| ContinuityIssueRange { start: c.start, end: c.end });
             // Keep identical descriptions in distinct passages independently selectable.
             if action.get("id").is_none() || coverage.evidence.contains_key(&issue.id) {
                 issue.id = deterministic_continuity_issue_id(
@@ -1834,6 +1915,7 @@ fn continuity_issue_to_action(issue: &ContinuityIssue) -> Value {
     action.insert("document_id".to_string(), Value::String(issue.document_id.clone()));
     action.insert("severity".to_string(), Value::String(issue.severity.clone()));
     action.insert("message".to_string(), Value::String(issue.message.clone()));
+    action.insert("claim_kind".into(), json!(issue.claim_kind));
     if let Some(range) = issue.range.as_ref() {
         action.insert("range".to_string(), json!(range));
     }
@@ -2039,6 +2121,9 @@ fn canonical_continuity_issue_action(action: &Value) -> Option<Value> {
         )),
     );
     canonical.insert("message".to_string(), Value::String(message));
+    if let Some(kind) = action.get("claim_kind") {
+        canonical.insert("claim_kind".into(), kind.clone());
+    }
     if let Some(records) = action.get("conflicting_records").filter(|v| v.is_array()) {
         canonical.insert("conflicting_records".into(), records.clone());
     }
@@ -2322,6 +2407,7 @@ fn continuity_issue_from_action(
         evidence: Vec::new(),
         dependencies: Vec::new(),
         verification: "unverified".into(),
+        claim_kind: String::new(),
         id,
         document_id,
         range,

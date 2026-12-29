@@ -1,0 +1,53 @@
+/* Keep long proposals scrollable without covering the manuscript or the review controls. */
+.replacement-review {
+  flex: none;
+  max-height: 28vh;
+  overflow: auto;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-hi);
+  background: var(--surface-1);
+  font-size: 12px;
+}
+.replacement-review > div + div {
+  margin-top: 12px;
+}
+.replacement-review .joined-passage {
+  margin: 0 0 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.replacement-review mark {
+  color: inherit;
+  background: color-mix(in oklab, var(--accent) 24%, transparent);
+}
+.replacement-review [role='alert'] {
+  margin: 4px 0;
+  font-weight: 700;
+}
+.replacement-review .ai-staged-edit-actions {
+  flex-wrap: wrap;
+}
+.replacement-review dialog {
+  box-sizing: border-box;
+  width: min(540px, 90vw);
+  max-height: 80vh;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text-hi);
+  background: var(--surface-1);
+}
+.replacement-review dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.replacement-review textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 7em;
+  margin: 8px 0;
+  color: var(--text-hi);
+  background: var(--surface-0);
+}

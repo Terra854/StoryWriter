@@ -15,12 +15,14 @@ pub struct StoryContext {
     pub caused_by: Vec<FactCause>,
 }
 
-/// A viewpoint gains access at the start of the author-selected story year.
+/// A viewpoint gains access at the authored year and optional within-year position.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FactKnowledge {
     pub entry_id: String,
     pub learned_year: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_order: Option<i32>,
 }
 
 /// A directed, author-named relationship from the owner of this fact to another entry.
@@ -50,6 +52,11 @@ pub struct WorldFact {
     pub status: String,
     pub valid_from: Option<i32>,
     pub valid_to: Option<i32>,
+    /// Boundary positions are unknown when omitted, including in year-only projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to_order: Option<i32>,
     pub confidence: f32,
     /// A named source can optionally point to exact author-selected words.
     #[serde(default, skip_serializing_if = "Option::is_none")]

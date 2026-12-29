@@ -17,6 +17,9 @@ pub struct TimelineEvent {
     pub date_mode: String,
     #[serde(default)]
     pub year: Option<i32>,
+    /// Authored position within an exact year. A missing position never means zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_order: Option<i32>,
     #[serde(default)]
     pub relative_to_event_id: Option<String>,
     #[serde(default)]

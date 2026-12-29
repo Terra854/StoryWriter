@@ -193,8 +193,9 @@
         "related_fact_ids": [],
         "suggested_action": "Clarify the exception or keep Lyra inside.",
         "suggested_edit": {
-          "original_text": "Lyra leaves the Citadel.",
-          "replacement_text": "Lyra remains inside the Citadel.",
+          "original_text": "Lyra leaves the Citadel",
+          "replacement_text": "Lyra remains inside the Citadel",
+          "range": { "start": 11, "end": 34 },
           "review_mode": "replace"
         },
         "status": "open"

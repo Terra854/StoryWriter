@@ -31,6 +31,8 @@ const mocks = vi.hoisted(() => ({
   saveManuscriptText: vi.fn(),
   saveAllResult: vi.fn(),
   beginBatch: vi.fn(),
+  listBatches: vi.fn(),
+  compareBatch: vi.fn(),
   recordRow: vi.fn(),
   finishBatch: vi.fn(),
   autosaveMode: vi.fn(),
@@ -42,9 +44,11 @@ const mocks = vi.hoisted(() => ({
   setActiveModelProfile: vi.fn(),
 }));
 
-vi.mock('./features/editor/save-batch', () => ({
+vi.mock('./features/editor/save-batch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./features/editor/save-batch')>()),
   beginSaveBatch: (...args: unknown[]) => mocks.beginBatch(...args),
-  listSaveBatches: async () => ({ records: [], damaged: 0 }),
+  listSaveBatches: (...args: unknown[]) => mocks.listBatches(...args),
+  compareSaveBatch: (...args: unknown[]) => mocks.compareBatch(...args),
 }));
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
@@ -345,7 +349,13 @@ const chapterTwo = {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.autosaveMode.mockReturnValue('manual');
-  mocks.beginBatch.mockResolvedValue({ record: mocks.recordRow, finish: mocks.finishBatch });
+  mocks.beginBatch.mockResolvedValue({
+    operation: 'interrupted',
+    record: mocks.recordRow,
+    finish: mocks.finishBatch,
+  });
+  mocks.listBatches.mockResolvedValue({ records: [], damaged: 0 });
+  mocks.compareBatch.mockResolvedValue([]);
   mocks.recordRow.mockResolvedValue(undefined);
   mocks.finishBatch.mockResolvedValue(undefined);
   Object.defineProperty(window, '__TAURI_INTERNALS__', {
@@ -1030,20 +1040,76 @@ it('blocks all writes when the private batch record cannot be created', async ()
   expect(mocks.saveAllResult).toHaveBeenCalledWith(false);
 });
 
+/** Return an unattempted checkpoint whose disk and live draft still match their original guards. */
+function offerReviewedRetry(number: number, diskVersion: string) {
+  const documentId = 'chapter-' + number;
+  const id = 'story-main:' + documentId;
+  const title = 'Chapter ' + number;
+  const target = {
+    id,
+    title,
+    documentId,
+    storyId: 'story-main',
+    entryId: null,
+    status: 'skipped',
+    expectedVersion: diskVersion,
+    submission: { text: 'fingerprint', draft: 'fingerprint' },
+  };
+  mocks.listBatches.mockResolvedValue({
+    records: [{ operation: 'interrupted', revision: 1, started: 0, targets: [target] }],
+    damaged: 0,
+  });
+  const row = {
+    id,
+    disk: { id, title, diskVersion, content: 'before' },
+    liveMatches: true,
+    diskTextMatches: false,
+  };
+  mocks.compareBatch.mockResolvedValue([row]);
+  return row;
+}
+
 it('keeps an unattempted draft out of autosave after a conflict until the author retries', async () => {
   mocks.autosaveMode.mockReturnValue('focus-change');
   mocks.focusProjectDocument.mockResolvedValueOnce({ ...chapterTwo, disk_version: 'second' });
   mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
   await editTwoChapters();
+  offerReviewedRetry(2, 'second');
   fireEvent.click(screen.getByText('Save every draft'));
   await screen.findByText('Chapter 2 — skipped');
   fireEvent.blur(window);
   expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByText('Retry Chapter 2'));
+  fireEvent.click(await screen.findByText('Compare saved drafts'));
+  fireEvent.click(await screen.findByText('Retry Chapter 2'));
   await screen.findByText('Chapter 2 — saved');
+  expect(mocks.compareBatch).toHaveBeenCalledTimes(2);
   expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(2);
   expect(screen.getByText('Chapter 1 — conflicted')).toBeInTheDocument();
 });
+
+it.each(['external save', 'newer typing'])(
+  'stops a reviewed retry when %s races the final comparison',
+  async (race) => {
+    mocks.focusProjectDocument.mockResolvedValueOnce({ ...chapterTwo, disk_version: 'second' });
+    mocks.saveManuscriptText.mockRejectedValueOnce(new Error('save_conflict'));
+    await editTwoChapters();
+    const row = offerReviewedRetry(2, 'second');
+    fireEvent.click(screen.getByText('Save every draft'));
+    fireEvent.click(await screen.findByText('Compare saved drafts'));
+    const pending = pendingSave();
+    mocks.compareBatch.mockReturnValueOnce(pending.promise);
+    fireEvent.click(await screen.findByText('Retry Chapter 2'));
+    if (race === 'newer typing') fireEvent.click(screen.getByText('Dirty current'));
+    await act(async () =>
+      pending.finish([
+        race === 'external save' ? { ...row, disk: { ...row.disk, diskVersion: 'new' } } : row,
+      ]),
+    );
+    expect(await screen.findByText(/Compare again before retrying/)).toBeInTheDocument();
+    expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
+  },
+);
 
 it('does not label an attempted write as skipped when newer typing races its conflict', async () => {
   await editTwoChapters();
@@ -1155,9 +1221,11 @@ it('reports failed recovery cleanup separately from the two committed chapters',
 
 it('checkpoints every dirty tab first and reports the conflict and unattempted tab for retry', async () => {
   await editTwoChapters();
+  offerReviewedRetry(3, 'third');
   mocks.focusProjectDocument.mockResolvedValueOnce({
     ...chapterTwo,
     document_id: 'chapter-3',
+    disk_version: 'third',
     content: 'Three',
     title: 'Chapter 3',
   });
@@ -1182,14 +1250,14 @@ it('checkpoints every dirty tab first and reports the conflict and unattempted t
   expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
   fireEvent.click(screen.getByText('Review Chapter 2'));
   expect(screen.getByText('Active: Chapter 2')).toBeInTheDocument();
-  fireEvent.click(screen.getByText('Retry Chapter 3'));
+  fireEvent.click(await screen.findByText('Compare saved drafts'));
+  fireEvent.click(await screen.findByText('Retry Chapter 3'));
   await screen.findByText('Chapter 3 — saved');
   expect(screen.getByText('Chapter 2 — conflicted')).toBeInTheDocument();
   expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(3);
   expect(mocks.saveManuscriptText.mock.calls[2][1].documentId).toBe('chapter-3');
-  fireEvent.click(screen.getByText('Retry unsaved documents'));
-  await screen.findByText('Chapter 2 — saved');
-  expect(mocks.saveManuscriptText).toHaveBeenCalledTimes(4);
+  expect(screen.queryByText('Retry unsaved documents')).toBeNull();
+  expect(screen.queryByText('Retry Chapter 2')).toBeNull();
 });
 
 it('retries unreadable tabs in the saved order without replacing a draft or losing selection', async () => {

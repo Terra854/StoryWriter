@@ -55,6 +55,8 @@ fn edit_world_entry_commands_save_details_and_stage_ai_proposals() {
             status: Some("accepted".to_string()),
             valid_from: None,
             valid_to: None,
+            valid_from_order: None,
+            valid_to_order: None,
             confidence: Some(0.9),
         }],
     })

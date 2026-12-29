@@ -1,5 +1,7 @@
 /** Edit and compare the knowledge, relationships and direct causes recorded on one accepted fact. */
 import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import { TimeOrderField } from './time-order-field';
+import { orderedYear } from './chronology';
 import { readWorldEntry } from './edit-world-entries.api';
 import type {
   FactStoryContext,
@@ -20,7 +22,7 @@ function evidence(fact: WorldEntryFactDraft) {
   return [
     fact.predicate + ': ' + fact.value,
     fact.source,
-    fact.valid_from != null ? 'from ' + fact.valid_from : '',
+    fact.valid_from != null ? 'from ' + orderedYear(fact.valid_from, fact.valid_from_order) : '',
   ]
     .filter(Boolean)
     .join(' · ');
@@ -43,7 +45,7 @@ export function FactConnectionSummary({
     <div className="fact-links">
       {value.known_by.map((row, i) => (
         <div key={'k' + i}>
-          Known by {name(row.entry_id)} from year {row.learned_year}
+          Known by {name(row.entry_id)} from year {orderedYear(row.learned_year, row.learned_order)}
         </div>
       ))}
       {!value.known_by.length && showEmpty && (
@@ -239,8 +241,9 @@ export function FactConnectionEditor({
           <fieldset disabled={busy} onChange={() => setError('')}>
             <legend>Character knowledge</legend>
             <p>
-              Only listed viewpoints can use this fact from the year shown. Leave this list empty to
-              make it unrestricted.
+              Only listed viewpoints can use this fact from the time shown. Leave this list empty to
+              make it unrestricted. An unknown learning order cannot confirm knowledge earlier in
+              the same year.
             </p>
             {known_by.map((row, i) => {
               const change = (next: typeof row) =>
@@ -261,9 +264,21 @@ export function FactConnectionEditor({
                       min={fact.valid_from ?? -2147483648}
                       max="2147483647"
                       value={Number.isNaN(row.learned_year) ? '' : row.learned_year}
-                      onChange={(e) => change({ ...row, learned_year: e.target.valueAsNumber })}
+                      onChange={(e) =>
+                        change({
+                          ...row,
+                          learned_year: e.target.valueAsNumber,
+                          ...(e.target.value === '' ? { learned_order: null } : {}),
+                        })
+                      }
                     />
                   </label>
+                  <TimeOrderField
+                    label="Learned at order"
+                    value={row.learned_order}
+                    disabled={!Number.isInteger(row.learned_year)}
+                    onChange={(learned_order) => change({ ...row, learned_order })}
+                  />
                   <button
                     type="button"
                     className="rev-act"

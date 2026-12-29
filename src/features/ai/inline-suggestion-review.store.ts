@@ -11,6 +11,7 @@ import type {
   InlineSuggestionReviewSuggestion,
 } from './inline-suggestion-review.types';
 import { revisionSplice } from '../revisions/revision-history.store';
+import { inspectReplacements, joinedReview } from './replacement-joins';
 
 /**
  * Performs the resolve Inline Suggestion Review operation used by the Inline suggestion review
@@ -77,7 +78,36 @@ export function stageInlineReview(
 ) {
   if (!targetId || !suggestion || (suggestion.targetId && suggestion.targetId !== targetId))
     return null;
-  return resolveInlineSuggestionReview(content, { ...suggestion, targetId });
+  const resolved = resolveInlineSuggestionReview(content, { ...suggestion, targetId });
+  if (!resolved || resolved[revisionSplice]) return resolved;
+  return { ...resolved, [joinedReview]: inspectReplacements(content, resolved) };
+}
+
+/** Change one pending proposal only. Staging again rechecks all ranges, retains
+ * evidence and audit bindings, and gives the author a fresh preview before applying. */
+export function reviseInlineProposal(
+  suggestion: InlineSuggestionReviewSuggestion,
+  hunkId: string,
+  replacement: string,
+): InlineSuggestionReviewSuggestion | null {
+  if (suggestion[revisionSplice] || !suggestion[joinedReview]) return null;
+  const hunk = suggestion.hunks.find((item) => item.id === hunkId);
+  if (
+    !hunk ||
+    !replacement.trim() ||
+    replacement === hunk.originalText ||
+    replacement === hunk.replacementText
+  )
+    return null;
+  const hunks = suggestion.hunks.map((item) =>
+    item.id === hunkId ? { ...item, replacementText: replacement } : item,
+  );
+  return {
+    ...suggestion,
+    hunks,
+    replacementText: hunks.map((item) => item.replacementText).join('\n\n'),
+    [joinedReview]: undefined,
+  };
 }
 
 /** Reject stale sets atomically. A unique move is a new diff and still needs approval. */
@@ -85,6 +115,7 @@ export function reviewInlineAcceptance(
   content: string,
   suggestion: InlineSuggestionReviewSuggestion,
   targetId: string,
+  acknowledged?: InlineSuggestionReviewSuggestion,
 ) {
   if (!targetId || suggestion?.targetId !== targetId) return { status: 'invalid' as const };
   const current = stageInlineReview(content, suggestion, targetId);
@@ -99,5 +130,27 @@ export function reviewInlineAcceptance(
     );
   });
   if (relocated) return { status: 'relocated' as const, suggestion: current };
+  if (!current[revisionSplice]) {
+    const preview = current[joinedReview];
+    const original = suggestion[joinedReview];
+    if (
+      !preview ||
+      !original ||
+      preview.length !== original.length ||
+      preview.some((join, index) => {
+        const old = original[index];
+        return (
+          join.id !== old.id ||
+          join.before !== old.before ||
+          join.after !== old.after ||
+          join.replacement !== old.replacement
+        );
+      })
+    )
+      return { status: 'changed' as const, suggestion: current };
+    // Only the explicit acknowledgement beside this exact preview can override a warning.
+    if (preview.some((join) => join.warnings.length) && acknowledged !== suggestion)
+      return { status: 'warning' as const };
+  }
   return { status: 'accepted' as const, content: applyInlineSuggestionReview(content, current) };
 }

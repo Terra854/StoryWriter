@@ -87,12 +87,21 @@ pub fn reject_world_entry_edit_proposal(
     crate::services::world_store::edit_world_entries::reject_world_entry_edit_proposal(request)
 }
 
-/// Change one proposal or set the context of an author-approved fact under a version check.
+/// Check the presence of every boundary for an explicit timing edit. Serde normally
+/// maps both an omitted optional field and an intentional clear to `None` in old requests.
 #[tauri::command]
 pub fn review_world_fact(
-    request: crate::models::world_store_edit_world_entries::ReviewWorldFactRequest,
+    request: serde_json::Value,
     loaded_documents: Option<Vec<crate::models::search_result::SearchLoadedDocument>>,
 ) -> Result<WorldEntryDetailsResponse, String> {
+    if request["action"] == "timing"
+        && ["valid_from", "valid_to", "valid_from_order", "valid_to_order"]
+            .iter()
+            .any(|key| request.get(*key).is_none())
+    {
+        return Err("Review both timing boundaries before saving.".into());
+    }
+    let request = serde_json::from_value(request).map_err(|_| "Invalid fact review request.")?;
     crate::services::world_store::edit_world_entries::review_world_fact_with_drafts(
         request,
         loaded_documents.as_deref().unwrap_or(&[]),

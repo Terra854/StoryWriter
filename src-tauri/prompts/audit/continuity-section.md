@@ -13,10 +13,11 @@ Return only this JSON structure:
   "user_visible_text":"Reviewed this section.",
   "proposed_actions":[{
     "action_type":"create_continuity_issue",
+    "claim_kind":"record_conflict",
     "current_fact":"Exact disputed words from the CURRENT sentence",
     "severity":"High",
     "message":"Explain how the stated value conflicts with a record or earlier value.",
-    "evidence":[{"section_id":"CURRENT","quote":"One exact sentence copied from the current manuscript target."}],
+    "evidence":[{"section_id":"CURRENT","quote":"One exact sentence copied from the current manuscript target."},{"source_id":"world-entry:ID","quote":"Exact supporting sentence from the supplied record."}],
     "suggested_action":"Advice for the author."
   }],
   "metadata":{"evidence_quotes":["Short verbatim manuscript sentence establishing a fact for later scenes."]},
@@ -25,4 +26,5 @@ Return only this JSON structure:
 }
 
 Use an empty proposed_actions array for no conflicts. Severity is High, Warning or Info.
+For claim_kind "record_conflict" include both quotes as shown. For "internal_contradiction" quote two distinct, non-overlapping manuscript passages instead. For an isolated concern use "observation" with the target quote and omit suggested_edit. An edit target alone never counts as evidence.
 For EVERY finding, first cite a unique verbatim passage in the current target using section_id "CURRENT". For a cross-scene conflict append a second evidence object with the earlier section-N id and exact earlier quote. For another chapter or record add a separate evidence object with source_id from its loaded label and quote copied exactly from that excerpt. Include up to three short target sentences in metadata.evidence_quotes, favoring enduring traits, identities and object descriptions. Do not propose edits to earlier sections.

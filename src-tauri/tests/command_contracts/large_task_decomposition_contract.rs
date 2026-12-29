@@ -370,15 +370,15 @@ fn decomposed_continuity_audit_reports_route_trace_and_persists_issue_state() {
     let project = project_lifecycle::create_project(parent.path(), "Large Continuity")
         .expect("create project");
     let manuscript = format!(
-        "# Scene 1\n\nLyra leaves the Citadel.\n\n# Scene 2\n\n{}Lyra leaves again.",
+        "# Scene 1\n\nLyra never leaves the Citadel. Lyra leaves the Citadel.\n\n# Scene 2\n\n{}Lyra leaves again.",
         "Filler paragraph.\n\n".repeat(180)
     );
     project_lifecycle::save_document(&project.path, "story-main", "chapter-1", &manuscript)
         .expect("save document");
     let issue = json!({"action_type":"create_continuity_issue","severity":"High",
-        "message":"Lyra leaves despite canon saying she never leaves.",
+        "message":"Lyra leaves despite the prior claim she never leaves.",
         "suggested_action":"Rewrite the departure.",
-        "evidence":[{"section_id":"section-1","quote":"Lyra leaves the Citadel."}],
+        "claim_kind":"internal_contradiction","evidence":[{"section_id":"section-1","quote":"Lyra never leaves the Citadel."},{"section_id":"section-1","quote":"Lyra leaves the Citadel."}],
         "suggested_edit":{"original_text":"Lyra leaves the Citadel.","replacement_text":"Lyra remains inside the Citadel.","review_mode":"replace"}});
     let audit = || {
         run(&project.path, vec![reply(json!([issue]), json!([])), reply(json!([]), json!([]))]).0
@@ -470,7 +470,7 @@ fn duplicate_owners() -> (tempfile::TempDir, String) {
             &project.path,
             story,
             "chapter-1",
-            "# First\n\n🌊 The ferry left Monday.\n\n# Second\n\nThe tide fell.",
+            "# First\n\n🌊 The ferry left Monday. The ferry only runs on Friday.\n\n# Second\n\nThe tide fell.",
         )
         .unwrap();
     }
@@ -496,13 +496,22 @@ fn ignore(
 /// A project-wide legacy row cannot be guessed into one of two current owners.
 #[test]
 fn same_chapter_decisions_are_qualified_and_route_independent() {
+    // Reconnecting an author decision requires both sides of the schedule conflict.
+    let supported = |message| {
+        let mut action = warning(message);
+        action["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"quote":"The ferry only runs on Friday."}));
+        action
+    };
     let (_temp, root) = duplicate_owners();
     let audit = |story| {
         review_with(
             &root,
             story,
             false,
-            vec![reply(json!([warning("Check departure.")]), json!([]))],
+            vec![reply(json!([supported("Check departure.")]), json!([]))],
         )
         .0
     };
@@ -522,7 +531,10 @@ fn same_chapter_decisions_are_qualified_and_route_independent() {
         &root,
         "story-main",
         true,
-        vec![reply(json!([warning("Schedule mismatch.")]), json!([])), reply(json!([]), json!([]))],
+        vec![
+            reply(json!([supported("Schedule mismatch.")]), json!([])),
+            reply(json!([]), json!([])),
+        ],
     )
     .0;
     assert_eq!(sections.route_mode, "decomposed");
@@ -701,7 +713,7 @@ fn legacy_decision_with_one_exact_owner_remains_reviewable() {
         &project.path,
         "story-main",
         "chapter-1",
-        "The ferry left Monday.",
+        "The ferry left Monday. The ferry only runs on Friday.",
     )
     .unwrap();
     let path = std::path::Path::new(&project.path).join("ai/continuity-issue-states.json");
@@ -711,6 +723,10 @@ fn legacy_decision_with_one_exact_owner_remains_reviewable() {
     .to_string();
     std::fs::write(&path, &old).unwrap();
     let mut finding = warning("Departure date.");
+    finding["evidence"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"quote":"The ferry only runs on Friday."}));
     finding["id"] = json!("older-finding");
     let (result, _) =
         review_with(&project.path, "story-main", false, vec![reply(json!([finding]), json!([]))]);
@@ -754,13 +770,12 @@ fn denied_structured_request_cannot_hide_behind_a_valid_sibling() {
 fn concurrent_story_decisions_preserve_both_owners() {
     let (_temp, root) = duplicate_owners();
     let requests = ["story-main", "story-other"].map(|story| {
-        let result = review_with(
-            &root,
-            story,
-            false,
-            vec![reply(json!([warning("Check departure.")]), json!([]))],
-        )
-        .0;
+        let mut finding = warning("Check departure.");
+        finding["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"quote":"The ferry only runs on Friday."}));
+        let result = review_with(&root, story, false, vec![reply(json!([finding]), json!([]))]).0;
         ignore(&root, &result.issues[0])
     });
     let barrier = std::sync::Barrier::new(2);
@@ -782,4 +797,53 @@ fn concurrent_story_decisions_preserve_both_owners() {
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0]["source"]["story_id"], rows[1]["source"]["story_id"]);
     assert!(rows.iter().all(|row| row["status"] == "ignored"));
+}
+
+/// The later passage is the correction target even when the first citation sorts earlier.
+/// The optional missing-quote retry must not retrieve a new chapter or replace the edit.
+#[test]
+fn both_routes_preserve_later_targets_and_repair_only_missing_citations() {
+    let (_temp, root) = duplicate_owners();
+    let manuscript =
+        "# First\n\n🌊 The lamp was blue. The lamp was red.\n\n# Second\n\nThe tide fell.";
+    project_lifecycle::save_document(&root, "story-main", "chapter-1", manuscript).unwrap();
+    let incomplete = json!({"action_type":"create_continuity_issue","message":"Conflicting lamp colors.",
+        "claim_kind":"internal_contradiction","current_fact":"red",
+        "evidence":[{"quote":"The lamp was red."}],
+        "suggested_edit":{"original_text":"red","replacement_text":"blue"}});
+    let mut complete = incomplete.clone();
+    complete["evidence"] = json!([{"quote":"The lamp was blue."},{"quote":"The lamp was red."}]);
+    complete["suggested_edit"]["replacement_text"] = json!("unrelated");
+    for sections in [false, true] {
+        for repaired in [false, true] {
+            let second = if repaired {
+                reply(json!([complete]), json!([]))
+            } else {
+                need("manuscript/story-other/chapter-1")
+            };
+            let (result, bodies) = review_with(
+                &root,
+                "story-main",
+                sections,
+                vec![reply(json!([incomplete]), json!([])), second, reply(json!([]), json!([]))],
+            );
+            assert_eq!(bodies.len(), 2 + usize::from(sections));
+            assert!(bodies[1].to_string().contains("Citation repair only"));
+            assert!(result.retrieval_steps.is_empty());
+            let issue = &result.issues[0];
+            let range = issue.range.as_ref().unwrap();
+            assert_eq!(
+                range.start,
+                manuscript.split_once("The lamp was red.").unwrap().0.encode_utf16().count()
+            );
+            assert_eq!(issue.verification == "verified", repaired);
+            assert_eq!(
+                issue.suggested_edit.as_ref().map(|e| e.replacement_text.as_str()),
+                repaired.then_some("blue")
+            );
+            if !repaired {
+                assert!(update_continuity_issue_state(ignore(&root, issue)).is_err());
+            }
+        }
+    }
 }

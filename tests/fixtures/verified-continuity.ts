@@ -61,6 +61,7 @@ export function verifiedContinuity(
   const finding = {
     story_id: document.story_id,
     verification: 'verified' as const,
+    claim_kind: 'record_conflict' as const,
     interpretation: version('research'),
     range: { start, end },
     evidence,

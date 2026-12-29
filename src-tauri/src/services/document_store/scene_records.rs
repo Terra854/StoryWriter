@@ -44,6 +44,7 @@ fn readable_plan(plan: &Value) -> bool {
         fields.iter().all(|(key, value)| match key.as_str() {
             "title" | "notes" | "status" => value.is_string(),
             "pov" | "location" | "event" => value.is_null() || value.is_string(),
+            "time_order" => value.is_null() || value.as_u64().is_some_and(|n| n <= i32::MAX as u64),
             "year" | "offset" => {
                 value.is_null() || value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
             }
@@ -287,6 +288,7 @@ fn checked_plan(
     for (key, v) in fields {
         let valid = match key.as_str() {
             "title" | "notes" | "status" => v.is_string(),
+            "time_order" => v.is_null() || v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
             "year" | "offset" => {
                 v.is_null() || v.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
             }
@@ -313,6 +315,9 @@ fn checked_plan(
     }
     if !merged["year"].is_null() && !merged["event"].is_null() {
         return Err("Choose a year or an event.".into());
+    }
+    if !merged["time_order"].is_null() && merged["year"].is_null() && merged["event"].is_null() {
+        return Err("Set a scene year or timeline event before its within-year order.".into());
     }
     Ok(merged)
 }
@@ -367,5 +372,27 @@ pub(super) fn edit_plan(
     }
     collection.store(&mut raw, &chapter.body)?;
     chapter.raw = super::structural::pretty(&raw)?;
+    Ok(())
+}
+
+/// Keep unknown and zero distinct, including when editing only one property of a plan.
+#[cfg(test)]
+#[test]
+fn authored_order_requires_a_date_and_survives_unrelated_plan_edits() -> Result<(), String> {
+    use crate::services::project_store::project_lifecycle::{create_project, read_workspace};
+    let temp = tempfile::tempdir().unwrap();
+    let project = create_project(temp.path(), "Ordered scenes")?;
+    let ws = read_workspace(&project.path)?;
+    let empty = json!({});
+    let plan = checked_plan(&json!({"year":-1, "time_order":0}), &empty, &ws)?;
+    let updated = checked_plan(&json!({"title":"First"}), &plan, &ws)?;
+    assert_eq!(updated["time_order"], 0);
+    let cleared = checked_plan(&json!({"time_order":null}), &updated, &ws)?;
+    assert!(cleared["time_order"].is_null());
+    assert!(checked_plan(&json!({"time_order":0}), &empty, &ws).is_err());
+    assert!(checked_plan(&json!({"year":null}), &plan, &ws).is_err());
+    for invalid in [json!(-1), json!(1.2), json!(2147483648_u64), json!("2")] {
+        assert!(checked_plan(&json!({"time_order":invalid}), &plan, &ws).is_err());
+    }
     Ok(())
 }

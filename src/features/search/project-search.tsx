@@ -5,6 +5,7 @@
 import * as React from 'react';
 import type { SceneSuggestion } from '../editor/scene-defaults';
 import { ScenePolicyFields } from './scene-policy';
+import { orderedYear } from '../world/chronology';
 import type { EvidenceAnchor, ScenePolicy } from './story-memory.types';
 
 import { Icon } from '../../app/storywriter-ui/icons';
@@ -365,7 +366,7 @@ function ProjectSearchSession({
               setPendingPolicy(null);
             }}
           >
-            Use {scene.label} · year {scene.policy.cutoff}
+            Use {scene.label} · year {orderedYear(scene.policy.cutoff, scene.policy.cutoff_order)}
           </button>
         )}
         {scene?.mixed && (
@@ -400,7 +401,7 @@ function ProjectSearchSession({
             </label>
             <p>
               {strictScene
-                ? 'Notes and unsaved prose are withheld. Every scene in a chapter must be dated by the cutoff and match the chosen viewpoint.'
+                ? 'Notes and unsaved prose are withheld. Supporting passages need a verified date by the cutoff and the chosen viewpoint.'
                 : 'Prose and notes may reveal later events or details the viewpoint character has yet to learn.'}
             </p>
           </div>

@@ -4,6 +4,7 @@ import type {
   WorldEntryDetails,
   WorldEntryFactDraft,
 } from './edit-world-entries.types';
+import { earlier, validOrder } from './chronology';
 import type { reviewWorldFact } from './edit-world-entries.api';
 
 /** A context save always replaces all three lists, including deliberately removed links. */
@@ -56,7 +57,12 @@ export function readConnections(fact: WorldEntryFactDraft): FactStoryContext | n
   )
     return null;
   if (
-    known_by.some((r) => typeof r?.entry_id !== 'string' || !Number.isInteger(r.learned_year)) ||
+    known_by.some(
+      (r) =>
+        typeof r?.entry_id !== 'string' ||
+        !Number.isInteger(r.learned_year) ||
+        !validOrder(r.learned_order),
+    ) ||
     relationships.some((r) => typeof r?.entry_id !== 'string' || typeof r.label !== 'string') ||
     caused_by.some((r) => typeof r?.entry_id !== 'string' || typeof r.fact_id !== 'string')
   )
@@ -80,7 +86,7 @@ export function causeCandidates(owner: string, fact: WorldEntryFactDraft, target
       !['invalid', 'disputed'].includes(target.assessments?.[index]?.classification ?? '') &&
       (row.status === 'accepted' || row.status === 'canon') &&
       (target.entry.id !== owner || row.id !== fact.id) &&
-      (fact.valid_from == null || row.valid_from == null || row.valid_from <= fact.valid_from),
+      !earlier(fact.valid_from, fact.valid_from_order, row.valid_from, row.valid_from_order),
   );
 }
 
@@ -107,8 +113,11 @@ export function reviewConnections(
       row.learned_year > 2147483647
     )
       return 'Enter a whole year for each character.';
+    if (!validOrder(row.learned_order)) return 'Enter a whole learning order from 0 to 2147483647.';
     if (fact.valid_from != null && row.learned_year < fact.valid_from)
       return 'A character cannot learn the fact before its start year.';
+    if (earlier(row.learned_year, row.learned_order, fact.valid_from, fact.valid_from_order))
+      return 'A character cannot learn the fact before its starting order.';
   }
   const relationships = draft.relationships.map((row) => ({ ...row, label: row.label.trim() }));
   for (const row of relationships) {

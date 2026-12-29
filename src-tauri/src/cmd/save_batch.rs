@@ -13,6 +13,10 @@ use std::{
 use tauri::Manager;
 use uuid::Uuid;
 
+#[path = "save_batch_review.rs"]
+mod review;
+use review::{Comparison, Fingerprint, Scope, Snapshot};
+
 /// Serialize the read/check/replace step across windows. No project content is written here.
 static RECEIPTS: Mutex<()> = Mutex::new(());
 
@@ -28,6 +32,9 @@ struct Target {
     generation: u64,
     session: String,
     expected_version: Option<String>,
+    /// Legacy receipts have no trustworthy indication of the submitted title and text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission: Option<Fingerprint>,
     status: Status,
     committed_version: Option<String>,
     warning: bool,
@@ -45,7 +52,7 @@ enum Status {
 }
 
 /// Keep versioned acknowledgements, never free-form errors, prompts or manuscript bodies.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Receipt {
     operation: Uuid,
@@ -59,6 +66,7 @@ pub struct Receipt {
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 enum Action {
     List,
+    Compare { batch: Receipt, live: Vec<Snapshot> },
     Begin { batch: Receipt },
     Update { batch: Receipt },
     Dismiss { operation: Uuid, revision: u64 },
@@ -79,17 +87,22 @@ impl Receipt {
     /// Reject damaged identities, duplicate targets, missing sessions and ambiguous outcomes.
     fn validate(&self) -> Result<(), String> {
         let mut ids = HashSet::new();
+        let component = |s: &str| !matches!(s, "" | "." | "..") && !s.contains(['/', '\\', ':']);
         if self.targets.is_empty()
             || self.targets.iter().any(|t| {
                 let valid = match (&t.story_id, &t.document_id, &t.entry_id) {
                     (Some(s), Some(d), None) => {
-                        !s.is_empty() && !d.is_empty() && t.id == format!("{s}:{d}")
+                        component(s)
+                            && component(d)
+                            && s != "world-entry"
+                            && t.id == format!("{s}:{d}")
                     }
-                    (None, None, Some(e)) => !e.is_empty() && t.id == format!("world-entry:{e}"),
+                    (None, None, Some(e)) => component(e) && t.id == format!("world-entry:{e}"),
                     _ => false,
                 };
                 !valid
                     || t.session.is_empty()
+                    || t.submission.as_ref().is_some_and(|f| !f.valid())
                     || !ids.insert(&t.id)
                     || (t.status != Status::Saved && t.committed_version.is_some())
             })
@@ -122,15 +135,40 @@ impl Receipt {
 pub struct History {
     records: Vec<Receipt>,
     damaged: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    comparisons: Vec<Comparison>,
 }
 
 /// Use only native UUIDs as filenames. Damaged records remain on disk for manual recovery.
-fn apply(dir: &Path, action: Action) -> Result<History, String> {
+fn apply_in(dir: &Path, action: Action, scope: Option<&Scope<'_>>) -> Result<History, String> {
     let _guard = RECEIPTS.lock().map_err(|_| "Recovery records are busy.")?;
     let path = |id: Uuid| dir.join(format!("{id}.json"));
     let io = |e: std::io::Error| e.to_string();
     let changed = "This Save All record changed. Reopen the project to refresh it.";
+    if dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink) {
+        return Err("Redirected Save All recovery folder.".into());
+    }
+    let stored = |id: Uuid| -> Result<Receipt, String> {
+        let file = path(id);
+        if file.is_symlink() {
+            return Err(changed.into());
+        }
+        let receipt: Receipt = read_json(file)?;
+        receipt.validate()?;
+        if receipt.operation != id {
+            return Err(changed.into());
+        }
+        Ok(receipt)
+    };
     match action {
+        Action::Compare { batch, live } => {
+            if stored(batch.operation)? != batch {
+                return Err(changed.into());
+            }
+            let owner = scope.ok_or("Missing review workspace.")?;
+            let comparisons = owner.compare(batch, live)?;
+            return Ok(History { comparisons, ..History::default() });
+        }
         Action::List => {
             if !dir.try_exists().map_err(io)? {
                 return Ok(History::default());
@@ -159,29 +197,34 @@ fn apply(dir: &Path, action: Action) -> Result<History, String> {
             history.records.sort_by_key(|r| r.started);
             return Ok(history);
         }
-        Action::Begin { batch } => {
+        Action::Begin { mut batch } => {
             batch.validate()?;
             let file = path(batch.operation);
             if batch.revision != 0
                 || batch.targets.iter().any(|t| t.status != Status::Pending)
+                || file.is_symlink()
                 || file.try_exists().map_err(io)?
             {
                 return Err(changed.into());
             }
+            if let Some(owner) = scope {
+                owner.protect(&mut batch)?;
+            }
             fs::create_dir_all(dir).map_err(io)?;
             write_json(file, &batch)?;
+            return Ok(History { records: vec![batch], ..History::default() });
         }
         Action::Update { batch } => {
             batch.validate()?;
             let file = path(batch.operation);
-            if !batch.follows(&read_json(&file)?) {
+            if !batch.follows(&stored(batch.operation)?) {
                 return Err(changed.into());
             }
             write_json(file, &batch)?;
         }
         Action::Dismiss { operation, revision } => {
             let file = path(operation);
-            let current: Receipt = read_json(&file)?;
+            let current = stored(operation)?;
             if current.operation != operation || current.revision != revision {
                 return Err(changed.into());
             }
@@ -208,7 +251,13 @@ fn dispatch(base: &Path, request: Request) -> Result<History, String> {
     verify_project(&request.project_path, &request.project_id, &request.resolved_root)?;
     let key =
         disk_version(&[Some(&request.project_id), Some(&request.resolved_root.to_string_lossy())]);
-    apply(&base.join("save-batches").join(key), request.action)
+    let owner = Scope {
+        root: &request.project_path,
+        resolved: &request.resolved_root,
+        project: &request.project_id,
+        drafts: crate::services::document_store::draft_recovery::directory()?,
+    };
+    apply_in(&base.join("save-batches").join(key), request.action, Some(&owner))
 }
 
 #[cfg(test)]

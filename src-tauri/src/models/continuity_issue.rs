@@ -26,6 +26,10 @@ pub struct ContinuityIssue {
     /// Older findings without verified evidence default to review-only.
     #[serde(default)]
     pub verification: String,
+    /// Declared by the provider or inferred from independent authorized sources.
+    /// An absent kind on an old review cannot confer correction or decision authority.
+    #[serde(default)]
+    pub claim_kind: String,
     #[serde(default)]
     pub range: Option<ContinuityIssueRange>,
     pub severity: String,

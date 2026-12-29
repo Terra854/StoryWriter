@@ -1,5 +1,6 @@
 /** Restore historical Save All notices without replaying any canonical write or accepting a draft. */
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { SaveBatchComparison, type RetryBatchTarget } from './save-batch-comparison';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
 import type { OpenDocumentTab } from './multiple-document-tabs.types';
 import {
@@ -12,7 +13,10 @@ import {
 /** Compare only matching identities. A missing acknowledgement never proves a write failed. */
 function description(target: BatchTarget, tab?: OpenDocumentTab) {
   const version = target.committedVersion ?? target.expectedVersion;
-  const result = target.status === 'pending' ? 'unconfirmed' : target.status;
+  const result =
+    target.status === 'pending' || (target.status === 'saved' && !target.committedVersion)
+      ? 'unconfirmed'
+      : target.status;
   if (!tab) return result + ' · open to check disk';
   if (!version || tab.diskVersion !== version) return result + ' · verify disk changes';
   if (target.warning || tab.dirty) return result + ' · check draft';
@@ -25,7 +29,13 @@ export function SaveBatchRecovery({
   tabs,
   openDocument,
   openWorld,
+  retry,
+  summary,
+  refresh,
 }: {
+  retry?: RetryBatchTarget;
+  summary?: ReactNode;
+  refresh?: number;
   workspace: ProjectWorkspace;
   tabs: OpenDocumentTab[];
   openDocument: (story: string, document: string) => Promise<unknown>;
@@ -52,7 +62,7 @@ export function SaveBatchRecovery({
     return () => {
       current = false;
     };
-  }, [root_path, project_id, resolved_root]);
+  }, [root_path, project_id, resolved_root, refresh]);
   /** Dismissing a receipt is independent of restoring, saving or discarding any protected text. */
   async function review(batch: SaveReceipt) {
     try {
@@ -63,12 +73,13 @@ export function SaveBatchRecovery({
       setError(String(reason));
     }
   }
-  if (!error && !records.length) return null;
+  if (!error && !records.length && !summary) return null;
   return (
     <div
       className="feedback-center"
       style={{ maxHeight: '34vh', overflow: 'auto', top: '58px', bottom: 'auto' }}
     >
+      {summary}
       {error && (
         <div role="alert">
           Could not verify Save All history. {error}{' '}
@@ -78,7 +89,7 @@ export function SaveBatchRecovery({
         </div>
       )}
       {records.map((batch) => (
-        <section key={batch.operation} aria-label="Previous Save All">
+        <section key={batch.operation + ':' + batch.revision} aria-label="Previous Save All">
           <details open={records.length === 1}>
             <summary>Review Save All from {new Date(batch.started).toLocaleString()}</summary>
             <p>Unconfirmed writes may already be on disk. Check each tab before saving.</p>
@@ -101,6 +112,7 @@ export function SaveBatchRecovery({
                 </button>
               </p>
             ))}
+            <SaveBatchComparison workspace={workspace} tabs={tabs} batch={batch} retry={retry} />
             <button className="btn" onClick={() => void review(batch)}>
               Mark reviewed and keep drafts
             </button>

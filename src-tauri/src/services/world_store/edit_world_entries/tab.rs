@@ -84,6 +84,19 @@ fn verify_citations(
     Ok(())
 }
 
+/// Save All review already holds the project lock and must never replay another transaction.
+pub(crate) fn review_locked(
+    root: &Path,
+    project_id: &str,
+    entry_id: &str,
+) -> Result<WorldTabSnapshot, String> {
+    let current = snapshot(root, entry_id)?;
+    if current.entry.project_id != project_id {
+        return Err("This world entry belongs to another project.".into());
+    }
+    Ok(response(current))
+}
+
 /// A normal tab read touches just the owner. Only explicit merge review resolves citations.
 pub fn read_world_tab(
     request: ReadWorldEntryRequest,

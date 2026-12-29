@@ -9,3 +9,6 @@ pub mod memory;
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod ordered_scene_tests;

@@ -18,6 +18,7 @@ fn timeline_event_service_sorts_events_and_requires_year_for_exact_dates() {
         description: String::new(),
         date_mode: "exact".to_string(),
         year: None,
+        time_order: None,
         relative_to_event_id: None,
         tags: vec![],
     });
@@ -29,6 +30,7 @@ fn timeline_event_service_sorts_events_and_requires_year_for_exact_dates() {
         description: String::new(),
         date_mode: "exact".to_string(),
         year: Some(20),
+        time_order: None,
         relative_to_event_id: None,
         tags: vec![],
     })
@@ -39,6 +41,7 @@ fn timeline_event_service_sorts_events_and_requires_year_for_exact_dates() {
         description: String::new(),
         date_mode: "exact".to_string(),
         year: Some(10),
+        time_order: None,
         relative_to_event_id: None,
         tags: vec![],
     })

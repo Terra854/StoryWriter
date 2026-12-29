@@ -68,8 +68,12 @@ fn scene_year_authority_and_viewpoint_stay_independent() {
         claim("retired", "rejected", 1, 20),
         claim("legacy", "mystery", 1, 20),
     ];
-    let policy =
-        ScenePolicy { mode: "scene".into(), cutoff: Some(5), viewpoint_id: Some("e".into()) };
+    let policy = ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(5),
+        cutoff_order: None,
+        viewpoint_id: Some("e".into()),
+    };
     let states = classify_facts(&facts, Some(&policy));
     assert_eq!(
         states.iter().map(|s| s.classification.as_str()).collect::<Vec<_>>(),
@@ -232,6 +236,8 @@ fn modified_quotation_blocks_acceptance_but_can_be_rejected() {
         provenance: Some(anchor),
         valid_from: Some(0),
         valid_to: None,
+        valid_from_order: None,
+        valid_to_order: None,
     };
     let proposal = review_world_fact(input.clone()).unwrap();
     assert_eq!(proposal.facts[0].provenance, input.provenance);
@@ -270,6 +276,7 @@ fn dependent_event_prevents_deleting_its_parent() {
         description: String::new(),
         date_mode: "exact".into(),
         year: Some(0),
+        time_order: None,
         relative_to_event_id: None,
         tags: vec![],
     };
@@ -315,6 +322,8 @@ fn approved_changes_are_guarded_and_reversible() {
         provenance: None,
         valid_from: Some(1),
         valid_to: Some(4),
+        valid_from_order: None,
+        valid_to_order: None,
     };
     let proposed = review_world_fact(input.clone()).unwrap();
     assert_eq!(proposed.facts[0].status, "proposed");
@@ -374,4 +383,115 @@ fn approved_changes_are_guarded_and_reversible() {
     .unwrap();
     assert_eq!(result.notes, "old text");
     assert_eq!(result.facts, proposed.facts);
+}
+
+/// Distinguish ordered ties, unknown same-year dates and earlier flashbacks. The old
+/// whole-year control remains inclusive even on records with no ordering information.
+#[test]
+fn ordered_cutoffs_protect_fact_boundaries_and_preserve_year_only_research() {
+    let mut fact = claim("first", "accepted", 5, 5);
+    let policy = |position| ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(5),
+        cutoff_order: position,
+        viewpoint_id: None,
+    };
+    let check = |f: &WorldFact, position| {
+        classify_facts(std::slice::from_ref(f), Some(&policy(position)))[0].clone()
+    };
+    assert!(check(&fact, None).eligible);
+    assert_eq!(check(&fact, Some(0)).classification, "unknown_time");
+    fact.valid_from_order = Some(1);
+    assert_eq!(check(&fact, Some(0)).classification, "future");
+    assert!(!check(&fact, Some(1)).eligible);
+    fact.valid_to_order = Some(3);
+    assert!(check(&fact, Some(1)).eligible && check(&fact, Some(3)).eligible);
+    assert_eq!(check(&fact, Some(4)).classification, "expired");
+    fact.valid_to_order = Some(0);
+    assert!(validate_fact(&fact).is_err());
+    fact.valid_to = None;
+    assert!(validate_fact(&fact).is_err());
+    fact.valid_to_order = None;
+    fact.valid_from_order = None;
+    fact.valid_from = Some(4);
+    assert!(check(&fact, Some(0)).eligible);
+    fact.valid_from = None;
+    assert!(!check(&fact, Some(0)).eligible);
+    assert!(classify_facts(&[fact], None)[0].eligible);
+}
+
+/// Two nonoverlapping authorities can coexist on a single year. A tie is a conflict.
+#[test]
+fn authored_order_refines_overlapping_fact_intervals() {
+    let mut old = claim("first", "accepted", 1, 5);
+    let mut new = claim("next", "accepted", 5, 10);
+    old.valid_to_order = Some(1);
+    new.valid_from_order = Some(2);
+    assert!(classify_facts(&[old.clone(), new.clone()], None).iter().all(|s| s.eligible));
+    let year = ScenePolicy { mode: "scene".into(), cutoff: Some(5), ..Default::default() };
+    assert!(classify_facts(&[old.clone(), new.clone()], Some(&year))
+        .iter()
+        .all(|s| s.classification == "disputed"));
+    let ordered = ScenePolicy { cutoff_order: Some(2), ..year };
+    let states = classify_facts(&[old.clone(), new.clone()], Some(&ordered));
+    assert_eq!(states[0].classification, "expired");
+    assert!(states[1].eligible);
+    old.valid_to_order = Some(2);
+    assert!(classify_facts(&[old, new], None).iter().all(|s| s.classification == "disputed"));
+}
+
+/// Event chronology is a project file property. Clearing it must also clear the raw JSON
+/// retained for extension preservation, without erasing unrelated author metadata.
+#[test]
+fn timeline_order_roundtrips_and_clears_without_changing_legacy_event_fields() {
+    use super::timeline_events::{
+        create_timeline_event, read_timeline_events, update_timeline_event,
+    };
+    use crate::models::world_store_timeline_events::{
+        CreateTimelineEventRequest, UpdateTimelineEventRequest,
+    };
+    let (_tmp, request, _id) = fixture();
+    let path = request.project_path;
+    let create = CreateTimelineEventRequest {
+        project_path: path.clone(),
+        title: "Signal".into(),
+        description: String::new(),
+        date_mode: "exact".into(),
+        year: Some(5),
+        time_order: Some(0),
+        relative_to_event_id: None,
+        tags: vec![],
+    };
+    create_timeline_event(create.clone()).unwrap();
+    let mut event = read_timeline_events(&path).unwrap().remove(0);
+    assert_eq!(event.time_order, Some(0));
+    let policy = ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(5),
+        cutoff_order: Some(0),
+        viewpoint_id: None,
+    };
+    assert!(classify_event(&event, Some(&policy)).eligible);
+    event.time_order = Some(1);
+    assert!(!classify_event(&event, Some(&policy)).eligible);
+    event.time_order = None;
+    let file = Path::new(&path).join("timeline/events.jsonl");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    raw["extension"] = serde_json::json!("preserve");
+    std::fs::write(&file, raw.to_string()).unwrap();
+    update_timeline_event(UpdateTimelineEventRequest { project_path: path.clone(), event })
+        .unwrap();
+    let saved = read_timeline_events(&path).unwrap().remove(0);
+    assert_eq!(saved.time_order, None);
+    assert!(!classify_event(&saved, Some(&policy)).eligible);
+    assert!(std::fs::read_to_string(file).unwrap().contains("preserve"));
+    for (mode, order) in [("approximate", 0), ("exact", -1)] {
+        assert!(create_timeline_event(CreateTimelineEventRequest {
+            date_mode: mode.into(),
+            time_order: Some(order),
+            ..create.clone()
+        })
+        .is_err());
+    }
 }

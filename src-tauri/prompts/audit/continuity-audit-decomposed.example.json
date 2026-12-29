@@ -31,6 +31,11 @@
       {
         "action_type": "create_continuity_issue",
         "id": "issue_lyra_departure",
+        "claim_kind": "record_conflict",
+        "evidence": [
+          { "section_id": "CURRENT", "quote": "Lyra leaves the Citadel." },
+          { "source_id": "world-entry:entry_lyra", "quote": "Lyra never leaves the Citadel." }
+        ],
         "severity": "Warning",
         "message": "Lyra leaves the Citadel despite loaded context saying she never leaves.",
         "related_entry_ids": ["entry_lyra"],

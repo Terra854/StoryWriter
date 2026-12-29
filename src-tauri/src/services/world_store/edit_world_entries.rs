@@ -157,6 +157,8 @@ pub fn update_world_entry_bound(
                 && b.status.as_deref() == Some(&a.status)
                 && a.valid_from == b.valid_from
                 && a.valid_to == b.valid_to
+                && a.valid_from_order == b.valid_from_order
+                && a.valid_to_order == b.valid_to_order
                 && b.confidence == Some(a.confidence)
         });
     let raw_facts = if unchanged {
@@ -399,6 +401,25 @@ pub fn review_world_fact_with_drafts(
             annotate_fact(root, &request, &mut facts)?;
             "Reviewed fact knowledge, relationships and causes"
         }
+        "timing" => {
+            let id = request.fact_id.as_deref().ok_or("Select an approved fact.")?;
+            let mut matches = facts.iter_mut().filter(|f| f.id == id);
+            let fact = matches.next().ok_or("Fact no longer exists.")?;
+            if matches.next().is_some()
+                || fact.entry_id != request.entry_id
+                || !matches!(fact.status.as_str(), "accepted" | "canon")
+            {
+                return Err("Select a unique author-approved fact.".into());
+            }
+            // This action cannot alter a claim, citation, authority or knowledge annotation.
+            fact.valid_from = request.valid_from;
+            fact.valid_to = request.valid_to;
+            fact.valid_from_order = request.valid_from_order;
+            fact.valid_to_order = request.valid_to_order;
+            validate_fact(fact)?;
+            FactGraph::new(root).verify(fact)?;
+            "Reviewed fact timing"
+        }
         "propose" => {
             verify_provenance(&request.project_path, request.provenance.as_ref(), drafts)?;
             let proposal = WorldFact {
@@ -420,6 +441,8 @@ pub fn review_world_fact_with_drafts(
                 status: "proposed".into(),
                 valid_from: request.valid_from,
                 valid_to: request.valid_to,
+                valid_from_order: request.valid_from_order,
+                valid_to_order: request.valid_to_order,
                 confidence: 1.0,
                 extra: Default::default(),
             };
@@ -533,6 +556,8 @@ pub fn accept_world_entry_edit_proposal(
                 status: Some(fact.status),
                 valid_from: fact.valid_from,
                 valid_to: fact.valid_to,
+                valid_from_order: fact.valid_from_order,
+                valid_to_order: fact.valid_to_order,
                 confidence: Some(fact.confidence),
             })
             .collect()
@@ -705,6 +730,8 @@ pub fn append_extracted_world_facts(
                 status: "proposed".to_string(),
                 valid_from: None,
                 valid_to: None,
+                valid_from_order: None,
+                valid_to_order: None,
                 confidence: input.confidence.clamp(0.0, 1.0),
             };
             facts.push(fact.clone());
@@ -789,6 +816,8 @@ fn normalize_fact_inputs(
             status: fallback_option_text(fact.status, "accepted").to_lowercase(),
             valid_from: fact.valid_from,
             valid_to: fact.valid_to,
+            valid_from_order: fact.valid_from_order,
+            valid_to_order: fact.valid_to_order,
             confidence: fact.confidence.unwrap_or(1.0).clamp(0.0, 1.0),
         });
     }

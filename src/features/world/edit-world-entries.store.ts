@@ -133,6 +133,8 @@ function normalizeFactDraft(fact: WorldEntryFactDraft): WorldEntryFactDraft {
     status: fact.status?.trim().toLowerCase() || 'accepted',
     valid_from: fact.valid_from ?? null,
     valid_to: fact.valid_to ?? null,
+    ...(fact.valid_from_order != null ? { valid_from_order: fact.valid_from_order } : {}),
+    ...(fact.valid_to_order != null ? { valid_to_order: fact.valid_to_order } : {}),
     confidence: fact.confidence ?? 1,
   };
 }

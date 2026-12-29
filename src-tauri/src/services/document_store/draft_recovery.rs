@@ -41,7 +41,7 @@ pub struct EditorDraft {
 }
 
 /// Prefer per-user storage, avoiding shared temporary directories for unpublished work.
-fn directory() -> Result<PathBuf, String> {
+pub(crate) fn directory() -> Result<PathBuf, String> {
     ["STORYWRITER_APP_DATA_DIR", "LOCALAPPDATA", "HOME", "USERPROFILE"]
         .into_iter()
         .find_map(|key| std::env::var_os(key).filter(|s| !s.is_empty()))

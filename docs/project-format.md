@@ -26,7 +26,7 @@ The Markdown file is the author-facing prose. The JSON file stores title, kind, 
 
 ## Scene plans and structural history
 
-Optional `scene_structure` data in the existing chapter JSON contains schema 1, a source digest and records. Records include an opaque ID, current zero-based scene index or null, a digest and short quotation anchors, and an author plan. The index is local to a particular text version. A moved scene keeps its ID. An unresolved record keeps its last evidence for review. New records store an optional count of identical passages. Without a verified earlier text, an older record missing that count may need manual reassignment after a rewrite. Recovering a historical plan creates an unassigned record with a fresh identity. No migration takes place on open. Older editors can leave stored counts or anchors stale, so check the outline on return. Keep separate JSON files out of manuscript directories.
+Optional `scene_structure` data in the existing chapter JSON contains schema 1, a source digest and records. Records include an opaque ID, current zero-based scene index or null, a digest and short quotation anchors, and an author plan. The index is local to a particular text version. It never establishes chronology. A moved scene keeps its ID. An unresolved record keeps its last evidence for review. New records store an optional count of identical passages. Without a verified earlier text, an older record missing that count may need manual reassignment after a rewrite. Recovering a historical plan creates an unassigned record with a fresh identity. No migration takes place on open. Older editors can leave stored counts or anchors stale, so check the outline on return. Keep separate JSON files out of manuscript directories.
 
 Narrative order follows the chapter order and raw prose. Ties in restored chapter ordering are resolved deterministically on read. Explicit reorder records the preferred sequence. Story dates can reference an event ID with a signed offset as `event:<id>:<years>`. Older `relative:<label>:<years>` values resolve only when a single exact event matches. Scene references use world and event IDs. No planning data depends on a SQLite cache.
 
@@ -42,6 +42,8 @@ Each entry uses:
 - `world/entries/<entry-id>.json`: category, name, status, aliases, summary, and metadata.
 
 Optional claims live in `world/entries/<entry-id>.facts.jsonl`. Each record identifies its owning entry, predicate, value, source, authority, confidence and optional validity years. A proposed claim may also have a versioned source quotation. An accepted claim can have a limited validity period. Competing values with overlapping dates for the same predicate require review.
+
+Optional within-year positions use integers from 0 through 2,147,483,647. Scene plans and timeline events use `time_order`, fact boundaries use `valid_from_order` and `valid_to_order`, and character knowledge uses `learned_order`. Each position requires its corresponding year or scene event. Missing positions mean unknown. Whole-year requests retain the earlier behavior. These optional fields require no migration from format 1.0.0.
 
 An accepted fact may include an optional `story_context` object. This is an additive field in format `1.0.0`. Each list can contain up to 64 items.
 
@@ -75,7 +77,7 @@ The per-user `.storywriter/editor-recovery/` directory contains readable private
 
 The editor checks the resolved project root and UUID before reconciling a pending publication and again before replacing files. A recovered publication can leave a digest in `revisions/.replayed-<hash>` for recognizing an exact retry. An independent editor can still change a file outside the application lock.
 
-The device-local `save-batches/` directory groups Save All receipts by resolved root and UUID. Each record keeps an operation ID, ordered tab IDs and titles, protected editing sessions, generations, versions, statuses and warning flags. Draft bodies remain in private recovery storage. Clean batches are removed. Incomplete and partial records remain available for review. A record never authorizes a write after restart.
+The device-local `save-batches/` directory groups Save All receipts by resolved root and UUID. Each record keeps an operation ID, ordered tab IDs and titles, protected editing sessions, generations, versions, statuses and warning flags. New receipts include a fingerprint of the submitted snapshot for comparison with disk and protected work. Older receipts without this evidence remain uncertain. Draft bodies remain in private recovery storage. Clean batches are removed. Incomplete and partial records remain available for review. A record never authorizes a write after restart.
 
 Workspace state stores tab identities and selection. If damaged, its original bytes are preserved before replacement. The application preferences in the per-user settings file are separate from the project's `settings.json`.
 

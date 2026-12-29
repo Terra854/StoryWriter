@@ -155,19 +155,17 @@ it('waits for the selected viewpoint and year before showing eligibility', async
     reason: 'Learned in year 12.',
     classification: 'accepted',
   };
-  invoke
-    .mockResolvedValueOnce({ ...record(links), assessments: [known] })
-    .mockResolvedValueOnce({
-      ...record(links),
-      assessments: [
-        {
-          eligible: false,
-          viewpoint_known: false,
-          classification: 'not_known',
-          reason: 'Not yet learned.',
-        },
-      ],
-    });
+  invoke.mockResolvedValueOnce({ ...record(links), assessments: [known] }).mockResolvedValueOnce({
+    ...record(links),
+    assessments: [
+      {
+        eligible: false,
+        viewpoint_known: false,
+        classification: 'not_known',
+        reason: 'Not yet learned.',
+      },
+    ],
+  });
   const view = render(<WorldFactReview {...props} scene={scene} />);
   await screen.findByText(/Eligible for this scene · Viewpoint knows/);
   view.rerender(<WorldFactReview {...props} scene={{ ...scene, cutoff: 11 }} />);
@@ -192,4 +190,124 @@ it('protects malformed records and does not attach links to an ambiguous identit
   expect(
     readConnections({ ...bad.facts[0], story_context: { ...links, known_by: [null] as never[] } }),
   ).toBeNull();
+});
+
+/** A within-year policy change must invalidate the old knowledge assessment immediately. */
+it('refreshes knowledge at a different order in the same year', async () => {
+  const learned = {
+    ...links,
+    known_by: [{ entry_id: 'pilot', learned_year: 12, learned_order: 3 }],
+  };
+  invoke
+    .mockResolvedValueOnce({
+      ...record(learned),
+      assessments: [
+        { eligible: true, viewpoint_known: true, classification: 'accepted', reason: 'Known now' },
+      ],
+    })
+    .mockResolvedValueOnce({
+      ...record(learned),
+      assessments: [
+        {
+          eligible: false,
+          viewpoint_known: false,
+          classification: 'not_known',
+          reason: 'Too early',
+        },
+      ],
+    });
+  const scene = { mode: 'scene' as const, cutoff: 12, cutoff_order: 3, viewpoint_id: 'pilot' };
+  const view = render(<WorldFactReview {...props} scene={scene} />);
+  await screen.findByText('Known now');
+  expect(screen.getByText('Known by Pilot from year 12 · order 3')).toBeVisible();
+  view.rerender(<WorldFactReview {...props} scene={{ ...scene, cutoff_order: 0 }} />);
+  expect(screen.queryByText('Known now')).toBeNull();
+  await screen.findByText('Too early');
+  expect(invoke).toHaveBeenLastCalledWith(
+    'read_world_entry',
+    expect.objectContaining({ temporal: { ...scene, cutoff_order: 0 } }),
+  );
+});
+
+it('reviews ordered fact validity separately from links before saving', async () => {
+  invoke.mockResolvedValueOnce(record()).mockResolvedValueOnce({ ...record(), disk_version: 'v2' });
+  render(<WorldFactReview {...props} />);
+  fireEvent.click(await screen.findByText('Edit timing'));
+  const editor = within(screen.getByRole('form', { name: 'Edit fact timing' }));
+  fireEvent.change(editor.getByLabelText('Valid from order'), { target: { value: '3' } });
+  fireEvent.change(editor.getByLabelText('Valid through year'), { target: { value: '10' } });
+  fireEvent.change(editor.getByLabelText('Valid through order'), { target: { value: '2' } });
+  fireEvent.click(editor.getByText('Review timing'));
+  expect(editor.getByRole('alert')).toHaveTextContent(/before/);
+  fireEvent.change(editor.getByLabelText('Valid from order'), { target: { value: '0' } });
+  fireEvent.click(editor.getByText('Review timing'));
+  expect(invoke).toHaveBeenCalledTimes(1);
+  fireEvent.click(editor.getByText('Save timing'));
+  await screen.findByText('Fact timing saved.');
+  expect(invoke).toHaveBeenLastCalledWith('review_world_fact', {
+    request: {
+      action: 'timing',
+      project_path: 'local',
+      entry_id: 'port',
+      expected_disk_version: 'v1',
+      fact_id: 'closure',
+      valid_from: 10,
+      valid_from_order: 0,
+      valid_to: 10,
+      valid_to_order: 2,
+    },
+  });
+});
+
+/** A character cannot know a same-year fact before it starts. Equal authored positions are valid. */
+it('prevents premature knowledge and submits the exact reviewed learning order', async () => {
+  const original = record();
+  const reviewed = { ...original, facts: [{ ...original.facts[0], valid_from_order: 2 }] };
+  invoke.mockResolvedValueOnce(reviewed).mockResolvedValueOnce({ ...reviewed, disk_version: 'v2' });
+  render(<WorldFactReview {...props} />);
+  fireEvent.click(await screen.findByText('Edit connections'));
+  fireEvent.click(screen.getByText('Add character'));
+  choose('Character 1', 'pilot');
+  choose('Learned in year', '10');
+  choose('Learned at order', '1');
+  fireEvent.click(screen.getByText('Review connections'));
+  expect(screen.getByRole('alert')).toHaveTextContent(/before its starting order/);
+  choose('Learned at order', '2');
+  fireEvent.click(screen.getByText('Review connections'));
+  expect(screen.getByText('Known by Pilot from year 10 · order 2')).toBeVisible();
+  fireEvent.click(screen.getByText('Save connections'));
+  await screen.findByText('Fact connections saved.');
+  expect(invoke).toHaveBeenLastCalledWith('review_world_fact', {
+    request: expect.objectContaining({
+      action: 'context',
+      story_context: expect.objectContaining({
+        known_by: [{ entry_id: 'pilot', learned_year: 10, learned_order: 2 }],
+      }),
+    }),
+  });
+});
+
+it('requires a corresponding year for proposed order and preserves zero', async () => {
+  invoke.mockResolvedValueOnce(record()).mockResolvedValueOnce({ ...record(), disk_version: 'v2' });
+  render(<WorldFactReview {...props} />);
+  await screen.findByText('Edit timing');
+  choose('Fact predicate', 'Signal');
+  choose('Fact value', 'Red');
+  choose('Named source', 'Ledger');
+  choose('Valid from order', '0');
+  fireEvent.click(screen.getByText('Propose fact'));
+  expect(screen.getByRole('alert')).toHaveTextContent(/corresponding year/);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  choose('Valid from year', '5');
+  fireEvent.click(screen.getByText('Propose fact'));
+  await screen.findByText('Proposed for review.');
+  expect(invoke).toHaveBeenLastCalledWith('review_world_fact', {
+    request: expect.objectContaining({
+      action: 'propose',
+      valid_from: 5,
+      valid_from_order: 0,
+      valid_to: null,
+      valid_to_order: null,
+    }),
+  });
 });

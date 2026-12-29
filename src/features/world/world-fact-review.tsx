@@ -1,6 +1,8 @@
 /** Local world knowledge review. A proposal and an author decision are separate guarded writes. */
 import { useEffect, useMemo, useRef, useState, type ComponentRef, type FormEvent } from 'react';
-import type { EvidenceAnchor } from '../search/story-memory.types';
+import { orderedYear, readFactTiming } from './chronology';
+import { FactDateFields, FactTimingEditor } from './fact-timing';
+import type { EvidenceAnchor, ScenePolicy } from '../search/story-memory.types';
 import { readWorldEntry, reviewWorldFact } from './edit-world-entries.api';
 import type { WorldEntryDetails } from './edit-world-entries.types';
 import { FactConnectionEditor, FactConnectionSummary } from './fact-connections';
@@ -17,7 +19,7 @@ interface WorldFactReviewProps {
   onOpenSource: (anchor: EvidenceAnchor) => void;
   focusAnchor?: EvidenceAnchor | null;
   sourceAnchor?: EvidenceAnchor | null;
-  scene?: { mode: 'research' | 'scene'; cutoff?: number | null; viewpoint_id?: string | null };
+  scene?: ScenePolicy;
 }
 
 /** Switching targets discards late reads and never transfers a typed proposal to a different owner. */
@@ -44,15 +46,21 @@ function FactSession({
   const [notice, setNotice] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [attach, setAttach] = useState(false);
-  const [selection, setSelection] = useState<{ id: string; version: string } | null>(null);
+  const [selection, setSelection] = useState<{
+    id: string;
+    version: string;
+    kind: 'context' | 'timing';
+  } | null>(null);
   const editing = selection && selection.version === details?.disk_version ? selection.id : null;
+  const [dateError, setDateError] = useState('');
   const [assessed, setAssessed] = useState('');
   const target = useRef<HTMLElement | null>(null);
   const sequence = useRef({ version: 0 });
   const mode = scene?.mode;
   const cutoff = scene?.cutoff;
+  const cutoffOrder = scene?.cutoff_order;
   const viewpoint = scene?.viewpoint_id;
-  const policy = JSON.stringify([mode, cutoff, viewpoint]);
+  const policy = JSON.stringify([mode, cutoff, cutoffOrder, viewpoint]);
   const entries = useMemo(
     () => (details ? entryLabels(details) : new Map<string, string>()),
     [details],
@@ -75,7 +83,14 @@ function FactSession({
     void readWorldEntry(
       projectPath,
       entryId,
-      mode ? { mode, cutoff, viewpoint_id: viewpoint } : undefined,
+      mode
+        ? {
+            mode,
+            cutoff,
+            ...(cutoffOrder == null ? {} : { cutoff_order: cutoffOrder }),
+            viewpoint_id: viewpoint,
+          }
+        : undefined,
     )
       .then((record) => {
         if (current !== token.version) return;
@@ -94,7 +109,7 @@ function FactSession({
     return () => {
       token.version++;
     };
-  }, [projectPath, entryId, diskVersion, refresh, mode, cutoff, viewpoint, policy]);
+  }, [projectPath, entryId, diskVersion, refresh, mode, cutoff, cutoffOrder, viewpoint, policy]);
 
   const anchor =
     focusAnchor?.source.kind === 'world_fact' && focusAnchor.source.document_id === entryId
@@ -120,7 +135,7 @@ function FactSession({
     busy || dirty || stale || !details?.disk_version || Boolean(error) || policy !== assessed;
   const mutate = async (decision: Parameters<typeof reviewWorldFact>[3]) => {
     if (disabled || !details?.disk_version) return;
-    if (editing && (decision.action !== 'context' || decision.fact_id !== editing)) return;
+    if (editing && (decision.action !== selection?.kind || decision.fact_id !== editing)) return;
     const token = sequence.current;
     const current = ++token.version;
     setBusy(true);
@@ -148,11 +163,13 @@ function FactSession({
       setNotice(
         decision.action === 'context'
           ? 'Fact connections saved.'
-          : decision.action === 'propose'
-            ? 'Proposed for review.'
-            : decision.action === 'accept'
-              ? 'Fact accepted.'
-              : 'Fact rejected.',
+          : decision.action === 'timing'
+            ? 'Fact timing saved.'
+            : decision.action === 'propose'
+              ? 'Proposed for review.'
+              : decision.action === 'accept'
+                ? 'Fact accepted.'
+                : 'Fact rejected.',
       );
       // A save responds with author research. Wait for a fresh scene assessment before
       // displaying knowledge or eligibility at the selected year and viewpoint.
@@ -170,14 +187,18 @@ function FactSession({
     event.preventDefault();
     const data = new window.FormData(event.currentTarget);
     const text = (key: string) => String(data.get(key) ?? '').trim();
-    const year = (key: string) => (text(key) ? Number(text(key)) : null);
+    const timing = readFactTiming(data);
+    if (typeof timing === 'string') {
+      setDateError(timing);
+      return;
+    }
+    setDateError('');
     void mutate({
       action: 'propose',
       predicate: text('predicate'),
       value: text('value'),
       source: text('source'),
-      valid_from: year('from'),
-      valid_to: year('to'),
+      ...timing,
       provenance: attach ? sourceAnchor : null,
     });
   };
@@ -189,7 +210,9 @@ function FactSession({
     >
       <h3>World facts</h3>
       <p className="ctx-sub">
-        {scene?.mode === 'scene' ? 'Scene year ' + (scene.cutoff ?? 'unknown') : 'Author research'}{' '}
+        {scene?.mode === 'scene'
+          ? 'Scene year ' + orderedYear(scene.cutoff, scene.cutoff_order, 'unknown')
+          : 'Author research'}{' '}
         {mode === 'scene' &&
           (viewpoint
             ? ' · ' + (entries.get(viewpoint) ?? 'Unknown viewpoint')
@@ -254,8 +277,9 @@ function FactSession({
                   )}
                 </strong>
                 <div>
-                  {authority.replace(/_/g, ' ')} · {fact.valid_from ?? 'Unknown'} to{' '}
-                  {fact.valid_to ?? 'unknown'}
+                  {authority.replace(/_/g, ' ')} ·{' '}
+                  {orderedYear(fact.valid_from, fact.valid_from_order)} to{' '}
+                  {orderedYear(fact.valid_to, fact.valid_to_order, 'unknown')}
                 </div>
                 <div>Source · {fact.source || 'Unknown'}</div>
                 {mode === 'scene' &&
@@ -284,7 +308,18 @@ function FactSession({
                   </p>
                 )}
                 {connections &&
-                  (canEdit && editing === fact.id ? (
+                  (canEdit && editing === fact.id && selection?.kind === 'timing' ? (
+                    <FactTimingEditor
+                      key={details.disk_version}
+                      fact={fact}
+                      busy={busy}
+                      disabled={disabled}
+                      onCancel={() => setSelection(null)}
+                      onSave={(timing) =>
+                        void mutate({ action: 'timing', fact_id: fact.id!, ...timing })
+                      }
+                    />
+                  ) : canEdit && editing === fact.id ? (
                     <FactConnectionEditor
                       key={details.disk_version}
                       projectPath={projectPath}
@@ -311,10 +346,31 @@ function FactSession({
                           disabled={disabled || !!editing}
                           onClick={() => {
                             setNotice('');
-                            setSelection({ id: fact.id!, version: details.disk_version! });
+                            setSelection({
+                              id: fact.id!,
+                              version: details.disk_version!,
+                              kind: 'context',
+                            });
                           }}
                         >
                           Edit connections
+                        </button>
+                      )}
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className="rev-act"
+                          disabled={disabled || !!editing}
+                          onClick={() => {
+                            setNotice('');
+                            setSelection({
+                              id: fact.id!,
+                              version: details.disk_version!,
+                              kind: 'timing',
+                            });
+                          }}
+                        >
+                          Edit timing
                         </button>
                       )}
                     </>
@@ -373,14 +429,8 @@ function FactSession({
                 Attach source quotation · {sourceAnchor.quote}
               </label>
             )}
-            <label className="field">
-              Valid from year
-              <input name="from" type="number" step="1" min="-2147483648" max="2147483647" />
-            </label>
-            <label className="field">
-              Valid through year
-              <input name="to" type="number" step="1" min="-2147483648" max="2147483647" />
-            </label>
+            <FactDateFields />
+            {dateError && <p role="alert">{dateError}</p>}
             <button type="submit" className="rev-act" disabled={disabled || !!editing}>
               Propose fact
             </button>

@@ -27,6 +27,7 @@ pub fn time_aware_world_state(
     let scene = crate::models::story_memory::ScenePolicy {
         mode: "scene".into(),
         cutoff: Some(request.year),
+        cutoff_order: None,
         viewpoint_id: None,
     };
     let states = super::fact_policy::classify_project_facts(
@@ -58,6 +59,7 @@ pub fn fact_is_active_in_year(fact: &WorldFact, year: i32) -> bool {
     let scene = crate::models::story_memory::ScenePolicy {
         mode: "scene".into(),
         cutoff: Some(year),
+        cutoff_order: None,
         viewpoint_id: None,
     };
     super::fact_policy::classify_facts(std::slice::from_ref(fact), Some(&scene))[0].eligible

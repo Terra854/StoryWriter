@@ -53,13 +53,34 @@ pub struct SourceDependency {
 pub struct ScenePolicy {
     pub mode: String,
     pub cutoff: Option<i32>,
+    /// An explicit zero is the first authored position. Absence keeps whole-year behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cutoff_order: Option<i32>,
     pub viewpoint_id: Option<String>,
+}
+
+impl ScenePolicy {
+    /// Compare a source to its cutoff. An absent position matters only when both dates
+    /// fall in the same year and the author requested an ordered cutoff.
+    pub(crate) fn compare_time(&self, year: i32, order: Option<i32>) -> Option<std::cmp::Ordering> {
+        if self.mode != "scene"
+            || self.cutoff_order.is_some_and(|n| n < 0)
+            || order.is_some_and(|n| n < 0)
+        {
+            return None;
+        }
+        let comparison = year.cmp(&self.cutoff?);
+        match self.cutoff_order {
+            Some(limit) if comparison.is_eq() => Some(order?.cmp(&limit)),
+            _ => Some(comparison),
+        }
+    }
 }
 
 impl Default for ScenePolicy {
     /// Older requests inspect the whole timeline without asserting character knowledge.
     fn default() -> Self {
-        Self { mode: "research".into(), cutoff: None, viewpoint_id: None }
+        Self { mode: "research".into(), cutoff: None, cutoff_order: None, viewpoint_id: None }
     }
 }
 

@@ -7,6 +7,7 @@ import {
   continuityAuditIssueSeverityClass,
 } from './continuity-audit.store';
 import type { ContinuityIssue } from './continuity-audit.types';
+import { hasContinuityProof, manuscriptLocations } from './continuity-proof';
 import type {
   InlineContinuityWarning,
   InlineContinuityWarningInput,
@@ -25,13 +26,29 @@ export function buildInlineContinuityWarnings(
     return { warnings: [], skippedIssueIds: input.issues.map((issue) => issue.id) };
   }
 
+  // Only draw verified local anchors against the exact visible raw text. Older
+  // projections without an evidence envelope retain their historical range API.
+  const evidence = { ...input.evidence };
+  const issues = input.issues.map((issue) => {
+    if (!issue.evidence) return issue;
+    evidence[issue.id] = manuscriptLocations(issue)
+      .filter((a) => input.content.slice(a.start, a.end) === a.quote)
+      .map(({ start, end }) => ({ section_id: 'manuscript', start, end }));
+    return hasContinuityProof(issue)
+      ? issue
+      : {
+          ...issue,
+          message: 'Review only · ' + issue.message,
+          suggested_action: null,
+        };
+  });
   const result = projectInlineContinuityWarnings(
     {
       documentId: input.documentId,
       documentLength: input.content.length,
-      issues: input.issues,
+      issues,
     },
-    input.evidence,
+    evidence,
   );
   if (!result.warnings.length || !input.content.includes('\r\n')) return result;
 

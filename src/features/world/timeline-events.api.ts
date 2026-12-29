@@ -33,6 +33,7 @@ export function createTimelineEvent(
       description: event.description,
       date_mode: event.date_mode,
       year: event.year,
+      ...(event.time_order != null ? { time_order: event.time_order } : {}),
       relative_to_event_id: event.relative_to_event_id ?? null,
       tags: event.tags,
     },

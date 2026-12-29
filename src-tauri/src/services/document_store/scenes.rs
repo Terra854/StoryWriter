@@ -218,7 +218,14 @@ pub(crate) fn structure_context_from_raw(
     for record in structure["records"].as_array().into_iter().flatten() {
         if let Some(id) = record["plan"]["event"].as_str() {
             for event in workspace.timeline_events.iter().filter(|e| e.id == id) {
-                dates.push((&event.id, event.year, &event.date_mode));
+                dates.push((
+                    &event.id,
+                    &event.project_id,
+                    event.year,
+                    event.time_order,
+                    &event.date_mode,
+                    &event.relative_to_event_id,
+                ));
             }
         }
     }
@@ -263,6 +270,15 @@ pub(crate) fn verified_scene_plans(c: &Chapter) -> Result<serde_json::Value, Str
     let records =
         super::scene_records::Collection::read(&super::scene_records::metadata(c)?, &c.body)?
             .records;
-    let values=records.iter().filter(|r|r.index.is_some()).map(|r|serde_json::json!({"index":r.index,"year":r.plan["year"],"event":r.plan["event"],"offset":r.plan["offset"],"pov":r.plan["pov"]})).collect::<Vec<_>>();
+    let values = records
+        .iter()
+        .filter(|r| r.index.is_some())
+        .map(|r| {
+            serde_json::json!({
+                "index": r.index, "year": r.plan["year"], "time_order": r.plan["time_order"],
+                "event": r.plan["event"], "offset": r.plan["offset"], "pov": r.plan["pov"],
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(serde_json::json!(values))
 }

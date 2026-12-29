@@ -565,10 +565,10 @@ fn continuity_audit_recovers_gemma_nested_issue_actions() {
     assert_eq!(response.issues.len(), 2);
     assert_eq!(response.issues[0].severity, "High");
     assert!(response.issues[0].message.contains("direct sunlight"));
-    assert_eq!(
-        response.issues[1].suggested_edit.as_ref().expect("suggested edit").replacement_text,
-        "No reflection answered her from the mirror."
-    );
+    // Recover the provider's location while keeping source-free edits review-only.
+    assert!(response.issues[1].range.is_some());
+    assert!(response.issues[1].suggested_edit.is_none());
+    assert_eq!(response.issues[1].verification, "unverified");
 }
 
 /// Checks that continuity audit recovers nonstandard findings list.
@@ -621,10 +621,8 @@ fn continuity_audit_recovers_nonstandard_findings_list() {
     assert_eq!(response.issues.len(), 2);
     assert_eq!(response.issues[0].severity, "High");
     assert!(response.issues[0].message.contains("direct sunlight"));
-    assert_eq!(
-        response.issues[0].suggested_edit.as_ref().expect("edit").replacement_text,
-        "Yuzuki stepped into moonlight"
-    );
+    assert!(response.issues[0].range.is_some());
+    assert!(response.issues[0].suggested_edit.is_none());
     assert_eq!(
         response.issues[1].suggested_action.as_deref(),
         Some("Remove the reflection beat unless this is an intentional canon exception.")
@@ -686,11 +684,11 @@ fn continuity_audit_reanchors_suggested_edit_when_range_is_wrong_but_text_is_uni
         &project.path,
         "story-main",
         "chapter-1",
-        "The curtains were closed. Yuzuki appears in daylight.",
+        "The curtains were closed. Yuzuki appears in daylight. Yuzuki cannot stand daylight.",
     )
     .expect("save document");
 
-    let model_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"One issue found.","proposed_actions":[{"action_type":"create_continuity_issue","severity":"High","message":"Yuzuki appears in daylight despite sunlight being dangerous.","suggested_edit":{"range":{"start":0,"end":10},"original_text":"Yuzuki appears in daylight","replacement_text":"Yuzuki appears after sunset","review_mode":"replace"}}],"metadata":{},"warnings":[],"errors":[]}"#;
+    let model_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"One issue found.","proposed_actions":[{"action_type":"create_continuity_issue","severity":"High","message":"Yuzuki appears in daylight despite sunlight being dangerous.","claim_kind":"internal_contradiction","evidence":[{"quote":"Yuzuki appears in daylight"},{"quote":"Yuzuki cannot stand daylight."}],"suggested_edit":{"range":{"start":0,"end":10},"original_text":"Yuzuki appears in daylight","replacement_text":"Yuzuki appears after sunset","review_mode":"replace"}}],"metadata":{},"warnings":[],"errors":[]}"#;
 
     let response = tauri::async_runtime::block_on(run_continuity_audit(ContinuityAuditRequest {
         project_path: project.path,
@@ -722,12 +720,12 @@ fn continuity_audit_requests_corrected_suggested_diffs_before_returning_findings
         &project.path,
         "story-main",
         "chapter-1",
-        "Yuzuki appears in daylight.",
+        "Yuzuki appears in daylight. Yuzuki cannot stand daylight.",
     )
     .expect("save document");
 
     let invalid_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"One issue found.","proposed_actions":[{"action_type":"create_continuity_issue","id":"issue_daylight","severity":"High","message":"Yuzuki appears in daylight despite sunlight being dangerous.","suggested_action":"Move the scene away from direct sun.","suggested_edit":{"original_text":"Yuzuki stands under the noon sun.","replacement_text":"Yuzuki waits after sunset.","review_mode":"replace"}}],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
-    let corrected_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"One issue found.","proposed_actions":[{"action_type":"create_continuity_issue","id":"issue_daylight","severity":"High","message":"Yuzuki appears in daylight despite sunlight being dangerous.","suggested_action":"Move the scene away from direct sun.","suggested_edit":{"original_text":"Yuzuki appears in daylight","replacement_text":"Yuzuki appears after sunset","review_mode":"replace"}}],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
+    let corrected_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"One issue found.","proposed_actions":[{"action_type":"create_continuity_issue","id":"issue_daylight","severity":"High","message":"Yuzuki appears in daylight despite sunlight being dangerous.","suggested_action":"Move the scene away from direct sun.","claim_kind":"internal_contradiction","evidence":[{"quote":"Yuzuki appears in daylight"},{"quote":"Yuzuki cannot stand daylight."}],"suggested_edit":{"original_text":"Yuzuki appears in daylight","replacement_text":"Yuzuki appears after sunset","review_mode":"replace"}}],"metadata":{},"warnings":[],"errors":[]}"#.to_string();
 
     let response = tauri::async_runtime::block_on(run_continuity_audit(ContinuityAuditRequest {
         project_path: project.path,
@@ -765,11 +763,11 @@ fn continuity_audit_hides_overlapping_suggested_diffs_when_repair_is_unavailable
         &project.path,
         "story-main",
         "chapter-1",
-        "Yuzuki appears in daylight and smiles.",
+        "Yuzuki appears in daylight and smiles. Yuzuki cannot stand daylight.",
     )
     .expect("save document");
 
-    let model_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"Two issues found.","proposed_actions":[{"action_type":"create_continuity_issue","id":"issue_daylight","severity":"High","message":"Daylight contradicts Yuzuki's profile.","suggested_edit":{"original_text":"Yuzuki appears in daylight","replacement_text":"Yuzuki appears after sunset"}},{"action_type":"create_continuity_issue","id":"issue_smile","severity":"Warning","message":"The beat should also include pain.","suggested_edit":{"original_text":"appears in daylight and smiles","replacement_text":"appears after sunset and winces"}}],"metadata":{},"warnings":[],"errors":[]}"#;
+    let model_response = r#"{"workflow":"continuity_audit","status":"success","user_visible_text":"Two issues found.","proposed_actions":[{"action_type":"create_continuity_issue","id":"issue_daylight","severity":"High","message":"The manuscript gives incompatible accounts of daylight.","claim_kind":"internal_contradiction","evidence":[{"quote":"Yuzuki appears in daylight"},{"quote":"Yuzuki cannot stand daylight."}],"suggested_edit":{"original_text":"Yuzuki appears in daylight","replacement_text":"Yuzuki appears after sunset"}},{"action_type":"create_continuity_issue","id":"issue_smile","severity":"Warning","message":"The beat should also include pain.","claim_kind":"internal_contradiction","evidence":[{"quote":"appears in daylight and smiles"},{"quote":"Yuzuki cannot stand daylight."}],"suggested_edit":{"original_text":"appears in daylight and smiles","replacement_text":"appears after sunset and winces"}}],"metadata":{},"warnings":[],"errors":[]}"#;
 
     let response = tauri::async_runtime::block_on(run_continuity_audit(ContinuityAuditRequest {
         project_path: project.path,

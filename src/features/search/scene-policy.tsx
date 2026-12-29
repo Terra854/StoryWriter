@@ -1,4 +1,6 @@
 /** Shared author controls for timeline research and a deliberately dated scene. */
+import { validOrder } from '../world/chronology';
+import { TimeOrderField } from '../world/time-order-field';
 import type { ScenePolicy } from './story-memory.types';
 
 /** Only a complete, explicit year may restrict an approved request. */
@@ -8,7 +10,8 @@ function validScene(policy: ScenePolicy) {
     (typeof policy.cutoff === 'number' &&
       Number.isInteger(policy.cutoff) &&
       policy.cutoff >= -2147483648 &&
-      policy.cutoff <= 2147483647)
+      policy.cutoff <= 2147483647 &&
+      validOrder(policy.cutoff_order))
   );
 }
 
@@ -58,6 +61,11 @@ export function ScenePolicyFields({
               }
             />
           </label>
+          <TimeOrderField
+            value={value.cutoff_order}
+            onChange={(cutoff_order) => onChange({ ...value, cutoff_order })}
+            placeholder="Whole year"
+          />
           <label className="field">
             Viewpoint
             <select
@@ -74,10 +82,19 @@ export function ScenePolicyFields({
             </select>
           </label>
           <p>
-            Restricted facts require a matching viewpoint and a year on or after the character
-            learned them. Unrestricted facts may still be unknown to the character.
+            {value.cutoff_order == null
+              ? 'Whole year selected. Later events in that year may appear. Enter an order to limit the cutoff.'
+              : 'Includes moments through this order. Missing same-year order cannot establish eligibility.'}{' '}
+            Restricted facts require a matching viewpoint and recorded knowledge. Unrestricted facts
+            may still be unknown to the character.
           </p>
-          {!validScene(value) && <p role="status">Enter a whole year for this scene.</p>}
+          {!validScene(value) && (
+            <p role="status">
+              {!validOrder(value.cutoff_order)
+                ? 'Enter a whole order from 0 to 2147483647.'
+                : 'Enter a whole year for this scene.'}
+            </p>
+          )}
         </>
       )}
       {dirty && (

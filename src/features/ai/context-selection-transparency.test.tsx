@@ -791,7 +791,10 @@ it('shows the exact selection excerpt and requires a new preview to expand it', 
 });
 
 /** A whole-target exception belongs to the current scene decision only. */
-it('asks for full-target consent again when the cutoff changes', async () => {
+it.each([
+  ['Scene year', '4'],
+  ['Order within year', '0'],
+])('asks for full-target consent again when the cutoff changes via %s', async (label, value) => {
   installBridge();
   const handler = bridge.getMockImplementation()!;
   bridge.mockImplementation(async (command, args) => {
@@ -826,12 +829,14 @@ it('asks for full-target consent again when the cutoff changes', async () => {
     fireEvent.click(screen.getByLabelText(/Allow the full current document/));
   });
   expect(approve()).toBeEnabled();
-  fireEvent.change(screen.getByLabelText('Scene year'), { target: { value: '4' } });
+  fireEvent.change(screen.getByLabelText(label), { target: { value } });
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Apply scene' }));
   });
   expect(approve()).toBeDisabled();
   expect(screen.getByLabelText(/Allow the full current document/)).not.toBeChecked();
+  if (label === 'Order within year')
+    expect(session.snapshot()?.scope.temporal).toMatchObject({ cutoff: 5, cutoff_order: 0 });
   await act(async () => {
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     await pending;

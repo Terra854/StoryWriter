@@ -5,7 +5,8 @@ import type { OpenDocumentTab } from './multiple-document-tabs.types';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ScenePolicy } from '../search/story-memory.types';
 import { sceneRanges, sourceOffset, type SceneRange } from './scene-boundaries';
-import { ownedSceneReferences, sceneYear, type SceneDate } from './scene-time';
+import { validOrder } from '../world/chronology';
+import { ownedSceneReferences, sceneOrder, sceneYear, type SceneDate } from './scene-time';
 
 /** Local aid for the review and search controls. Only the approved policy goes over the wire. */
 export interface SceneSuggestion {
@@ -33,18 +34,29 @@ export function suggestScene(
   const selected = choices.find((c) => c.index === index);
   const events = ownedSceneReferences(workspace.timeline_events, workspace.project_id);
   const cutoff = selected ? sceneYear(selected, events) : null;
+  const order = selected ? sceneOrder(selected, events) : null;
   const viewpoint = ownedSceneReferences(workspace.world_entries, workspace.project_id).find(
     (e) => e.id === selected?.pov,
   );
   const pov = viewpoint?.id ?? null;
   const mixed =
     choices.length !== spans.length ||
-    choices.some((c) => sceneYear(c, events) !== cutoff || (c.pov ?? null) !== pov);
+    choices.some(
+      (c) =>
+        sceneYear(c, events) !== cutoff ||
+        sceneOrder(c, events) !== order ||
+        (c.pov ?? null) !== pov,
+    );
   return {
     policy:
-      cutoff === null || (selected?.pov && !viewpoint)
+      cutoff === null || !validOrder(order) || (selected?.pov && !viewpoint)
         ? null
-        : { mode: 'scene', cutoff, viewpoint_id: pov },
+        : {
+            mode: 'scene',
+            cutoff,
+            ...(order == null ? {} : { cutoff_order: order }),
+            viewpoint_id: pov,
+          },
     label: index < 0 ? 'Between scenes' : 'Scene ' + (index + 1),
     mixed,
     viewpoint: viewpoint?.name,

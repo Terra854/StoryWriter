@@ -763,6 +763,10 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
         const timing = await page.evaluate(() => (window as Probe).interval);
         if (i >= 5) timings.push(timing);
       }
+      // A long wait between frames can dominate a sample even when input work was short.
+      // Measure the two distributions separately while keeping the worst pair together.
+      const firstFrames = timings.map((t) => t.first).sort((a, b) => a - b);
+      const frameGaps = timings.map((t) => t.total - t.first).sort((a, b) => a - b);
       const samples = timings.map((t) => t.total);
       const worst = timings.reduce((a, b) => (a.total > b.total ? a : b));
       const tasks = await page.evaluate(() => (window as Probe).stalls);
@@ -792,7 +796,10 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
           p50: samples[Math.ceil(samples.length * 0.5) - 1],
           p95: samples[Math.ceil(samples.length * 0.95) - 1],
           max: samples[samples.length - 1],
+          firstFrameP95: firstFrames[Math.ceil(samples.length * 0.95) - 1],
+          frameGapP95: frameGaps[Math.ceil(samples.length * 0.95) - 1],
           worstFirstFrame: worst.first,
+          worstFrameGap: worst.total - worst.first,
           worstLongTask: Math.max(0, ...overlapping.map((task) => task.duration)),
         }),
       );

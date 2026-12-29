@@ -1,7 +1,7 @@
 //! Source-scoped offline search and revalidation. Every query projects only the selected owners.
 use super::{
     cache::{PassageCache, Projection},
-    retrieval::{fold, matches_folded, read_owned_text, semantic_candidates, RankedSource},
+    retrieval::{fold, matches_folded, read_owned_text, semantic_page, RankedSource},
 };
 use crate::models::{
     search_result::*,
@@ -9,8 +9,13 @@ use crate::models::{
     world_fact::WorldFact,
 };
 use crate::services::{
-    ai_harness::operations::checkpoint,
-    project_store::project_lifecycle::read_workspace_with_check, world_store::fact_policy,
+    ai_harness::{
+        operations::checkpoint,
+        scene_excerpts::{windows, SceneOrigin},
+        scene_scope::eligible_scenes,
+    },
+    project_store::project_lifecycle::read_workspace_with_check,
+    world_store::fact_policy,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -27,6 +32,7 @@ struct Field {
     reason: String,
     score: i32,
     overlay: bool,
+    origin: Option<SceneOrigin>,
 }
 
 /// Empty filters mean all values. Other filters are conjunctive across groups.
@@ -122,6 +128,7 @@ fn collect(
                 workspace.stories.iter().find(|s| s.id == doc.story_id).map(|s| s.name.clone());
             let mut add = |field: &str, text: String, score| {
                 fields.push(Field {
+                    origin: None,
                     owner: owner.clone(),
                     field: field.into(),
                     text,
@@ -138,6 +145,37 @@ fn collect(
                 (None, None) => read_owned_text(root, &doc.content_path, &doc.story_id, &doc.id),
             };
             if let Some(policy) = strict {
+                // A fine cutoff authorizes individual scenes. Never index a concatenation:
+                // it can create false phrase matches and leak neighboring text in snippets.
+                if policy.cutoff_order.is_some() {
+                    let Ok(text) = &content else { continue };
+                    if title != &doc.title {
+                        continue;
+                    }
+                    let Ok((_, spans)) = eligible_scenes(root, &workspace, doc, text, policy)
+                    else {
+                        continue;
+                    };
+                    if spans.is_empty() {
+                        continue;
+                    }
+                    for (excerpt, origin) in windows(text, spans) {
+                        check()?;
+                        fields.push(Field {
+                            owner: owner.clone(),
+                            field: "body".into(),
+                            text: excerpt.to_owned(),
+                            title: "Manuscript scene".into(),
+                            story: None,
+                            reason: "Manuscript · eligible scene".into(),
+                            score: 100,
+                            overlay,
+                            origin: Some(origin),
+                        });
+                    }
+                    coverage.searched += 1;
+                    continue;
+                }
                 if title != &doc.title
                     || !content.as_ref().is_ok_and(|text| {
                         crate::services::ai_harness::scene_scope::verified_chapter(
@@ -199,6 +237,7 @@ fn collect(
             if strict.is_none() && permitted(&owner) && selected(&filters.statuses, &entry.status) {
                 let mut add = |field: &str, text: String, score| {
                     fields.push(Field {
+                        origin: None,
                         owner: owner.clone(),
                         field: field.into(),
                         text,
@@ -274,6 +313,7 @@ fn collect(
                 coverage.searched += 1;
                 let mut add = |field: String, text: String| {
                     fields.push(Field {
+                        origin: None,
                         owner: facts_key.clone(),
                         field,
                         text,
@@ -325,6 +365,7 @@ fn collect(
                 coverage.searched += 1;
                 let mut add = |field: &str, text: String| {
                     fields.push(Field {
+                        origin: None,
                         owner: owner.clone(),
                         field: field.into(),
                         text,
@@ -422,7 +463,7 @@ pub(crate) fn search_with_check(
         }
         let cached = cache
             .as_ref()
-            .filter(|_| !field.overlay)
+            .filter(|_| !field.overlay && field.origin.is_none())
             .and_then(|db| db.lookup(&field.owner, &field.field, &field.text));
         let projection = match cached {
             Some((text, true)) => {
@@ -434,7 +475,7 @@ pub(crate) fn search_with_check(
                 text
             }
             None => {
-                intact &= field.overlay;
+                intact &= field.overlay || field.origin.is_some();
                 Projection::derive(&field.text)
             }
         };
@@ -449,7 +490,7 @@ pub(crate) fn search_with_check(
                 return Err("invalid_match".into());
             };
             let start = field.text[..*a].encode_utf16().count();
-            let anchor = make_anchor(
+            let mut anchor = make_anchor(
                 field.owner.clone(),
                 &field.field,
                 &field.title,
@@ -459,6 +500,9 @@ pub(crate) fn search_with_check(
                 start + exact.encode_utf16().count(),
             )
             .ok_or("invalid_match")?;
+            if let Some(origin) = &field.origin {
+                origin.restore(&mut anchor);
+            }
             let snippet = projection
                 .excerpt(&field.text, *a, *b)
                 .map(str::to_owned)
@@ -492,8 +536,8 @@ pub(crate) fn search_with_check(
     })
 }
 
-/// Collect exactly the same authorized fields and draft overlays as literal Find. Numeric
-/// ranks and original byte ranges are recomputed even when a saved vector is reused.
+/// Recollect authorized fields and draft overlays before asking for a ranked page. Restore
+/// original coordinates and reasons from this request, even when numeric ranks are reusable.
 pub(super) fn semantic_search(
     request: &StoryMemoryRequest,
     check: &dyn Fn() -> Result<(), String>,
@@ -507,6 +551,7 @@ pub(super) fn semantic_search(
     let offset = (page - 1).saturating_mul(size);
     let mut sources = Vec::with_capacity(fields.len());
     let mut reasons = Vec::with_capacity(fields.len());
+    let mut origins = Vec::with_capacity(fields.len());
     for field in fields {
         check()?;
         // Filters still apply, but internal status strings and repeated category names
@@ -517,6 +562,7 @@ pub(super) fn semantic_search(
             continue;
         }
         reasons.push(field.reason);
+        origins.push(field.origin);
         sources.push(RankedSource {
             saved_root: if field.overlay { None } else { saved_root.clone() },
             source: field.owner,
@@ -527,11 +573,9 @@ pub(super) fn semantic_search(
             aliases: Vec::new(),
         });
     }
-    let (candidates, total) = semantic_candidates(
+    let (candidates, total) = semantic_page(
         &sources,
-        &request.query,
-        request.current_story_id.as_deref(),
-        usize::MAX,
+        request,
         encode,
         check,
         &mut coverage,
@@ -541,7 +585,10 @@ pub(super) fn semantic_search(
     let mut results = Vec::with_capacity(size.min(total));
     for candidate in candidates.iter().skip(offset).take(size) {
         check()?;
-        let passage = candidate.passage(&sources, &mut versions)?;
+        let mut passage = candidate.passage(&sources, &mut versions)?;
+        if let Some(origin) = &origins[candidate.index] {
+            origin.restore(&mut passage.anchor);
+        }
         results.push(StoryMemoryHit {
             reason: format!("{} · {}", reasons[candidate.index], passage.reason),
             snippet: passage.anchor.quote.chars().take(300).collect(),
@@ -668,21 +715,49 @@ pub fn validate_groups(
                     // missing viewpoint or changed overlay also revokes strict eligibility.
                     if f.owner.kind == "manuscript" && f.field == "scene_structure" {
                         if let Some(policy) = &dep.authority {
-                            return *chapters.entry((&f.owner, policy)).or_insert_with(|| {
-                                let Some(workspace) = &reviewed.workspace else { return false };
-                                let Some(doc) = workspace.documents.iter().find(|doc| {
-                                    Some(&doc.story_id) == f.owner.story_id.as_ref()
-                                        && doc.id == f.owner.document_id
-                                }) else {
-                                    return false;
-                                };
-                                let Ok(body) = lookup(&f.owner, "body") else { return false };
-                                body.title == doc.title
-                                    && crate::services::ai_harness::scene_scope::verified_chapter(
-                                        root, workspace, doc, &body.text, policy,
-                                    )
-                                    .is_ok_and(|binding| binding == f.text)
-                            });
+                            let Some(workspace) = &reviewed.workspace else { return false };
+                            let Some(doc) = workspace.documents.iter().find(|doc| {
+                                Some(&doc.story_id) == f.owner.story_id.as_ref()
+                                    && doc.id == f.owner.document_id
+                            }) else {
+                                return false;
+                            };
+                            let Ok(body) = lookup(&f.owner, "body") else { return false };
+                            if body.title != doc.title {
+                                return false;
+                            }
+                            if *chapters.entry((&f.owner, policy)).or_insert_with(|| {
+                                crate::services::ai_harness::scene_scope::verified_chapter(
+                                    root, workspace, doc, &body.text, policy,
+                                )
+                                .is_ok_and(|binding| binding == f.text)
+                            }) {
+                                return true;
+                            }
+                            // A clipped source is never a full-chapter permission. Validate
+                            // each group's actual ranges, even for a shared policy.
+                            if policy.cutoff_order.is_none() {
+                                return false;
+                            }
+                            let Ok((binding, spans)) =
+                                eligible_scenes(root, workspace, doc, &body.text, policy)
+                            else {
+                                return false;
+                            };
+                            if binding != f.text || spans.is_empty() {
+                                return false;
+                            }
+                            let locations = windows(&body.text, spans)
+                                .map(|(_, origin)| origin)
+                                .collect::<Vec<_>>();
+                            let mut quoted = request
+                                .anchors
+                                .iter()
+                                .filter(|a| a.source == f.owner && a.field == "body")
+                                .peekable();
+                            return quoted.peek().is_some()
+                                && quoted
+                                    .all(|a| locations.iter().any(|origin| origin.contains(a)));
                         }
                     }
                     // Quotes remain navigable when authority expires. A fact metadata

@@ -9,6 +9,7 @@ import type {
 import { useState } from 'react';
 import type { EvidenceAnchor } from '../search/story-memory.types';
 import { SourceEvidence } from '../search/source-evidence';
+import { hasContinuityProof, manuscriptLocations } from './continuity-proof';
 import {
   activeContinuityIssues,
   continuityAuditCanRun,
@@ -264,7 +265,7 @@ function AuditStat({
 
 /** Legacy and unsupported findings are still useful to read, but never authorize a write. */
 function actionable(issue: ContinuityIssue, stale: boolean) {
-  return !stale && issue.verification === 'verified' && !!issue.evidence?.length;
+  return !stale && hasContinuityProof(issue);
 }
 
 /**
@@ -293,6 +294,7 @@ function ContinuityIssueCard({
   ) => void;
 }) {
   const blocked = !actionable(issue, stale);
+  const locations = blocked && !stale ? manuscriptLocations(issue) : [];
   const legacyRanges = !issue.verification && !issue.evidence && !!citations?.length;
   const severityClass = continuityAuditIssueSeverityClass(issue.severity);
   const severityLabel = continuityAuditIssueSeverityLabel(issue.severity);
@@ -317,15 +319,32 @@ function ContinuityIssueCard({
             Disputed evidence. Review both sources before changing the manuscript.
           </p>
         ) : blocked && !legacyRanges ? (
-          <p>Unverified finding. Review only.</p>
+          <p>
+            {locations.length
+              ? 'Passage located. The evidence does not support a correction.'
+              : 'Unverified finding. Review only.'}
+          </p>
         ) : null}
-        {!stale && issue.verification !== 'unverified' && (
+        {!stale && (!blocked || issue.verification === 'disputed') && (
           <SourceEvidence
             heading="Supporting evidence"
             evidence={issue.evidence?.map((anchor) => ({ anchor, reason: 'Verified passage' }))}
             onOpenCitation={onOpenCitation}
           />
         )}
+        {locations.map((anchor, index) => (
+          <button
+            key={anchor.start + '-' + anchor.end}
+            type="button"
+            className="audit-diff-toggle audit-locate-toggle"
+            disabled={!onSelectIssue}
+            onClick={() => onSelectIssue?.(issue.id, anchor.start)}
+          >
+            {locations.length > 1
+              ? 'Show passage ' + (index + 1) + ' in manuscript'
+              : 'Show in manuscript'}
+          </button>
+        ))}
         {legacyRanges && (
           <div className="aud-line">
             <strong>Sources</strong>
@@ -340,7 +359,7 @@ function ContinuityIssueCard({
         )}
         {issue.suggested_action && (
           <div className="aud-line audit-suggestion">
-            <strong>Suggestion</strong>
+            <strong>{blocked ? 'Unverified suggestion' : 'Suggestion'}</strong>
             <span>{issue.suggested_action}</span>
           </div>
         )}

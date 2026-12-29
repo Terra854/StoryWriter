@@ -53,6 +53,8 @@ fn resolves_inferred_active_facts_for_viewed_year() {
                 status: None,
                 valid_from: Some(1200),
                 valid_to: Some(1240),
+                valid_from_order: None,
+                valid_to_order: None,
                 confidence: None,
             },
             WorldFactInput {
@@ -63,6 +65,8 @@ fn resolves_inferred_active_facts_for_viewed_year() {
                 status: None,
                 valid_from: Some(1241),
                 valid_to: None,
+                valid_from_order: None,
+                valid_to_order: None,
                 confidence: None,
             },
             WorldFactInput {
@@ -73,6 +77,8 @@ fn resolves_inferred_active_facts_for_viewed_year() {
                 status: Some("rejected".to_string()),
                 valid_from: Some(1241),
                 valid_to: None,
+                valid_from_order: None,
+                valid_to_order: None,
                 confidence: None,
             },
         ],

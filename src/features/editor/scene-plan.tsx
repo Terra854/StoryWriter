@@ -1,7 +1,9 @@
 /** Edit private planning fields independently of prose and optional model context. */
 import { useState } from 'react';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
-import { ownedSceneReferences, sceneYear, type SceneDate } from './scene-time';
+import { TimeOrderField } from '../world/time-order-field';
+import { orderedYear } from '../world/chronology';
+import { ownedSceneReferences, sceneOrder, sceneYear, type SceneDate } from './scene-time';
 
 /** A reference can outlive a deleted world entry or timeline event. */
 export interface ScenePlan extends SceneDate {
@@ -43,6 +45,7 @@ export function ScenePlanForm({
     location: plan.location ?? null,
     participants: plan.participants ?? [],
     year: plan.year ?? null,
+    time_order: plan.time_order ?? null,
     event: plan.event ?? null,
     offset: plan.offset ?? 0,
   }));
@@ -67,6 +70,7 @@ export function ScenePlanForm({
     </>
   );
   const year = sceneYear(draft, events);
+  const inherited = sceneOrder({ ...draft, time_order: null }, events);
   return (
     <form
       className="scene-form"
@@ -120,7 +124,15 @@ export function ScenePlanForm({
         Date based on
         <select
           value={draft.event ?? ''}
-          onChange={(e) => set({ ...draft, event: e.target.value || null, year: null, offset: 0 })}
+          onChange={(e) =>
+            set({
+              ...draft,
+              event: e.target.value || null,
+              year: null,
+              offset: 0,
+              time_order: null,
+            })
+          }
         >
           <option value="">Year or unknown</option>
           {draft.event && !events.some((e) => e.id === draft.event) && (
@@ -152,14 +164,30 @@ export function ScenePlanForm({
             max={2147483647}
             value={draft.year ?? ''}
             onChange={(e) =>
-              set({ ...draft, year: e.target.value === '' ? null : e.target.valueAsNumber })
+              set({
+                ...draft,
+                year: e.target.value === '' ? null : e.target.valueAsNumber,
+                time_order: e.target.value === '' ? null : draft.time_order,
+              })
             }
           />
         </label>
       )}
+      <TimeOrderField
+        value={draft.time_order}
+        onChange={(time_order) => set({ ...draft, time_order })}
+        disabled={year === null}
+        placeholder={inherited == null ? 'Unknown' : 'Event order ' + inherited}
+      />
+      <p className="scene-wide">
+        Earlier moments have lower numbers. Equal numbers happen together.
+        {inherited != null && ' Leave blank to use event order ' + inherited + '.'}
+      </p>
       {draft.event && (
         <p className="scene-wide">
-          {year === null ? 'Date unresolved. No cutoff will be inferred.' : 'Scene year ' + year}
+          {year === null
+            ? 'Date unresolved. No cutoff will be inferred.'
+            : 'Scene year ' + orderedYear(year, sceneOrder(draft, events))}
         </p>
       )}
       <label className="scene-wide">

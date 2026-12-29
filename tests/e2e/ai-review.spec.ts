@@ -151,6 +151,8 @@ async function installReviewBridge(page: Page) {
             case 'ask_assistant_chat_with_progress': {
               if (args.execution?.profile_id !== 'local') throw new Error('Missing approval');
               calls++;
+              // The second response ends just before an existing period in the manuscript.
+              const edit = calls === 2 ? { ...hunk, replacementText: 'tolled once.' } : hunk;
               // Stop resolves the first call with a deliberately late proposal.
               if (calls === 1)
                 await new Promise<void>((resolve) => {
@@ -173,12 +175,12 @@ async function installReviewBridge(page: Page) {
                 prepared_request: { active_document: draft, context_plan: null },
                 retrieval_steps: [],
                 staged_edit: {
-                  ...hunk,
+                  ...edit,
                   id: 'edit-' + calls,
                   title: 'Proposed change',
                   workflow: 'assistant_chat',
                   explanation: 'Review the revised phrase.',
-                  hunks: [hunk],
+                  hunks: [edit],
                 },
                 workspace,
               };
@@ -242,6 +244,12 @@ test('keyboard preview, Stop, review, reject and recover an unsaved edit', async
   await expect(page.getByRole('button', { name: 'Accept', exact: true })).toHaveCount(0);
   await expect(editor).toContainText('The bell rang quickly.');
   await submit(page);
+  const joined = page.getByRole('region', { name: 'Joined text preview' });
+  await expect(joined).toContainText('The bell tolled once..');
+  await activate(page, 'Preview correction');
+  await expect(joined).toContainText('The bell tolled once.');
+  await expect(joined).not.toContainText('once..');
+  expect((await commands()).filter((c) => c === 'ask_assistant_chat_with_progress')).toHaveLength(2);
   await page.locator('.ai-staged-edit-bar').getByRole('button', { name: 'Reject' }).press('Enter');
   await expect(editor).toContainText('The bell rang quickly.');
   await expect(editor).toBeFocused();

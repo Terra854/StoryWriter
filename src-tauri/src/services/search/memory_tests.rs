@@ -505,6 +505,7 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
         description: "Harbor voyage".into(),
         date_mode: "exact".into(),
         year: Some(18),
+        time_order: None,
         relative_to_event_id: None,
         tags: vec![],
     })
@@ -543,7 +544,7 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
     for term in ["moonstone", "Goldrush"] {
         let mut search = query(&project.path, term);
         search.temporal =
-            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(5), viewpoint_id: None });
+            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(5), cutoff_order: None, viewpoint_id: None });
         assert_eq!(search_story_memory(search).unwrap().total, 0);
     }
     // Strict searches must exclude every unverified field, even when that field was
@@ -552,7 +553,7 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
         let mut request = query(&project.path, term);
         request.strict_scene = true;
         request.temporal =
-            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(19), viewpoint_id: None });
+            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(19), cutoff_order: None, viewpoint_id: None });
         search_story_memory(request).unwrap()
     };
     for term in ["Tidemark", "HiddenNote", "secretSummary", "Bay", "Chapter"] {
@@ -587,7 +588,7 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
         let mut search = query(&project.path, "moonstone");
         search.filters.content_types = vec!["world_fact".into()];
         search.temporal =
-            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(year), viewpoint_id: viewpoint });
+            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(year), cutoff_order: None, viewpoint_id: viewpoint });
         assert_eq!(search_story_memory(search.clone()).unwrap().total, expected);
         search.semantic = true;
         search.query = "jewel".into();
@@ -661,6 +662,7 @@ fn fact_authority_rechecks_each_scene_dispute_viewpoint_and_linked_cause() {
     let policy = ScenePolicy {
         mode: "scene".into(),
         cutoff: Some(5),
+        cutoff_order: None,
         viewpoint_id: Some(reader.id.clone()),
     };
     let mut search = query(&project.path, "moonstone");
@@ -957,6 +959,7 @@ fn plan_changes_invalidate_identical_prose_without_indexing_private_notes() {
     scene.temporal = Some(crate::models::story_memory::ScenePolicy {
         mode: "scene".into(),
         cutoff: Some(1233),
+        cutoff_order: None,
         viewpoint_id: None,
     });
     assert_eq!(search_story_memory(scene.clone()).unwrap().total, 0);
@@ -1098,4 +1101,37 @@ fn installed_ordered_semantic_pages() {
     }
     times.sort();
     eprintln!("{count} sentences, median warm page {:?}", (times[1] + times[2]) / 2);
+    // A different query must actually rescore instead of reusing the previous ranking.
+    // The unchanged authorized passage vectors should still be available independently.
+    for alternate in ["river station", "blue car at the river", "river station"] {
+        request.query = alternate.into();
+        let start = std::time::Instant::now();
+        let saved = search_story_memory(request.clone()).unwrap();
+        eprintln!(
+            "{count} sentences, alternating {alternate:?}: {:?}, {} reused, {} encoded",
+            start.elapsed(),
+            saved.coverage.reused,
+            saved.coverage.reindexed
+        );
+        assert!(saved.coverage.reused > count.min(16384) / 2);
+        if count <= 40_000 {
+            assert_eq!(saved.coverage.reindexed, 0);
+        }
+        let mut overlay = request.clone();
+        overlay.loaded_documents.push(SearchLoadedDocument {
+            story_id: doc.story_id.clone(),
+            document_id: doc.id.clone(),
+            title: doc.title.clone(),
+            content: body.clone(),
+            target_type: None,
+        });
+        let fresh = search_story_memory(overlay).unwrap();
+        assert_eq!((fresh.coverage.reindexed, fresh.coverage.reused), (0, 0));
+        assert_eq!(saved.total, fresh.total);
+        assert_eq!(saved.results.len(), fresh.results.len());
+        for (hit, check) in saved.results.iter().zip(fresh.results) {
+            assert_eq!(hit.anchor, check.anchor);
+            assert_eq!(hit.score, check.score);
+        }
+    }
 }

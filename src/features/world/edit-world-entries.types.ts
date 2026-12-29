@@ -7,7 +7,7 @@ import type { ProjectWorkspace, WorkspaceWorldEntry } from '../workspace/project
 
 /** Author-recorded knowledge, directed relationships and causes, scoped to a single fact. */
 export interface FactStoryContext {
-  known_by: { entry_id: string; learned_year: number }[];
+  known_by: { entry_id: string; learned_year: number; learned_order?: number | null }[];
   relationships: { entry_id: string; label: string }[];
   caused_by: { entry_id: string; fact_id: string }[];
 }
@@ -25,6 +25,8 @@ export interface WorldEntryFactDraft {
   status?: string | null;
   valid_from?: number | null;
   valid_to?: number | null;
+  valid_from_order?: number | null;
+  valid_to_order?: number | null;
   confidence?: number | null;
 }
 

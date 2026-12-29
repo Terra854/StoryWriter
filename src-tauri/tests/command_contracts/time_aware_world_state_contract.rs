@@ -54,6 +54,8 @@ fn time_aware_world_state_command_returns_inferred_active_and_inactive_facts() {
             status: None,
             valid_from: Some(1247),
             valid_to: None,
+            valid_from_order: None,
+            valid_to_order: None,
             confidence: None,
         }],
     })

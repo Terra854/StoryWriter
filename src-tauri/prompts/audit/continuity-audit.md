@@ -19,6 +19,7 @@ Use this final-response shape exactly, regardless of provider or model family:
   "proposed_actions": [
     {
       "action_type": "create_continuity_issue",
+      "claim_kind": "record_conflict",
       "severity": "High",
       "message": "Specific continuity issue.",
       "current_fact": "Short verbatim disputed value from the active passage",
@@ -39,7 +40,7 @@ Use this final-response shape exactly, regardless of provider or model family:
   "errors": []
 }
 
-The example shows a manuscript versus record conflict. For each such conflict both evidence objects are mandatory. Copy the actual source_id shown beside the loaded text and omit its prefix in related_entry_ids. A record ID alone is never a quotation. For a purely internal contradiction use two manuscript quotes without source_id and no related entries.
+Use claim_kind "record_conflict" for the example above. Both evidence objects are mandatory. Copy the actual source_id shown beside the loaded record and omit its prefix in related_entry_ids. A record ID alone is never a quotation. For claim_kind "internal_contradiction" cite two distinct, non-overlapping manuscript passages and no related entries. Include the loaded source_id for any other chapter. For a single localized concern use claim_kind "observation" and omit suggested_edit. A proposed edit never counts as evidence.
 
 When reporting issues:
 

@@ -3,6 +3,7 @@
  * loading, selection, and dirty-state decisions remain centralized.
  */
 import type { ManuscriptCursorPosition } from '../../shared/components/ManuscriptEditor';
+import { sourceOffset } from '../editor/scene-boundaries';
 import type {
   SelectionAiActionResponse,
   SelectionAiSuggestion,
@@ -51,6 +52,15 @@ export function rangeFromSelection(selection: ManuscriptCursorPosition): Selecti
     end: selection.selectionEnd,
     text: selection.selectedText,
   };
+}
+
+/** Resolve CodeMirror's LF offsets against the current raw source. Never substitute
+ * fresh text for a stale selection, even when it happens to have the same length. */
+export function sourceSelectionRange(selection: ManuscriptCursorPosition, content: string) {
+  const start = sourceOffset(content, selection.selectionStart);
+  const end = sourceOffset(content, selection.selectionEnd);
+  const text = content.slice(start, end);
+  return text.replace(/\r\n?/g, '\n') === selection.selectedText ? { start, end, text } : null;
 }
 
 /**

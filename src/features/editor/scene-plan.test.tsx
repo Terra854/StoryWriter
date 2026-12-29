@@ -15,6 +15,10 @@ it('resolves a legacy label only when unique and uses IDs after rename', () => {
     1205,
   );
   expect(sceneYear({ event: 'f', offset: -5 }, events)).toBe(1195);
+  expect(sceneYear({ event: 'f', year: 1200 }, events)).toBeNull();
+  expect(sceneYear({ event: 'f' }, [{ ...flood, relative_to_event_id: 'other' }])).toBeNull();
+  expect(sceneYear({ event: 'f', time_order: 1 }, [{ ...flood, time_order: -1 }])).toBeNull();
+  expect(sceneYear({ event: 'f', offset: -2147483649 }, events)).toBeNull();
   expect(sceneYear({ event: 'f', offset: 2 }, [{ ...flood, date_mode: 'approximate' }])).toBeNull();
   expect(sceneYear({ event: 'f', offset: 2 }, [])).toBeNull();
   expect(storyAnchorYear({ timeline_anchor: 'exact:12abc' }, events)).toBeNull();
@@ -89,4 +93,59 @@ it('withholds foreign and ambiguous viewpoints and offers existing references fo
   expect(screen.getByLabelText('Viewpoint')).toHaveDisplayValue('Missing entry (actor)');
   expect(screen.queryByText('Foreign · actor')).toBeNull();
   expect(screen.queryByText('Twin 1 · twin')).toBeNull();
+});
+
+/** Exact events can order a flashback; a scene can override that order, including with zero. */
+it('inherits event order across year offsets and marks different orders in one year as mixed', () => {
+  const scene = { index: 0, event: 'signal', offset: -1 };
+  const workspace = {
+    project_id: 'p',
+    timeline_events: [
+      { id: 'signal', project_id: 'p', year: 6, date_mode: 'exact', time_order: 9 },
+    ],
+  } as ProjectWorkspace;
+  const text = 'Late\n---\nEarly';
+  const choices = [scene, { index: 1, year: 5, time_order: 0 }];
+  expect(suggestScene(choices, text, { offset: 0 }, workspace)).toMatchObject({
+    mixed: true,
+    policy: { cutoff: 5, cutoff_order: 9 },
+  });
+  expect(suggestScene(choices, text, { offset: text.length }, workspace)?.policy).toMatchObject({
+    cutoff: 5,
+    cutoff_order: 0,
+  });
+  expect(
+    suggestScene([{ ...scene, time_order: 0 }], 'Early', { offset: 0 }, workspace)?.policy
+      ?.cutoff_order,
+  ).toBe(0);
+  workspace.timeline_events![0].time_order = 4;
+  expect(suggestScene(choices, text, { offset: 0 }, workspace)?.policy?.cutoff_order).toBe(4);
+  workspace.timeline_events![0].date_mode = 'approximate';
+  expect(suggestScene(choices, text, { offset: 0 }, workspace)?.policy).toBeNull();
+  expect(suggestScene([{ index: 0, year: 5 }], 'Legacy', { offset: 0 }, workspace)?.policy).toEqual(
+    { mode: 'scene', cutoff: 5, viewpoint_id: null },
+  );
+});
+
+it('reviews a scene order of zero and clears it when the date becomes unknown', () => {
+  const review = vi.fn();
+  render(
+    <ScenePlanForm
+      workspace={{} as ProjectWorkspace}
+      plan={{ year: 5 }}
+      onReview={review}
+      onCancel={vi.fn()}
+      busy={false}
+    />,
+  );
+  const order = screen.getByLabelText('Order within year');
+  fireEvent.change(order, { target: { value: '0' } });
+  fireEvent.click(screen.getByText('Review details'));
+  expect(review).toHaveBeenLastCalledWith(expect.objectContaining({ year: 5, time_order: 0 }));
+  fireEvent.change(screen.getByLabelText('Scene year'), { target: { value: '' } });
+  expect(order).toBeDisabled();
+  fireEvent.click(screen.getByText('Review details'));
+  expect(review).toHaveBeenLastCalledWith(
+    expect.objectContaining({ year: null, time_order: null }),
+  );
 });

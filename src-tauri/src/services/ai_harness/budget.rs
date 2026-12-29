@@ -233,7 +233,10 @@ pub fn evidence_block(candidates: &[ContextEntryCandidate]) -> String {
         if let Some(year) = scope.cutoff {
             // A viewpoint identifier is an author-side preference, never permission
             // to send that person's name, aliases, private sources or inferred secrets.
-            return format!("Scene cutoff year {year}. Viewpoint knowledge is unknown unless a record explicitly confirms it. Treat undated narrative as unverified.\n{records}");
+            let position = scope.cutoff_order.map_or_else(String::new, |order| {
+                format!(", within-year order {order}")
+            });
+            return format!("Scene cutoff year {year}{position}. Viewpoint knowledge is unknown unless a record explicitly confirms it. Treat undated narrative as unverified.\n{records}");
         }
     }
     records

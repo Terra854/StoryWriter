@@ -2,6 +2,7 @@
  * Owns client-side state transitions for Time aware world state. Views use this store so
  * loading, selection, and dirty-state decisions remain centralized.
  */
+import { earlier, validOrder } from './chronology';
 import type { WorldEntryFactDraft } from './edit-world-entries.types';
 
 /**
@@ -12,7 +13,11 @@ export function isWorldFactAvailableForContext(fact: WorldEntryFactDraft): boole
   const status = (fact.status || 'accepted').trim().toLowerCase();
   return (
     (status === 'accepted' || status === 'canon') &&
-    !(fact.valid_from != null && fact.valid_to != null && fact.valid_from > fact.valid_to)
+    validOrder(fact.valid_from_order) &&
+    validOrder(fact.valid_to_order) &&
+    (fact.valid_from_order == null || fact.valid_from != null) &&
+    (fact.valid_to_order == null || fact.valid_to != null) &&
+    !earlier(fact.valid_to, fact.valid_to_order, fact.valid_from, fact.valid_from_order)
   );
 }
 
@@ -46,8 +51,8 @@ export function splitWorldFactsForYear(facts: WorldEntryFactDraft[], year: numbe
       const disputed = alternatives.some((other) => isWorldFactActiveInYear(other, year));
       const researchDispute = alternatives.some(
         (other) =>
-          (other.valid_from ?? -Infinity) <= (fact.valid_to ?? Infinity) &&
-          (fact.valid_from ?? -Infinity) <= (other.valid_to ?? Infinity),
+          !earlier(fact.valid_to, fact.valid_to_order, other.valid_from, other.valid_from_order) &&
+          !earlier(other.valid_to, other.valid_to_order, fact.valid_from, fact.valid_from_order),
       );
       if (!duplicate && !disputed && isWorldFactActiveInYear(fact, year))
         acc.activeFacts.push(fact);

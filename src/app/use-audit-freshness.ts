@@ -5,6 +5,7 @@ import {
   validateContinuityIssues,
 } from '../features/continuity/continuity-audit.api';
 import type { ContinuityIssue } from '../features/continuity/continuity-audit.types';
+import { hasContinuityProof } from '../features/continuity/continuity-proof';
 import type { SearchLoadedDocument } from '../features/search/project-search.types';
 
 /** Recheck after edits and window focus, and always check again before a decision or edit. */
@@ -28,7 +29,7 @@ export function useAuditFreshness(
       if (
         !audit ||
         !issues.length ||
-        issues.some((issue) => issue.verification !== 'verified' || !audit.issues?.includes(issue))
+        issues.some((issue) => !hasContinuityProof(issue) || !audit.issues?.includes(issue))
       )
         return false;
       const valid =
@@ -55,7 +56,8 @@ export function useAuditFreshness(
   );
 
   useEffect(() => {
-    const verified = audit?.issues?.filter((issue) => issue.verification === 'verified');
+    // Location-only findings remain visible without a decision or a freshness check.
+    const verified = audit?.issues?.filter(hasContinuityProof);
     if (!verified?.length) return;
     // Avoid launching projection reads for each keystroke. Action checks never debounce.
     const refresh = () => {

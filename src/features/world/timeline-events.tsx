@@ -2,6 +2,7 @@
  * Renders the Timeline events interface for the world feature. Components here translate props
  * and store state into author-facing controls.
  */
+import { validOrder } from './chronology';
 import type { CalendarConfiguration } from './calendar-configuration.types';
 import { formatCalendarYear, normalizeCalendarConfiguration } from './calendar-configuration.store';
 import type { TimelineEventRecord } from './timeline-events.types';
@@ -16,6 +17,11 @@ export function TimelineDiagnostics({ events }: { events: TimelineEventRecord[] 
     let current: TimelineEventRecord | undefined = event;
     if (!event.id || owners.get(event.id) !== event)
       problems.add('Duplicate or missing event identity.');
+    if (
+      event.time_order != null &&
+      (!validOrder(event.time_order) || event.year == null || event.date_mode !== 'exact')
+    )
+      problems.add('Invalid order within the year for ' + event.title + '.');
     if (event.date_mode === 'exact' && event.year == null)
       problems.add('Missing year for ' + event.title + '.');
     if (!['exact', 'relative', 'approximate', 'unknown'].includes(event.date_mode))
@@ -62,6 +68,7 @@ export function TimelineEventsView({
             <li key={event.id}>
               <strong>{event.title}</strong>
               {event.year != null ? ` · ${formatCalendarYear(event.year, normalizedCalendar)}` : ''}
+              {event.time_order != null && ' · order ' + event.time_order}
             </li>
           ))}
         </ol>

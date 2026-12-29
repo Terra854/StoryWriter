@@ -81,6 +81,7 @@ export interface ContinuityIssue {
   evidence?: EvidenceAnchor[];
   dependencies?: SourceDependency[];
   verification?: 'verified' | 'unverified' | 'disputed';
+  claim_kind?: 'record_conflict' | 'internal_contradiction' | 'observation' | 'unknown';
   id: string;
   document_id: string;
   range?: ContinuityIssueRange | null;

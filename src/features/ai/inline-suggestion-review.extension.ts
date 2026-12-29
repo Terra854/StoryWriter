@@ -2,7 +2,6 @@
  * Builds the editor extension for Inline suggestion review. Isolating CodeMirror behavior here
  * keeps document editing rules reusable across views.
  */
-import { editorText } from '../../shared/components/editor-text';
 import { manuscriptSource } from '../../shared/components/manuscript-source';
 import { editorOffset } from '../editor/scene-boundaries';
 import { revisionSplice } from '../revisions/revision-history.store';
@@ -42,8 +41,7 @@ export function inlineSuggestionReviewExtension(
       update(update: ViewUpdate) {
         if (
           update.docChanged ||
-          (suggestion?.[revisionSplice] &&
-            manuscriptSource(update.startState) !== manuscriptSource(update.state))
+          (suggestion && manuscriptSource(update.startState) !== manuscriptSource(update.state))
         ) {
           this.decorations = buildSuggestionDecorations(
             update.view,
@@ -74,9 +72,8 @@ function buildSuggestionDecorations(
 ): DecorationSet {
   if (!suggestion) return Decoration.none;
 
-  const source = suggestion[revisionSplice]
-    ? manuscriptSource(view.state)
-    : editorText(view.state.doc);
+  // AI and historical ranges both refer to the original text, including CRLF.
+  const source = manuscriptSource(view.state);
   const resolvedSuggestion = resolveInlineSuggestionReview(source, suggestion);
   if (!resolvedSuggestion) return Decoration.none;
 

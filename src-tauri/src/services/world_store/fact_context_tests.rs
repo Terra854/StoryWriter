@@ -74,7 +74,12 @@ fn knowledge_is_inclusive_and_a_missing_character_cannot_prove_it() {
         classify_project_facts(
             root,
             &result.facts,
-            Some(&ScenePolicy { mode: "scene".into(), cutoff: Some(year), viewpoint_id }),
+            Some(&ScenePolicy {
+                mode: "scene".into(),
+                cutoff: Some(year),
+                cutoff_order: None,
+                viewpoint_id,
+            }),
         )[0]
         .clone()
     };
@@ -173,7 +178,12 @@ fn hidden_competing_authority_still_prevents_a_definitive_claim() {
         .extra
         .insert("story_context".into(), json!({"known_by":[{"entry_id":other,"learned_year":6}]}));
     facts.push(hidden);
-    let policy = ScenePolicy { mode: "scene".into(), cutoff: Some(7), viewpoint_id: Some(owner) };
+    let policy = ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(7),
+        cutoff_order: None,
+        viewpoint_id: Some(owner),
+    };
     let states = classify_project_facts(Path::new(&path), &facts, Some(&policy));
     assert!(states.iter().all(|s| s.classification == "disputed" && !s.eligible));
 }
@@ -255,4 +265,73 @@ fn same_entry_causes_are_versioned_and_a_later_cycle_fails_closed() {
     )
     .unwrap();
     assert!(read(&path, &owner).assessments.iter().all(|s| !s.eligible && !s.viewpoint_known));
+}
+
+/// Changing the start of an accepted claim cannot invalidate an already-reviewed
+/// knowledge record. The renderer must explicitly acknowledge both time boundaries.
+#[test]
+fn reviewed_timing_preserves_knowledge_and_requires_complete_input() {
+    let (_tmp, path, owner, other) = project();
+    let known = request(
+        &path,
+        &owner,
+        json!({"known_by":[{"entry_id":other,"learned_year":5,"learned_order":2}]}),
+    );
+    let before = review_world_fact(known).unwrap();
+    let mut payload = json!({
+        "project_path":path,"entry_id":owner,"expected_disk_version":before.disk_version,
+        "fact_id":"cause","action":"timing","valid_from":5,"valid_to":null,"valid_from_order":3
+    });
+    let write = |data| crate::cmd::world_store_edit_world_entries::review_world_fact(data, None);
+    assert!(write(payload.clone()).unwrap_err().contains("both timing boundaries"));
+    payload["valid_to_order"] = json!(null);
+    assert!(write(payload.clone()).unwrap_err().contains("before its start"));
+    assert_eq!(read(&path, &owner).disk_version, before.disk_version);
+    payload["valid_from_order"] = json!(1);
+    let updated = write(payload.clone()).unwrap();
+    assert!(write(payload).unwrap_err().contains("save_conflict"));
+    assert_eq!(updated.facts[0].valid_from_order, Some(1));
+    assert_eq!(updated.facts[0].extra["future_key"], json!({"keep":true}));
+    let assess = |position, viewpoint| {
+        let policy = ScenePolicy {
+            mode: "scene".into(),
+            cutoff: Some(5),
+            cutoff_order: position,
+            viewpoint_id: viewpoint,
+        };
+        classify_project_facts(Path::new(&path), &updated.facts, Some(&policy))[0].clone()
+    };
+    assert!(!assess(Some(1), Some(other.clone())).eligible);
+    assert!(!assess(Some(2), None).eligible);
+    assert!(assess(Some(2), Some(other.clone())).viewpoint_known);
+    assert!(assess(None, Some(other.clone())).eligible);
+    let unknown = request(&path, &owner, json!({"known_by":[{"entry_id":other,"learned_year":5}]}));
+    let unknown = review_world_fact(unknown).unwrap();
+    let policy = ScenePolicy {
+        mode: "scene".into(),
+        cutoff: Some(5),
+        cutoff_order: Some(i32::MAX),
+        viewpoint_id: Some(other),
+    };
+    assert!(!classify_project_facts(Path::new(&path), &unknown.facts, Some(&policy))[0].eligible);
+}
+
+/// Same-year causes need known positions to prove an impossible edge. Ties are allowed.
+#[test]
+fn causes_cannot_postdate_their_effect_in_the_same_year() {
+    let (_temp, path, owner, other) = project();
+    let mut effect = read(&path, &owner).facts.remove(0);
+    effect.valid_from_order = Some(2);
+    effect.extra.insert(
+        "story_context".into(),
+        json!({"caused_by":[{"entry_id":other,"fact_id":"cause"}]}),
+    );
+    let mut cause = read(&path, &other).facts.remove(0);
+    cause.valid_from = Some(5);
+    let file = Path::new(&path).join(format!("world/entries/{other}.facts.jsonl"));
+    for (position, allowed) in [(Some(3), false), (Some(2), true), (None, true)] {
+        cause.valid_from_order = position;
+        fs::write(&file, serde_json::to_string(&cause).unwrap()).unwrap();
+        assert_eq!(FactGraph::new(Path::new(&path)).verify(&effect).is_ok(), allowed);
+    }
 }

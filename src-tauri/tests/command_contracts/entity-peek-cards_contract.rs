@@ -53,6 +53,8 @@ fn entity_peek_card_command_returns_entry_category_state_and_facts() {
             status: Some("accepted".to_string()),
             valid_from: Some(10),
             valid_to: None,
+            valid_from_order: None,
+            valid_to_order: None,
             confidence: Some(1.0),
         }],
     })

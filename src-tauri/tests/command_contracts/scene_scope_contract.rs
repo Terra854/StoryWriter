@@ -288,4 +288,61 @@ pub(super) async fn check() {
         .iter()
         .any(|row| row["reason"].as_str().unwrap().contains("2038")));
     assert!(v["evidence"].to_string().contains("NOTE_SECRET"));
+    ordered_excerpt(root, &second, &entry.id, &chat, &key).await;
+}
+
+/// Only the middle scene is permitted. A flashback appears after a future scene,
+/// so positions in the returned passage cannot be local to the approved excerpt.
+async fn ordered_excerpt(root: &Path, chapter: &str, pov: &str, chat: &Value, key: &Value) {
+    let body =
+        "🌊 PRIVATE_A.\r\n\r\n***\r\n\r\nA compass reveals MID_MARK.\r\n\r\n***\r\n\r\nPRIVATE_B.";
+    save_document(root, "story-main", chapter, body).unwrap();
+    let project = read_workspace(root).unwrap().project_id;
+    let set_order = |index: usize, order: Option<i32>| {
+        let req = json!({"project":project,"story":"story-main",
+            "guards":[{"id":chapter,"version":Chapter::load(root,"story-main",chapter).unwrap().version()}],
+            "action":{"kind":"plan","index":index,"plan":{"year":5,"time_order":order,"pov":pov}}});
+        let v = review(root, &req, None).unwrap();
+        review(root, &req, v["token"].as_str()).unwrap();
+    };
+    set_order(0, Some(20));
+    set_order(1, Some(10));
+    set_order(2, None);
+    let policy = json!({"mode":"scene","cutoff":5,"cutoff_order":10,"viewpoint_id":pov});
+    let mut scope = json!({"mode":"selected","source_keys":[key],"strict_scene":true,
+        "allow_full_target":true,"temporal":policy});
+    let (v, t) = preview("chat", chat, &scope);
+    assert!(v["evidence"].to_string().contains("MID_MARK"), "{v}");
+    let (wire, meta) =
+        capture(authorize("scene", "chat", chat.clone(), Some(t)).unwrap(), None).await;
+    assert!(wire[0].contains("MID_MARK"));
+    assert!(!wire[0].contains("PRIVATE_A") && !wire[0].contains("PRIVATE_B"));
+    let validate = || {
+        validate_story_evidence(
+            serde_json::from_value(json!({"project_path":root,
+        "anchors":[meta["evidence"][0]["anchor"]],"dependencies":meta["evidence_dependencies"]}))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(validate().dependencies_current);
+    assert_eq!(validate().results[0].status, "current");
+    let search = |q: &str| {
+        search_story_memory(serde_json::from_value(json!({
+        "project_path":root,"query":q,"allowed_sources":[key],"strict_scene":true,"temporal":policy
+    })).unwrap()).unwrap()
+    };
+    let hits = search("MID_MARK");
+    assert_eq!(hits.total, 1);
+    let hit = &hits.results[0];
+    assert_eq!(hit.anchor.start, body[..body.find("MID_MARK").unwrap()].encode_utf16().count());
+    assert!(!serde_json::to_string(hit).unwrap().contains("PRIVATE_"));
+    assert_eq!(search("PRIVATE_").total, 0);
+    let (_, stale) = preview("chat", chat, &scope);
+    scope["pinned_sources"] = json!([key]);
+    assert_ne!(preview("chat", chat, &scope).0["blockers"], json!([]));
+    set_order(1, Some(11));
+    assert_eq!(search("MID_MARK").total, 0);
+    assert!(!validate().dependencies_current);
+    assert!(authorize("scene", "chat", chat.clone(), Some(stale)).is_err());
 }

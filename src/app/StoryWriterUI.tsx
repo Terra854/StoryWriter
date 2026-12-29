@@ -60,8 +60,11 @@ import {
 } from '../features/ai/assistant-chat.store';
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
 import { inlineSuggestionReviewExtension } from '../features/ai/inline-suggestion-review.extension';
+import { ReplacementReview } from '../features/ai/replacement-review';
+import { joinedReview } from '../features/ai/replacement-joins';
 import {
   reviewInlineAcceptance,
+  reviseInlineProposal,
   stageInlineReview,
   resolveInlineSuggestionReview,
 } from '../features/ai/inline-suggestion-review.store';
@@ -84,12 +87,14 @@ import {
   revisionTargetFromDocument,
 } from '../features/revisions/revision-history.store';
 import { ScenePolicyFields } from '../features/search/scene-policy';
+import { TimeOrderField } from '../features/world/time-order-field';
+import { validOrder } from '../features/world/chronology';
 import { responseEvidence } from '../features/search/story-memory.types';
 import { ProjectSearchPanel } from '../features/search/project-search';
 import {
   buildAskAssistantQuestionFromSelection,
   defaultSelectionInstruction,
-  rangeFromSelection,
+  sourceSelectionRange,
   selectionHasText,
   suggestionFromResponse,
 } from '../features/ai/selection-ai-actions.store';
@@ -981,7 +986,7 @@ function TimeScope({
               key={ev.id || ev.title}
               className={'ts-evt' + (ev.year <= viewYear ? ' past' : '')}
               style={{ left: `${pct(ev.year)}%` }}
-              title={`${fmtYear(ev.year, cal)} · ${ev.label}`}
+              title={`${fmtYear(ev.year, cal)}${ev.orderLabel} · ${ev.label}`}
             >
               <span className="ts-evt-dot" />
             </div>
@@ -1065,6 +1070,8 @@ function uiTimelineEventsFromWorkspace(events) {
     description: event.description || '',
     dateMode: event.date_mode || 'exact',
     year: event.year,
+    timeOrder: event.time_order ?? null,
+    orderLabel: event.time_order == null ? '' : ' · order ' + event.time_order,
     tags: event.tags || [],
     source: event,
   }));
@@ -1993,6 +2000,7 @@ function Editor({
   inlineSuggestion,
   onAcceptInlineSuggestion,
   onRejectInlineSuggestion,
+  onReviseInlineSuggestion,
   assistantAskSelection,
   onCancelAssistantAskSelection,
   continuityWarnings,
@@ -2013,6 +2021,7 @@ function Editor({
     'No document open';
   const showProjectEditorToolbar = !projectOpen || !!activeDocument;
   const stagedEditCopy = inlineSuggestion ? stagedEditBarCopy(inlineSuggestion) : null;
+  const joinWarning = inlineSuggestion?.[joinedReview]?.some((join) => join.warnings.length);
   const [markdownEditorView, setMarkdownEditorView] = useState(null);
   const [markdownSourceMode, setMarkdownSourceMode] = useState(false);
 
@@ -2049,17 +2058,26 @@ function Editor({
         <div className="ai-staged-edit-bar" role="status" aria-live="polite">
           <div>
             <span>{stagedEditCopy.title}</span>
-            <small>{stagedEditCopy.description}</small>
+            <small>{joinWarning ? 'Check the highlighted text and its surroundings before accepting.' : stagedEditCopy.description}</small>
           </div>
           <div className="ai-staged-edit-actions">
             <button type="button" onClick={() => onRejectInlineSuggestion?.(inlineSuggestion.id)}>
               Reject
             </button>
-            <button type="button" className="primary" onClick={() => onAcceptInlineSuggestion?.(inlineSuggestion.id)}>
-              Accept all
-            </button>
+            {!joinWarning && (
+              <button type="button" className="primary" onClick={() => onAcceptInlineSuggestion?.(inlineSuggestion.id)}>
+                Accept all
+              </button>
+            )}
           </div>
         </div>
+      )}
+      {inlineSuggestion && activeDocument && (
+        <ReplacementReview
+          suggestion={inlineSuggestion}
+          onRevise={onReviseInlineSuggestion}
+          onConfirm={() => onAcceptInlineSuggestion?.(inlineSuggestion.id, undefined, inlineSuggestion)}
+        />
       )}
       {assistantAskSelection && activeDocument && (
         <div className="ai-ask-mode-bar" role="status" aria-live="polite">
@@ -4840,6 +4858,7 @@ function TimelineMode({
     description: '',
     dateMode: 'exact',
     year: viewYear,
+    timeOrder: null,
     tags: '',
   });
   const [saving, setSaving] = useState(false);
@@ -4862,6 +4881,7 @@ function TimelineMode({
       description: '',
       dateMode: 'exact',
       year: viewYear,
+      timeOrder: null,
       tags: '',
     });
   const editEvent = (event) => {
@@ -4871,6 +4891,7 @@ function TimelineMode({
       description: event.description || '',
       dateMode: event.dateMode || 'exact',
       year: event.dateMode === 'relative' ? event.year : event.year ?? viewYear,
+      timeOrder: event.timeOrder,
       tags: (event.tags || []).join(', '),
     });
     setError(null);
@@ -4882,8 +4903,21 @@ function TimelineMode({
       description: draft.description,
       date_mode: draft.dateMode,
       year: draft.dateMode === 'unknown' ? null : draft.year,
+      time_order: draft.timeOrder,
       tags: draft.tags.split(','),
     });
+    if (
+      (normalized.date_mode === 'exact' && normalized.year == null) ||
+      (normalized.year != null &&
+        (!Number.isInteger(normalized.year) || normalized.year < -2147483648 || normalized.year > 2147483647))
+    ) {
+      setError('Enter a whole year for this event.');
+      return;
+    }
+    if (!validOrder(normalized.time_order)) {
+      setError('Enter a whole order from 0 to 2147483647.');
+      return;
+    }
     if (!normalized.title) {
       setError('Timeline event title is required.');
       return;
@@ -4901,6 +4935,7 @@ function TimelineMode({
           date_mode: normalized.date_mode,
           relative_to_event_id: normalized.date_mode==='relative'?original.relative_to_event_id:null,
           year: normalized.year,
+          time_order: normalized.time_order,
           tags: normalized.tags,
         });
       } else if (onCreateEvent) {
@@ -4958,7 +4993,8 @@ function TimelineMode({
               onChange={(event) =>
                 setDraft((current) => ({
                   ...current,
-                  year: event.target.value === '' ? null : Number.parseInt(event.target.value, 10),
+                  year: event.target.value === '' ? null : event.target.valueAsNumber,
+                  timeOrder: event.target.value === '' ? null : current.timeOrder,
                 }))
               }
             />
@@ -4969,7 +5005,7 @@ function TimelineMode({
               id="timeline-event-mode"
               value={draft.dateMode}
               onChange={(event) =>
-                setDraft((current) => ({ ...current, dateMode: event.target.value }))
+                setDraft((current) => ({ ...current, dateMode: event.target.value, timeOrder: null }))
               }
             >
               <option value="exact">Exact</option>
@@ -4979,6 +5015,11 @@ function TimelineMode({
             </select>
           </div>
         </div>
+        <TimeOrderField
+          value={draft.timeOrder}
+          disabled={draft.dateMode !== 'exact' || draft.year == null}
+          onChange={(timeOrder) => setDraft((current) => ({ ...current, timeOrder }))}
+        />
         <div className="field">
           <label htmlFor="timeline-event-description">Description</label>
           <textarea
@@ -5043,8 +5084,8 @@ function TimelineMode({
                   style={{ '--tl-x': `${pct(ev.year)}%` }}
                   onClick={() => setViewYear(ev.year)}
                   onDoubleClick={() => editEvent(ev)}
-                  aria-label={`${ev.title}, ${fmtYear(ev.year, cal)}. Click to view this year, double-click to edit.`}
-                  title={`${ev.title} · ${fmtYear(ev.year, cal)}${ev.description ? ` · ${ev.description}` : ''}`}
+                  aria-label={`${ev.title}, ${fmtYear(ev.year, cal)}${ev.orderLabel}. Click to view this year, double-click to edit.`}
+                  title={`${ev.title} · ${fmtYear(ev.year, cal)}${ev.orderLabel}${ev.description ? ` · ${ev.description}` : ''}`}
                 >
                   <span className="tl-event-dot" />
                   <span className="tl-event-label">{ev.label}</span>
@@ -5127,7 +5168,7 @@ function TimelineMode({
               )}
               <button type="button" onClick={() => editEvent(event)}>
                 <strong>{event.title}</strong>
-                <span>{event.year == null ? event.dateMode : fmtYear(event.year, cal)}</span>
+                <span>{event.year == null ? event.dateMode : fmtYear(event.year, cal) + event.orderLabel}</span>
               </button>
               {onDeleteEvent && (
                 <button
@@ -5772,7 +5813,7 @@ export function StoryWriterWorkspace({
         : suggestion?.rangeStart;
       if (Number.isFinite(scrollPosition)) {
         setEditorScrollTarget((current) => ({
-          position: scrollPosition,
+          position: editorOffset(documentContentRef.current, scrollPosition),
           revision: (current?.revision || 0) + 1,
         }));
       }
@@ -6119,13 +6160,14 @@ export function StoryWriterWorkspace({
       buildInlineContinuityWarnings({
         documentId: activeDocument?.document_id || null,
         content: documentContent ?? activeDocument?.content ?? '',
-        issues: activeContinuityIssues.filter((issue) => issue.verification === 'verified'),
+        issues: activeContinuityIssues.filter((issue) => issue.story_id === activeDocument?.story_id && !!issue.evidence?.length),
         evidence: continuityAuditResult?.coverage?.evidence,
       }).warnings,
     [
       activeContinuityIssues,
       activeDocument?.content,
       activeDocument?.document_id,
+      activeDocument?.story_id,
       documentContent,
       continuityAuditResult,
     ],
@@ -7166,7 +7208,7 @@ export function StoryWriterWorkspace({
 
   const activeSelectionRange =
     editorSelection && selectionHasText(editorSelection)
-      ? rangeFromSelection(editorSelection)
+      ? sourceSelectionRange(editorSelection, documentContent ?? activeDocument?.content ?? '')
       : null;
 
   const selectionEditInput = (workflow) => {
@@ -7295,7 +7337,13 @@ export function StoryWriterWorkspace({
     }
     return true;
   };
-  const acceptInlineSuggestion = async (suggestionId) => {
+  const reviseInlineSuggestion = (hunkId, text) => {
+    if (!inlineSuggestion) return;
+    const revised = reviseInlineProposal(inlineSuggestion, hunkId, text);
+    if (revised) stageInlineSuggestion(revised, 'Review the revised proposal before accepting.', 'info');
+  };
+
+  const acceptInlineSuggestion = async (suggestionId, _hunkId, acknowledged) => {
     if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
     if (inlineSuggestion.editEvidence) {
       const token = inlineSuggestionStageTokenRef.current;
@@ -7314,7 +7362,15 @@ export function StoryWriterWorkspace({
       if (!(await requireFreshIssues(inlineSuggestion.auditIssues)) ||
           token !== inlineSuggestionStageTokenRef.current) return;
     }
-    const review = reviewInlineAcceptance(documentContentRef.current, inlineSuggestion, reviewTargetRef.current);
+    const review = reviewInlineAcceptance(documentContentRef.current, inlineSuggestion, reviewTargetRef.current, acknowledged);
+    if (review.status === 'changed') {
+      stageInlineSuggestion(review.suggestion, 'The surrounding text changed. Check the new preview and accept again.', 'info');
+      return;
+    }
+    if (review.status === 'warning') {
+      toast('Check the highlighted text above the manuscript. Preview a correction or accept all as shown.', 'info');
+      return;
+    }
     if (review.status === 'relocated') {
       stageInlineSuggestion(review.suggestion, 'The passage moved. Review the new location and accept again.', 'info');
       return;
@@ -8397,6 +8453,7 @@ export function StoryWriterWorkspace({
           inlineSuggestion={inlineSuggestion}
           onAcceptInlineSuggestion={acceptInlineSuggestion}
           onRejectInlineSuggestion={rejectInlineSuggestion}
+          onReviseInlineSuggestion={reviseInlineSuggestion}
           assistantAskSelection={activeAssistantAskSelection}
           onCancelAssistantAskSelection={() => setAssistantAskSelection(null)}
           continuityWarnings={inlineContinuityWarnings}

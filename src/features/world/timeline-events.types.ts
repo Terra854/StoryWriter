@@ -18,6 +18,7 @@ export interface TimelineEventDraft {
   description: string;
   date_mode: 'exact' | 'approximate' | 'relative' | 'unknown' | string;
   year: number | null;
+  time_order?: number | null;
   relative_to_event_id?: string | null;
   tags: string[];
 }

@@ -231,7 +231,7 @@ export function sourceIdentity(source: SourceKey) {
 /** Ignore operation UUIDs, list ordering and renewal counters when comparing interpretations. */
 function interpretation(scope: AiScope) {
   const sorted = (keys: SourceKey[]) => keys.map(sourceIdentity).sort();
-  const { mode, cutoff, viewpoint_id } = scope.temporal;
+  const { mode, cutoff, cutoff_order, viewpoint_id } = scope.temporal;
   return JSON.stringify([
     scope.mode,
     scope.semantic ?? false,
@@ -244,6 +244,7 @@ function interpretation(scope: AiScope) {
     [...scope.document_ids].sort(),
     mode,
     cutoff ?? null,
+    cutoff_order ?? null,
     viewpoint_id ?? null,
   ]);
 }

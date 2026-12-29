@@ -1,4 +1,5 @@
 //! Offline retrieval over a caller-authorized snapshot. No provider, global corpus, or hidden history.
+mod pages;
 mod related;
 mod vectors;
 use crate::models::{
@@ -10,7 +11,7 @@ use crate::services::context::automatic_suggestions_projection::project_automati
 use crate::services::project_store::path_safety::join_project_path;
 pub use crate::services::world_store::fact_policy::fact_text;
 pub use related::rank_semantic_passages;
-pub(super) use related::semantic_candidates;
+pub(super) use pages::semantic_page;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,

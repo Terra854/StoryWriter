@@ -1,7 +1,8 @@
 //! Project approved manuscript and record text into one frozen, versioned evidence set.
 //! The search ranker receives only eligible sources. A model request can never grant access.
 use super::disclosure::{project_input, Scope, Sources};
-use super::scene_scope::{selection_context, verified_chapter, SelectionPreview};
+use super::scene_excerpts::{windows, SceneOrigin};
+use super::scene_scope::{eligible_scenes, selection_context, verified_chapter, SelectionPreview};
 use crate::models::{
     ai_harness_assistant_chat::{AssistantAvailableDocument, AssistantLoadedDocument},
     context_pin_context_entries::ContextEntryCandidate,
@@ -205,7 +206,10 @@ fn selected_keys(
     workspace: &ProjectWorkspace,
 ) -> Result<HashSet<SourceKey>, String> {
     if !matches!(scope.mode.as_str(), "" | "active" | "story" | "selected" | "project")
-        || scope.temporal.as_ref().is_some_and(|t| !matches!(t.mode.as_str(), "research" | "scene"))
+        || scope.temporal.as_ref().is_some_and(|t| {
+            !matches!(t.mode.as_str(), "research" | "scene")
+                || t.cutoff_order.is_some_and(|order| order < 0 || t.cutoff.is_none())
+        })
     {
         return Err("invalid_scope".into());
     }
@@ -344,6 +348,9 @@ pub(super) fn freeze(
             drafts.entry((s, id)).or_insert_with(Vec::new).push(overlay);
         }
     }
+    // The rankers identify excerpts by their input field digest. Repeated identical
+    // scenes are ambiguous, so never promote an arbitrary occurrence to a citation.
+    let mut clipped: HashMap<SourceKey, HashMap<String, Option<SceneOrigin>>> = HashMap::new();
     let mut required_pin_bytes = 0usize;
     for mut doc in catalog {
         super::operations::checkpoint()?;
@@ -418,6 +425,50 @@ pub(super) fn freeze(
                 }
                 Some(saved) => verified_chapter(root, workspace, saved, text, policy),
             };
+            // Mixed supporting chapters may contribute individual, approved scenes.
+            // Do not register these chapters for whole-body follow-ups, and never
+            // downgrade a required full pin to an excerpt without the author's input.
+            if eligibility.is_err() && !is_target && !doc.pinned && policy.cutoff_order.is_some() {
+                if let Some(saved) = record.filter(|saved| saved.title == doc.title) {
+                    if let Ok((binding, spans)) =
+                        eligible_scenes(root, workspace, saved, text, policy)
+                    {
+                        if !spans.is_empty() {
+                            let offsets = clipped.entry(key.clone()).or_default();
+                            for (excerpt, origin) in windows(text, spans) {
+                                super::operations::checkpoint()?;
+                                offsets
+                                    .entry(source_version(excerpt))
+                                    .and_modify(|slot| *slot = None)
+                                    .or_insert(Some(origin));
+                                ranked.push(RankedSource {
+                                    saved_root: if open.is_some() {
+                                        None
+                                    } else {
+                                        saved_root.clone()
+                                    },
+                                    source: key.clone(),
+                                    field: "body".into(),
+                                    title: "Manuscript scene".into(),
+                                    story_name: None,
+                                    text: excerpt.to_owned(),
+                                    aliases: Vec::new(),
+                                });
+                            }
+                            result.evidence.dependencies.push(SourceDependency {
+                                source: key.clone(),
+                                field: "scene_structure".into(),
+                                version: source_version(&binding),
+                                authority: Some(policy.clone()),
+                            });
+                            result.included.push(json!({"source":key,"story_id":doc.story_id,
+                                "document_id":doc.document_id,"title":doc.title,"story_name":story_name,
+                                "pinned":false,"reason":"Eligible scenes only. Full chapter unavailable.","status":"available"}));
+                            continue;
+                        }
+                    }
+                }
+            }
             match eligibility {
                 Err(reason) if is_target => {
                     // A whole-document task cannot silently substitute a smaller target.
@@ -635,13 +686,18 @@ pub(super) fn freeze(
     }
     let mut remaining = max_bytes;
     for passage in passages {
-        let anchor = passage.anchor;
+        let mut anchor = passage.anchor;
         let mut reason = passage.reason;
+        if let Some(offsets) = clipped.get(&anchor.source) {
+            let Some(Some(origin)) = offsets.get(&anchor.version) else { continue };
+            origin.restore(&mut anchor);
+            reason.push_str(" • Eligible scene excerpt only.");
+        }
         if let Some(interpretation) =
             classifications.get(&(anchor.source.clone(), anchor.field.clone()))
         {
             reason = format!("{reason} • {interpretation}");
-        } else if scene {
+        } else if scene && !clipped.contains_key(&anchor.source) {
             reason.push_str(" • Unverified scene evidence. Viewpoint knowledge is unknown.");
         }
         remaining = remaining.saturating_sub(anchor.quote.len());

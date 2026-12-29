@@ -21,6 +21,7 @@ import {
 
 import type { EvidenceAnchor, ScenePolicy, SourceKey } from '../search/story-memory.types';
 import { ScenePolicyFields } from '../search/scene-policy';
+import { orderedYear } from '../world/chronology';
 import { SourceEvidence } from '../search/source-evidence';
 import {
   contextPlanHasSelectableContext,
@@ -397,7 +398,8 @@ export function AiOperationReview({
                       session.refresh(id, { ...scope, temporal: review.scene!.policy! })
                     }
                   >
-                    Use {review.scene.label} · {review.scene.policy.cutoff}
+                    Use {review.scene.label} ·{' '}
+                    {orderedYear(review.scene.policy.cutoff, review.scene.policy.cutoff_order)}
                   </button>
                 )}
               </div>
@@ -463,7 +465,7 @@ export function AiOperationReview({
                 </label>
                 <p>
                   {scope.strict_scene
-                    ? 'Supporting notes and unsaved prose are withheld. Every scene in a supporting chapter must be dated by the cutoff and match the chosen viewpoint.'
+                    ? 'Supporting notes and unsaved prose are withheld. Supporting passages need a verified date by the cutoff and the chosen viewpoint.'
                     : 'Supporting chapters and notes can include undated or future events.'}
                 </p>
                 {preview.active_text != null && (

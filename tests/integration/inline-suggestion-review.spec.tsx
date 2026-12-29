@@ -354,3 +354,55 @@ it('blocks accepting staged edits after the user changes the target text', async
   ).toBeInTheDocument();
   expect(onDocumentChange).not.toHaveBeenCalledWith('The bell tolled once, slowly.');
 });
+
+// The manuscript stays untouched while a local correction is previewed. A deliberate
+// decision to keep the repeated punctuation still applies the exact supplied proposal.
+it.each([true, false])(
+  'reviews a joined rewrite before accepting it (correction %s)',
+  async (correct) => {
+    const response = selectionEditResponse();
+    response.suggestion.replacementText = response.suggestion.hunks[0].replacementText = 'tolled.';
+    const onRunSelectionEdit = vi.fn().mockResolvedValue(response);
+    const onDocumentChange = vi.fn();
+    renderApp(
+      <StoryWriterWorkspace
+        project={{ id: 'project-1', name: 'Review', path: '/tmp/inline-review-project' }}
+        workspace={workspace}
+        activeDocument={activeDocument}
+        documentTitle="Chapter 1"
+        documentContent="The bell rang quickly."
+        onDocumentChange={onDocumentChange}
+        onRunSelectionEdit={onRunSelectionEdit}
+        modelProfiles={modelProfiles}
+        activeModelProfileId="profile-local"
+      />,
+    );
+    const editor = screen.getByLabelText('Manuscript editor') as React.ComponentRef<'textarea'>;
+    editor.setSelectionRange(9, 21);
+    fireEvent.select(editor);
+    fireEvent.click(screen.getByRole('button', { name: 'Rewrite' }));
+    const preview = await screen.findByRole('region', { name: 'Joined text preview' });
+    expect(preview).toHaveTextContent('The bell tolled..');
+    expect(within(preview).getByRole('alert')).toHaveTextContent('punctuation');
+    expect(screen.queryByRole('button', { name: 'Accept all' })).toBeNull();
+    if (correct) {
+      fireEvent.click(within(preview).getByRole('button', { name: 'Preview correction' }));
+      const next = await screen.findByRole('button', { name: 'Accept all' });
+      expect(screen.getByRole('region', { name: 'Joined text preview' })).not.toHaveTextContent(
+        'tolled..',
+      );
+      expect(onDocumentChange).not.toHaveBeenCalled();
+      fireEvent.click(next);
+    } else {
+      fireEvent.click(within(preview).getByRole('button', { name: 'Accept all as shown' }));
+    }
+    // Acceptance waits for evidence freshness before checking the displayed joins.
+    await waitFor(() =>
+      expect(onDocumentChange).toHaveBeenCalledExactlyOnceWith(
+        correct ? 'The bell tolled.' : 'The bell tolled..',
+        expect.objectContaining({ revisionSource: 'ai_assisted' }),
+      ),
+    );
+    expect(onRunSelectionEdit).toHaveBeenCalledTimes(1);
+  },
+);

@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import { createOpenDocumentTab } from './multiple-document-tabs.store';
-import { beginSaveBatch, type SaveReceipt } from './save-batch';
+import { beginSaveBatch, canRetryBatchTarget, type SaveReceipt } from './save-batch';
 import { SaveBatchRecovery } from './save-batch-recovery';
 
 vi.mock('../../shared/api/tauriClient', () => ({ invokeCommand: vi.fn() }));
@@ -116,4 +116,69 @@ it('lists missing tabs and changed versions without resaving, and retains notice
   fireEvent.click(screen.getByText(/Mark reviewed/));
   await waitFor(() => expect(screen.queryByText('Open Port')).toBeNull());
   expect(ipc.mock.calls.every(([name]) => name === 'save_batch')).toBe(true);
+});
+
+it('shows a lost acknowledgement beside an outstanding world entry without saving either', async () => {
+  await beginSaveBatch(workspace, [chapter, entry], () => 'session');
+  const batch = (ipc.mock.calls[0][1]?.request as { batch: SaveReceipt }).batch;
+  for (const target of batch.targets) target.submission = { text: 'text', draft: 'draft' };
+  const world = { ...entry, dirty: true };
+  const retry = vi.fn();
+  const pending = {
+    id: world.id,
+    liveMatches: true,
+    diskTextMatches: false,
+    protected: world,
+    disk: { ...world, content: 'unchanged saved notes' },
+  };
+  ipc
+    .mockReset()
+    .mockResolvedValueOnce({ records: [batch], damaged: 1 })
+    .mockResolvedValueOnce({
+      comparisons: [
+        {
+          id: chapter.id,
+          protected: null,
+          diskTextMatches: true,
+          liveMatches: false,
+          disk: { ...chapter, diskVersion: 'new' },
+        },
+        pending,
+      ],
+    });
+  const props = { workspace, openWorld: vi.fn(), openDocument: vi.fn(), retry };
+  const { rerender } = render(<SaveBatchRecovery {...props} tabs={[world]} />);
+  expect(await screen.findByRole('alert')).toHaveTextContent('unreadable');
+  fireEvent.click(screen.getByText('Compare saved drafts'));
+  expect(await screen.findByText(/Submitted title and text match disk/)).toHaveTextContent(
+    'Write unconfirmed',
+  );
+  expect(screen.getByText(/Submitted changes outstanding/)).toBeVisible();
+  expect(screen.queryByText('Retry Chapter')).toBeNull();
+  expect(screen.getByText('Retry Port')).toBeVisible();
+  expect(retry).not.toHaveBeenCalled();
+  // Replacing an open tab, even with an identical ID, invalidates the previous comparison.
+  rerender(<SaveBatchRecovery {...props} tabs={[{ ...world, content: 'new typing' }]} />);
+  expect(screen.queryByText('Retry Port')).toBeNull();
+  expect(screen.getByText('Open draft changed. Compare again.')).toBeVisible();
+  const target = batch.targets[1];
+  expect(canRetryBatchTarget(target, pending, world)).toBe(true);
+  expect(canRetryBatchTarget({ ...target, submission: undefined }, pending, world)).toBe(false);
+  expect(canRetryBatchTarget({ ...target, status: 'saved' }, pending, world)).toBe(false);
+  expect(canRetryBatchTarget({ ...target, status: 'conflicted' }, pending, world)).toBe(false);
+  expect(canRetryBatchTarget(target, { ...pending, disk: null }, world)).toBe(false);
+  expect(canRetryBatchTarget(target, { ...pending, liveMatches: false }, world)).toBe(false);
+  expect(canRetryBatchTarget(target, { ...pending, diskTextMatches: true }, world)).toBe(false);
+});
+
+it('carries native fingerprints forward without persisting the draft body', async () => {
+  const submission = { text: 'text fingerprint', draft: 'identity fingerprint' };
+  ipc.mockImplementationOnce(async (_name, args) => {
+    const { batch } = args?.request as { batch: SaveReceipt };
+    return { records: [{ ...batch, targets: [{ ...batch.targets[0], submission }] }] };
+  });
+  const batch = await beginSaveBatch(workspace, [chapter], () => 'session');
+  await batch.record({ id: chapter.id, status: 'saved' }, 'new');
+  expect(ipc.mock.calls[1][1]?.request).toMatchObject({ batch: { targets: [{ submission }] } });
+  expect(JSON.stringify(ipc.mock.calls)).not.toContain('private manuscript');
 });

@@ -21,6 +21,9 @@ pub struct CreateTimelineEventRequest {
     pub description: String,
     pub date_mode: String,
     pub year: Option<i32>,
+    /// Authored position within an exact year. A missing position never means zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_order: Option<i32>,
     pub relative_to_event_id: Option<String>,
     pub tags: Vec<String>,
 }

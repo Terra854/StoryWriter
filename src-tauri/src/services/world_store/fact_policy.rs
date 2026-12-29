@@ -46,7 +46,14 @@ pub fn validate_fact(f: &WorldFact) -> Result<(), String> {
     if !matches!(f.status.as_str(), "accepted" | "canon" | "proposed" | "rejected" | "deprecated") {
         return Err("Unknown fact authority.".into());
     }
-    if f.valid_from.zip(f.valid_to).is_some_and(|(a, b)| a > b) {
+    for (boundary, order) in [(f.valid_from, f.valid_from_order), (f.valid_to, f.valid_to_order)] {
+        if order.is_some_and(|position| boundary.is_none() || position < 0) {
+            return Err("Within-year order requires a year and a nonnegative position.".into());
+        }
+    }
+    if f.valid_from.zip(f.valid_to).is_some_and(|(a, b)| {
+        a > b || (a == b && f.valid_from_order.zip(f.valid_to_order).is_some_and(|(x, y)| x > y))
+    }) {
         return Err("Fact date range is reversed.".into());
     }
     if !(0.0..=1.0).contains(&f.confidence) {
@@ -69,17 +76,24 @@ fn assess(f: &WorldFact, policy: Option<&ScenePolicy>) -> FactAssessment {
         _ => {}
     }
     if let Some(scene) = policy.filter(|p| p.mode != "research") {
-        let Some(year) = scene.cutoff.filter(|_| scene.mode == "scene") else {
-            return result("unknown_time", false, "Scene cutoff is unknown.");
-        };
         if f.valid_from.is_none() && f.valid_to.is_none() {
             return result("unknown_time", false, "No date has been established.");
         }
-        if f.valid_from.is_some_and(|from| year < from) {
-            return result("future", false, "Begins after the scene.");
-        }
-        if f.valid_to.is_some_and(|to| year > to) {
-            return result("expired", false, "Ended before the scene.");
+        // Both boundaries are inclusive. An open end is distinct from an end in the
+        // cutoff year whose position the author has not yet established.
+        for (year, order, start) in
+            [(f.valid_from, f.valid_from_order, true), (f.valid_to, f.valid_to_order, false)]
+        {
+            let Some(year) = year else { continue };
+            let Some(comparison) = scene.compare_time(year, order) else {
+                return result("unknown_time", false, "Scene cutoff or fact timing is uncertain.");
+            };
+            if start && comparison.is_gt() {
+                return result("future", false, "Begins after the scene.");
+            }
+            if !start && comparison.is_lt() {
+                return result("expired", false, "Ended before the scene.");
+            }
         }
     }
     // The end of a reign, relationship or lifetime can itself be a future spoiler.
@@ -89,6 +103,14 @@ fn assess(f: &WorldFact, policy: Option<&ScenePolicy>) -> FactAssessment {
     let from = f.valid_from.map_or("unknown".into(), |year| year.to_string());
     let to = f.valid_to.map_or("unknown".into(), |year| year.to_string());
     result("accepted", true, &format!("Author-approved. Valid from {from} to {to}."))
+}
+
+/// Two periods with explicit, disjoint positions within a year do not overlap.
+/// An unknown boundary cannot disprove a conflict, so keep it conservative.
+fn starts_before_end(a: &WorldFact, b: &WorldFact) -> bool {
+    let Some((start, end)) = a.valid_from.zip(b.valid_to) else { return true };
+    start < end
+        || (start == end && a.valid_from_order.zip(b.valid_to_order).is_none_or(|(x, y)| x <= y))
 }
 
 /// Keep a parallel vector so duplicate legacy IDs can be diagnosed rather than silently merged.
@@ -113,14 +135,16 @@ pub fn classify_facts(facts: &[WorldFact], policy: Option<&ScenePolicy>) -> Vec<
             groups.entry((&f.entry_id, f.predicate.trim().to_lowercase())).or_default().push(i)
         }
     }
+    // A year-only scene has no means to choose between two claims that were true in
+    // different positions of that same year. Keep the historical dispute in that mode.
+    let whole_year = policy.is_some_and(|p| p.mode == "scene" && p.cutoff_order.is_none());
     for group in groups.values() {
         for (offset, &i) in group.iter().enumerate() {
             let a = &facts[i];
             for &j in &group[offset + 1..] {
                 let b = &facts[j];
                 if a.value != b.value
-                    && a.valid_from.unwrap_or(i32::MIN) <= b.valid_to.unwrap_or(i32::MAX)
-                    && b.valid_from.unwrap_or(i32::MIN) <= a.valid_to.unwrap_or(i32::MAX)
+                    && (whole_year || (starts_before_end(a, b) && starts_before_end(b, a)))
                 {
                     states[i] =
                         result("disputed", false, "Conflicting authorities overlap. Review both.");
@@ -145,7 +169,9 @@ pub fn classify_facts(facts: &[WorldFact], policy: Option<&ScenePolicy>) -> Vec<
             }
             let learned = context.known_by.iter().find(|record| {
                 scene.viewpoint_id.as_deref() == Some(record.entry_id.as_str())
-                    && scene.cutoff.is_some_and(|year| record.learned_year <= year)
+                    && scene
+                        .compare_time(record.learned_year, record.learned_order)
+                        .is_some_and(|at| !at.is_gt())
             });
             if let Some(record) = learned {
                 state.viewpoint_known = true;
@@ -158,7 +184,8 @@ pub fn classify_facts(facts: &[WorldFact], policy: Option<&ScenePolicy>) -> Vec<
                     classification: "not_known".into(),
                     eligible: false,
                     viewpoint_known: false,
-                    reason: "No knowledge is recorded for this viewpoint by the scene year.".into(),
+                    reason: "No knowledge is confirmed for this viewpoint by the scene cutoff."
+                        .into(),
                 };
             }
         }
@@ -234,6 +261,7 @@ pub fn classify_event(event: &TimelineEvent, policy: Option<&ScenePolicy>) -> Fa
     if event.id.trim().is_empty()
         || !matches!(event.date_mode.as_str(), "exact" | "approximate" | "relative" | "unknown")
         || (event.date_mode == "exact" && event.year.is_none())
+        || event.time_order.is_some_and(|position| position < 0 || event.date_mode != "exact")
         || (event.date_mode == "relative"
             && event
                 .relative_to_event_id
@@ -247,10 +275,12 @@ pub fn classify_event(event: &TimelineEvent, policy: Option<&ScenePolicy>) -> Fa
         return result("uncertain_event", scene.is_none(), "Event date is uncertain.");
     }
     if let Some(scene) = scene {
-        let Some(cutoff) = scene.cutoff.filter(|_| scene.mode == "scene") else {
-            return result("unknown_time", false, "Scene cutoff is unknown.");
+        let Some(comparison) =
+            event.year.and_then(|year| scene.compare_time(year, event.time_order))
+        else {
+            return result("unknown_time", false, "Scene cutoff or event timing is uncertain.");
         };
-        if event.year.is_some_and(|year| year > cutoff) {
+        if comparison.is_gt() {
             return result("future", false, "Event occurs after the scene.");
         }
     }

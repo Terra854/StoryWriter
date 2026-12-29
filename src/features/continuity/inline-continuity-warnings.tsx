@@ -21,7 +21,6 @@ interface InlineContinuityWarningSummaryProps {
  */
 export function InlineContinuityWarningSummary({
   warning,
-  issue,
   relatedEntries = [],
 }: InlineContinuityWarningSummaryProps) {
   if (!warning) return null;
@@ -38,10 +37,11 @@ export function InlineContinuityWarningSummary({
             <strong>Issue</strong>
             <span>{warning.message}</span>
           </div>
-          {(issue?.suggested_action || warning.suggestedAction) && (
+          {/* The projection strips unsupported advice. Never recover it from the raw finding. */}
+          {warning.suggestedAction && (
             <div className="aud-line audit-suggestion">
               <strong>Suggestion</strong>
-              <span>{issue?.suggested_action || warning.suggestedAction}</span>
+              <span>{warning.suggestedAction}</span>
             </div>
           )}
         </div>

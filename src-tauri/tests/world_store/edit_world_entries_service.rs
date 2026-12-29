@@ -52,6 +52,8 @@ fn world_entry_updates_preserve_secondary_inferred_facts() {
             status: None,
             valid_from: Some(1240),
             valid_to: None,
+            valid_from_order: None,
+            valid_to_order: None,
             confidence: None,
         }],
     })

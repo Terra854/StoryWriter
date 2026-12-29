@@ -3,7 +3,13 @@
  * while the workspace implementation evolves underneath.
  */
 import { SaveBatchRecovery } from './features/editor/save-batch-recovery';
-import { beginSaveBatch } from './features/editor/save-batch';
+import {
+  beginSaveBatch,
+  canRetryBatchTarget,
+  compareSaveBatch,
+  type BatchTarget,
+  type SaveReceipt,
+} from './features/editor/save-batch';
 import { readSessionTabs } from './features/editor/session-reads';
 import {
   countManuscriptWords as countWords,
@@ -458,6 +464,8 @@ function App() {
     return closeBusy.current === (intent === 'close') && batchBusy.current === (intent === 'batch');
   }, []);
   const [batchReport, setBatchReport] = useState<BatchOutcome[]>([]);
+  const reportOperation = useRef<string | undefined>(undefined);
+  const [batchRefresh, setBatchRefresh] = useState(0);
   const [rescuePath, setRescuePath] = useState<string | null>(null);
   const [unavailableTabs, renderMissing] = useState<UnavailableTab[]>([]);
   // Hydration can settle several reads between renders. Resolve each against the current slots,
@@ -1116,6 +1124,9 @@ function App() {
           !canSave(intent) ||
           !current ||
           current.generation !== submitted.generation ||
+          current.undoLifetime !== submitted.undoLifetime ||
+          current.title !== submitted.title ||
+          current.content !== submitted.content ||
           useAppStore.getState().project !== project
         )
           return { status: 'skipped', reason: 'Draft changed during Save All. Review and retry.' };
@@ -1224,94 +1235,134 @@ function App() {
 
   // Protect the whole batch before the first project write. Stop after a failure so the author
   // can review its cause, while later tabs remain protected and individually accounted for.
-  const saveAllOpenDocuments = useCallback(
-    async (targetId?: string) => {
-      if (!project || !canSave('manual') || useAppStore.getState().project !== project)
-        return false;
-      const submitted = latestTabs.current.filter(
-        (tab) => tab.dirty && (!targetId || tab.id === targetId),
-      );
-      if (!submitted.length) return !latestTabs.current.some((tab) => tab.dirty);
-      batchBusy.current = true;
-      const clock = timers.current;
-      clock?.pause();
-      if (!targetId) setBatchReport([]);
-      try {
-        const protectedTabs = await Promise.all(submitted.map((tab) => checkpointTab(tab)));
-        if (useAppStore.getState().project !== project) return false;
-        const results: BatchOutcome[] = submitted.map(({ id, title }, index) => ({
-          id,
-          title,
-          status: protectedTabs[index] ? 'skipped' : 'failed',
-          reason: protectedTabs[index]
-            ? 'Another draft could not be protected. Review and retry.'
-            : 'Could not protect the draft before saving.',
-        }));
-        let batch: Awaited<ReturnType<typeof beginSaveBatch>> | undefined;
-        if (protectedTabs.every(Boolean)) {
-          try {
-            batch = await beginSaveBatch(workspace, submitted, sessionFor);
-          } catch (error) {
-            for (const row of results)
-              row.reason = 'Could not start the Save All record. ' + String(error);
-          }
+  const saveAllOpenDocuments = useCallback(async () => {
+    if (!project || !canSave('manual') || useAppStore.getState().project !== project) return false;
+    const submitted = latestTabs.current.filter((tab) => tab.dirty);
+    if (!submitted.length) return !latestTabs.current.some((tab) => tab.dirty);
+    batchBusy.current = true;
+    const clock = timers.current;
+    clock?.pause();
+    setBatchReport([]);
+    reportOperation.current = undefined;
+    try {
+      const protectedTabs = await Promise.all(submitted.map((tab) => checkpointTab(tab)));
+      if (useAppStore.getState().project !== project) return false;
+      const results: BatchOutcome[] = submitted.map(({ id, title }, index) => ({
+        id,
+        title,
+        status: protectedTabs[index] ? 'skipped' : 'failed',
+        reason: protectedTabs[index]
+          ? 'Another draft could not be protected. Review and retry.'
+          : 'Could not protect the draft before saving.',
+      }));
+      let batch: Awaited<ReturnType<typeof beginSaveBatch>> | undefined;
+      if (protectedTabs.every(Boolean)) {
+        try {
+          batch = await beginSaveBatch(workspace, submitted, sessionFor);
+        } catch (error) {
+          for (const row of results)
+            row.reason = 'Could not start the Save All record. ' + String(error);
         }
-        if (batch) {
-          for (const [index, tab] of submitted.entries()) {
-            if (useAppStore.getState().project !== project) return false;
-            const row = results[index];
-            const saved = await saveOpenDocumentTab(tab, 'batch');
-            if (useAppStore.getState().project !== project) return false;
-            row.reason = saved.reason;
-            row.status =
-              saved.status === 'failed' && /conflict/i.test(saved.reason ?? '')
-                ? 'conflicted'
-                : saved.status;
-            try {
-              await batch.record(row, saved.committedVersion);
-            } catch (error) {
-              row.reason = [row.reason, 'Could not update the Save All record.', String(error)]
-                .filter(Boolean)
-                .join(' ');
-            }
-            if (row.status === 'failed' || row.status === 'conflicted') {
-              for (const skipped of results.slice(index + 1))
-                skipped.reason =
-                  'An earlier document could not be saved. Retry this document separately.';
-              break;
-            }
-          }
+      }
+      if (batch) {
+        for (const [index, tab] of submitted.entries()) {
+          if (useAppStore.getState().project !== project) return false;
+          const row = results[index];
+          const saved = await saveOpenDocumentTab(tab, 'batch');
+          if (useAppStore.getState().project !== project) return false;
+          row.reason = saved.reason;
+          row.status =
+            saved.status === 'failed' && /conflict/i.test(saved.reason ?? '')
+              ? 'conflicted'
+              : saved.status;
           try {
-            await batch.finish(reconcileBatch(results, latestTabs.current));
+            await batch.record(row, saved.committedVersion);
           } catch (error) {
-            results[0].reason = [
-              results[0].reason,
-              'Could not finish the Save All record.',
-              String(error),
-            ]
+            row.reason = [row.reason, 'Could not update the Save All record.', String(error)]
               .filter(Boolean)
               .join(' ');
           }
+          if (row.status === 'failed' || row.status === 'conflicted') {
+            for (const skipped of results.slice(index + 1))
+              skipped.reason =
+                'An earlier document could not be saved. Retry this document separately.';
+            break;
+          }
         }
-        if (useAppStore.getState().project !== project) return false;
-        // Do not let an unexpired timer silently retry a failed or skipped snapshot.
-        for (const [index, tab] of submitted.entries()) {
-          if (results[index].status !== 'saved')
-            reviewGeneration.current.set(tab.id, tab.generation);
+        try {
+          await batch.finish(reconcileBatch(results, latestTabs.current));
+        } catch (error) {
+          results[0].reason = [
+            results[0].reason,
+            'Could not finish the Save All record.',
+            String(error),
+          ]
+            .filter(Boolean)
+            .join(' ');
         }
-        const rows = targetId
-          ? batchReport.map((row) => (row.id === targetId ? results[0] : row))
-          : results;
-        // Recording the final result is asynchronous too. Typing during that write counts.
-        const final = reconcileBatch(rows, latestTabs.current);
-        setBatchReport(final);
-        return final.every((row) => row.status === 'saved' && !row.reason);
+      }
+      if (useAppStore.getState().project !== project) return false;
+      // Do not let an unexpired timer silently retry a failed or skipped snapshot.
+      for (const [index, tab] of submitted.entries()) {
+        if (results[index].status !== 'saved') reviewGeneration.current.set(tab.id, tab.generation);
+      }
+      // Recording the final result is asynchronous too. Typing during that write counts.
+      const final = reconcileBatch(results, latestTabs.current);
+      reportOperation.current = batch?.operation;
+      setBatchReport(final);
+      if (batch) setBatchRefresh((value) => value + 1);
+      return final.every((row) => row.status === 'saved' && !row.reason);
+    } finally {
+      batchBusy.current = false;
+      clock?.resume();
+    }
+  }, [canSave, checkpointTab, project, saveOpenDocumentTab, sessionFor, workspace]);
+
+  // Retry only the versioned, outstanding generation explicitly reviewed by the author.
+  // The original receipt remains historical evidence even when this separate save succeeds.
+  const retryBatchTarget = useCallback(
+    async (batch: SaveReceipt, target: BatchTarget, submitted: OpenDocumentTab) => {
+      const stale = 'The draft, project or disk changed. Compare again before retrying.';
+      if (!project || !workspace || !canSave('manual')) return stale;
+      const key = JSON.stringify([project.path, target.id]);
+      const unchanged = () =>
+        useAppStore.getState().project === project &&
+        latestTabs.current.find((tab) => tab.id === target.id) === submitted &&
+        !savingTargets.current.has(key);
+      if (!unchanged()) return stale;
+      batchBusy.current = true;
+      const clock = timers.current;
+      clock?.pause();
+      try {
+        const rows = await compareSaveBatch(workspace, batch, [submitted]);
+        const row = rows.find((item) => item.id === target.id);
+        if (!row || !unchanged() || !canRetryBatchTarget(target, row, submitted)) return stale;
+        if (!(await checkpointTab(submitted))) return 'Could not protect the draft. Retry stopped.';
+        if (!unchanged()) return stale;
+        const saved = await saveOpenDocumentTab(submitted, 'batch');
+        if (useAppStore.getState().project !== project) return stale;
+        if (saved.status !== 'saved') {
+          reviewGeneration.current.set(submitted.id, submitted.generation);
+          return saved.reason ?? 'Retry stopped. Compare again.';
+        }
+        // A previous receipt may concern the same tab as a newer, independent batch.
+        const current = latestTabs.current.find((tab) => tab.id === submitted.id);
+        const reason = [saved.reason, current?.dirty && 'Newer changes are still unsaved.']
+          .filter(Boolean)
+          .join(' ');
+        if (reportOperation.current === batch.operation)
+          setBatchReport((previous) =>
+            previous.map((result) =>
+              result.id === submitted.id ? { ...result, status: 'saved', reason } : result,
+            ),
+          );
+        return reason || 'Retry saved. Compare again to verify the current disk version.';
       } finally {
         batchBusy.current = false;
         clock?.resume();
       }
     },
-    [batchReport, canSave, checkpointTab, project, saveOpenDocumentTab, sessionFor, workspace],
+    [canSave, checkpointTab, project, saveOpenDocumentTab, workspace],
   );
 
   const createProjectStory = useCallback(
@@ -2682,13 +2733,48 @@ function App() {
           tabs={openDocumentTabs}
           openDocument={openProjectDocument}
           openWorld={openProjectWorldEntryDocument}
+          refresh={batchRefresh}
+          retry={retryBatchTarget}
+          summary={
+            batchReport.length > 0 && (
+              <section aria-label="Save All results" role="status">
+                <strong>Save All results</strong>
+                <ul>
+                  {batchReport.map((result) => (
+                    <li key={result.id}>
+                      <span>
+                        {result.title} — {result.status}
+                      </span>
+                      {openDocumentTabs.some(
+                        (tab) => tab.id === result.id && (tab.dirty || result.reason),
+                      ) && (
+                        <button
+                          className="btn"
+                          title={result.id}
+                          onClick={() => {
+                            const tab = latestTabs.current.find((open) => open.id === result.id);
+                            if (tab) focusOpenTab(tab);
+                          }}
+                        >
+                          Review {result.title}
+                        </button>
+                      )}
+                      {result.reason && <div>{result.reason}</div>}
+                    </li>
+                  ))}
+                </ul>
+                <button className="btn" onClick={() => setBatchReport([])}>
+                  Dismiss results
+                </button>
+              </section>
+            )
+          }
         />
       )}
       {(launchError ||
         sessionWarning ||
         sessionError ||
-        unavailableTabs.some((row) => !row.loading) ||
-        batchReport.length > 0) && (
+        unavailableTabs.some((row) => !row.loading)) && (
         <div
           className={launchError ? 'feedback-center error' : 'feedback-center'}
           style={{ maxHeight: '38vh', overflow: 'auto' }}
@@ -2720,52 +2806,6 @@ function App() {
                 </button>
               </p>
             ))}
-          {batchReport.length > 0 && (
-            <section aria-label="Save All results" role="status">
-              <strong>Save All results</strong>
-              <ul>
-                {batchReport.map((result) => (
-                  <li key={result.id}>
-                    <span>
-                      {result.title} — {result.status}
-                    </span>
-                    {openDocumentTabs.some(
-                      (tab) => tab.id === result.id && (tab.dirty || result.reason),
-                    ) && (
-                      <button
-                        className="btn"
-                        title={result.id}
-                        onClick={() => {
-                          const tab = latestTabs.current.find((open) => open.id === result.id);
-                          if (tab) focusOpenTab(tab);
-                        }}
-                      >
-                        Review {result.title}
-                      </button>
-                    )}
-                    {openDocumentTabs.some((tab) => tab.id === result.id && tab.dirty) && (
-                      <button
-                        className="btn"
-                        title={result.id}
-                        onClick={() => void saveAllOpenDocuments(result.id)}
-                      >
-                        Retry {result.title}
-                      </button>
-                    )}
-                    {result.reason && <div>{result.reason}</div>}
-                  </li>
-                ))}
-              </ul>
-              {dirtyDocumentCount > 0 && (
-                <button className="btn" onClick={() => void saveAllOpenDocuments()}>
-                  Retry unsaved documents
-                </button>
-              )}{' '}
-              <button className="btn" onClick={() => setBatchReport([])}>
-                Dismiss results
-              </button>
-            </section>
-          )}
         </div>
       )}
     </AppShell>

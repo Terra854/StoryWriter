@@ -53,6 +53,8 @@ fn entity_peek_card_prioritizes_active_facts_for_selected_year() {
                 status: Some("accepted".to_string()),
                 valid_from: Some(1),
                 valid_to: Some(5),
+                valid_from_order: None,
+                valid_to_order: None,
                 confidence: Some(1.0),
             },
             WorldFactInput {
@@ -63,6 +65,8 @@ fn entity_peek_card_prioritizes_active_facts_for_selected_year() {
                 status: Some("accepted".to_string()),
                 valid_from: Some(6),
                 valid_to: None,
+                valid_from_order: None,
+                valid_to_order: None,
                 confidence: Some(1.0),
             },
         ],

@@ -45,7 +45,12 @@ const issue: ContinuityIssue = {
   document_id: 'chapter-1',
   id: 'issue',
   verification: 'verified',
-  evidence: [anchor],
+  claim_kind: 'record_conflict',
+  range: { start: anchor.start, end: anchor.end },
+  evidence: [
+    anchor,
+    { ...anchor, source: { ...source, kind: 'world_entry', story_id: null, document_id: 'person' } },
+  ],
   dependencies: [{ source, field: 'title', version: 't' }],
   severity: 'Info',
   message: 'Compare.',
@@ -109,7 +114,7 @@ it('preserves independent scene policies when validating identical citations tog
   const fact = { ...source, kind: 'world_fact' as const, story_id: null };
   const groups = [4, 5].map((cutoff) => ({
     ...issue,
-    evidence: [{ ...anchor, source: fact, field: 'cargo' }],
+    evidence: [anchor, { ...anchor, source: fact, field: 'cargo' }],
     dependencies: [
       {
         source: fact,
@@ -121,7 +126,7 @@ it('preserves independent scene policies when validating identical citations tog
   }));
   bridge.mockResolvedValueOnce(
     groups.map((group, i) => ({
-      results: [{ status: 'current', anchor: group.evidence[0] }],
+      results: group.evidence.map((anchor) => ({ status: 'current', anchor })),
       dependencies_current: i === 1,
     })),
   );
@@ -145,12 +150,12 @@ it('allows relocated jumps but requires fresh anchors and supporting metadata fo
   bridge.mockResolvedValueOnce(changed);
   expect(await validateContinuityIssue('project', issue, [blank])).toBe(false);
   bridge.mockResolvedValueOnce({
-    results: [{ status: 'current', anchor }],
+    results: issue.evidence!.map((anchor) => ({ status: 'current', anchor })),
     dependencies_current: false,
   });
   expect(await validateContinuityIssue('project', issue, [blank])).toBe(false);
   bridge.mockResolvedValueOnce({
-    results: [{ status: 'current', anchor }],
+    results: issue.evidence!.map((anchor) => ({ status: 'current', anchor })),
     dependencies_current: true,
   });
   expect(await validateContinuityIssue('project', issue, [blank])).toBe(true);
@@ -164,4 +169,26 @@ it('allows relocated jumps but requires fresh anchors and supporting metadata fo
       loaded_documents: [expect.objectContaining({ story_id: 'first', content: '' })],
     }),
   });
+});
+
+/** Changing only the authored order must reach native search and the authority recheck. */
+it('keeps an ordered cutoff of zero on strict search and evidence refresh', async () => {
+  const temporal = { mode: 'scene' as const, cutoff: 5, cutoff_order: 0, viewpoint_id: 'reader' };
+  bridge.mockResolvedValueOnce({ results: [], total: 0, page: 1 });
+  await searchProject('project', { query: 'signal', temporal, filters: emptyProjectSearchFilters() });
+  expect(bridge).toHaveBeenLastCalledWith('search_story_memory', {
+    request: expect.objectContaining({ strict_scene: true, temporal }),
+  });
+  const group = {
+    ...issue,
+    dependencies: [{ source, field: 'scene_structure', version: 'v', authority: temporal }],
+  };
+  bridge.mockResolvedValueOnce([{ results: [], dependencies_current: true }]);
+  await validateContinuityIssues('project', [group], []);
+  expect(bridge).toHaveBeenLastCalledWith(
+    'validate_story_groups',
+    expect.objectContaining({
+      groups: [expect.objectContaining({ dependencies: group.dependencies })],
+    }),
+  );
 });

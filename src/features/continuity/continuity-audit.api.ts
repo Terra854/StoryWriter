@@ -7,6 +7,7 @@ import { invokeCommand } from '../../shared/api/tauriClient';
 import { loadedDocumentToBackend, validateStoryEvidence } from '../search/project-search.api';
 import type { SearchLoadedDocument } from '../search/project-search.types';
 import { invokeReviewed } from '../ai/ai-operation';
+import { hasContinuityProof } from './continuity-proof';
 import type {
   ContinuityAuditInput,
   ContinuityAuditResponse,
@@ -119,7 +120,7 @@ export async function validateContinuityIssue(
   issue: ContinuityIssue,
   loadedDocuments: SearchLoadedDocument[] = [],
 ): Promise<boolean> {
-  if (issue.verification !== 'verified' || !issue.evidence?.length) return false;
+  if (!hasContinuityProof(issue) || !issue.evidence?.length) return false;
   const check = await validateStoryEvidence(
     projectPath,
     issue.evidence,
@@ -151,7 +152,7 @@ export async function validateContinuityIssues(
   return issues.map((issue, index) => {
     const check = results[index];
     return (
-      issue.verification === 'verified' &&
+      hasContinuityProof(issue) &&
       !!issue.evidence?.length &&
       check.dependencies_current &&
       check.results.length === issue.evidence.length &&

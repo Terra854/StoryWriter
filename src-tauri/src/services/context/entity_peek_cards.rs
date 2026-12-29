@@ -67,6 +67,7 @@ fn peek_facts(
     let scene = view_year.map(|year| crate::models::story_memory::ScenePolicy {
         mode: "scene".into(),
         cutoff: Some(year),
+        cutoff_order: None,
         viewpoint_id: None,
     });
     let states = crate::services::world_store::fact_policy::classify_project_facts(

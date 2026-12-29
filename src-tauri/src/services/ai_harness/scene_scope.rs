@@ -93,12 +93,17 @@ pub(super) fn selection_context(
 
 const UNKNOWN: &str = "Missing or uncertain scene details";
 
-/// Only an unambiguous, same-project exact event can supply a year. Use checked arithmetic
-/// for signed offsets, matching the scene controls rather than inferring narrative order.
-fn plan_year(plan: &Value, workspace: &ProjectWorkspace) -> Option<i32> {
-    let year = |value: &Value| i32::try_from(value.as_i64()?).ok();
+/// Exact events supply their author's position unless the scene explicitly overrides it.
+/// A signed offset moves by whole years. No scene index, chapter order or event title is time.
+fn plan_time(plan: &Value, workspace: &ProjectWorkspace) -> Option<(i32, Option<i32>)> {
+    let integer = |value: &Value| i32::try_from(value.as_i64()?).ok();
+    let order = if plan["time_order"].is_null() {
+        None
+    } else {
+        Some(integer(&plan["time_order"]).filter(|n| *n >= 0)?)
+    };
     if plan["event"].is_null() {
-        return year(&plan["year"]);
+        return Some((integer(&plan["year"])?, order));
     }
     if !plan["year"].is_null() {
         return None;
@@ -110,15 +115,40 @@ fn plan_year(plan: &Value, workspace: &ProjectWorkspace) -> Option<i32> {
         || event.project_id != workspace.project_id
         || event.date_mode != "exact"
         || event.relative_to_event_id.is_some()
+        || event.time_order.is_some_and(|n| n < 0)
     {
         return None;
     }
-    let offset = if plan["offset"].is_null() { 0 } else { year(&plan["offset"])? };
-    event.year?.checked_add(offset)
+    let offset = if plan["offset"].is_null() { 0 } else { integer(&plan["offset"])? };
+    Some((event.year?.checked_add(offset)?, order.or(event.time_order)))
 }
 
-/// The catalog, pins and later model follow-ups can expose a complete document. Admit
-/// only a fully verified chapter rather than approving one early hit and exposing the rest.
+/// Apply the same time and viewpoint requirements to whole chapters and clipped passages.
+fn check_plan(
+    plan: &Value,
+    workspace: &ProjectWorkspace,
+    policy: &ScenePolicy,
+) -> Result<(), &'static str> {
+    let (year, order) = plan_time(plan, workspace).ok_or(UNKNOWN)?;
+    if policy.compare_time(year, order).ok_or(UNKNOWN)?.is_gt() {
+        return Err("A scene is later than the cutoff");
+    }
+    let pov = plan["pov"].as_str();
+    if let Some(id) = pov {
+        let mut entries = workspace.world_entries.iter().filter(|e| e.id == id);
+        if entries.next().is_none_or(|e| e.project_id != workspace.project_id)
+            || entries.next().is_some()
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    if policy.viewpoint_id.is_some() && policy.viewpoint_id.as_deref() != pov {
+        return Err("A scene has a different or unknown viewpoint");
+    }
+    Ok(())
+}
+
+/// Full-source disclosure still requires every scene and the complete chapter prefix.
 pub(crate) fn verified_chapter(
     root: &Path,
     workspace: &ProjectWorkspace,
@@ -126,7 +156,32 @@ pub(crate) fn verified_chapter(
     text: &str,
     policy: &ScenePolicy,
 ) -> Result<String, &'static str> {
-    let cutoff = policy.cutoff.filter(|_| policy.mode == "scene").ok_or(UNKNOWN)?;
+    inspect_chapter(root, workspace, doc, text, policy, false).map(|(binding, _)| binding)
+}
+
+/// Only a caller that will clip evidence to the returned byte ranges may use this path.
+/// The binding was captured alongside the dates and must accompany any later approval.
+pub(crate) fn eligible_scenes(
+    root: &Path,
+    workspace: &ProjectWorkspace,
+    doc: &ManuscriptDocument,
+    text: &str,
+    policy: &ScenePolicy,
+) -> Result<(String, Vec<std::ops::Range<usize>>), &'static str> {
+    inspect_chapter(root, workspace, doc, text, policy, true)
+}
+
+/// Verify one immutable chapter/structure pair. Missing and undated plans have no ranges.
+/// Reject duplicate ownership rather than relying on plan iteration order.
+fn inspect_chapter(
+    root: &Path,
+    workspace: &ProjectWorkspace,
+    doc: &ManuscriptDocument,
+    text: &str,
+    policy: &ScenePolicy,
+    partial: bool,
+) -> Result<(String, Vec<std::ops::Range<usize>>), &'static str> {
+    policy.cutoff.filter(|_| policy.mode == "scene").ok_or(UNKNOWN)?;
     let mut stories = workspace.stories.iter().filter(|story| story.id == doc.story_id);
     if stories.next().is_none_or(|story| story.project_id != workspace.project_id)
         || stories.next().is_some()
@@ -147,36 +202,116 @@ pub(crate) fn verified_chapter(
     let plans = scenes::verified_scene_plans(&chapter).map_err(|_| UNKNOWN)?;
     let plans = plans.as_array().ok_or(UNKNOWN)?;
     let spans = ranges(text);
-    if spans.is_empty() || plans.len() != spans.len() {
+    if spans.is_empty()
+        || (!partial && (plans.len() != spans.len() || !text[..spans[0].start].trim().is_empty()))
+    {
         return Err(UNKNOWN);
     }
-    // Header text outside any scene could disclose unverified prose in a full-source pin.
-    if !text[..spans[0].start].trim().is_empty() {
-        return Err(UNKNOWN);
-    }
-    let mut seen = vec![false; spans.len()];
+    let mut eligible = vec![None; spans.len()];
     for plan in plans {
         let index = plan["index"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(UNKNOWN)?;
-        let slot = seen.get_mut(index).ok_or(UNKNOWN)?;
-        if std::mem::replace(slot, true) {
+        let slot = eligible.get_mut(index).ok_or(UNKNOWN)?;
+        if slot.is_some() {
             return Err(UNKNOWN);
         }
-        if plan_year(plan, workspace).ok_or(UNKNOWN)? > cutoff {
-            return Err("A scene is later than the cutoff");
+        let decision = check_plan(plan, workspace, policy);
+        if !partial {
+            decision?;
         }
-        let pov = plan["pov"].as_str();
-        if let Some(id) = pov {
-            let mut entries = workspace.world_entries.iter().filter(|e| e.id == id);
-            if entries.next().is_none_or(|e| e.project_id != workspace.project_id)
-                || entries.next().is_some()
-            {
-                return Err(UNKNOWN);
-            }
-        }
-        if policy.viewpoint_id.is_some() && policy.viewpoint_id.as_deref() != pov {
-            return Err("A scene has a different or unknown viewpoint");
-        }
+        *slot = Some(decision.is_ok());
     }
-    // Hash exactly the verified plan snapshot, never a later read of the same filename.
-    scenes::structure_context_from_raw(&chapter.raw, doc, workspace).map_err(|_| UNKNOWN)
+    let accepted = spans
+        .into_iter()
+        .zip(eligible)
+        .filter_map(|(span, admitted)| (admitted == Some(true)).then_some(span))
+        .collect::<Vec<_>>();
+    if accepted.is_empty() {
+        return Err(UNKNOWN);
+    }
+    let binding =
+        scenes::structure_context_from_raw(&chapter.raw, doc, workspace).map_err(|_| UNKNOWN)?;
+    Ok((binding, accepted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::story_memory::source_version;
+    use crate::services::{
+        project_store::project_lifecycle::{create_project, read_workspace},
+        world_store::{
+            create_world_categories::create_world_category,
+            create_world_entries::create_world_entry,
+        },
+    };
+    use serde_json::json;
+    use std::fs;
+
+    /// Author order may differ from manuscript order. Return original UTF-8 byte ranges
+    /// for the eligible flashback and tied scenes while excluding unknown and late prose.
+    #[test]
+    fn ordered_scene_ranges_recheck_event_positions_without_using_chapter_order(
+    ) -> Result<(), String> {
+        let temp = tempfile::tempdir().unwrap();
+        let project = create_project(temp.path(), "Scene dates")?;
+        let root = Path::new(&project.path);
+        let category = create_world_category(
+            serde_json::from_value(json!({
+                "project_path":root,"name":"Person","icon_key":"user","accent_color":"#119955"
+            }))
+            .unwrap(),
+        )?
+        .category;
+        let pov = create_world_entry(serde_json::from_value(json!({
+            "project_path":root,"category_id":category.id,"name":"Mara","status":"canon","summary":""
+        })).unwrap())?.entry.id;
+        let mut ws = read_workspace(root)?;
+        let doc = ws.documents[0].clone();
+        let text = "Later 🌊\r\n***\r\nFlashback\r\n***\r\nTied\r\n***\r\nUnknown order\r\n***\r\nExplicit\r\n***\r\nNo POV";
+        let plans = [
+            json!({"year":5,"time_order":3,"pov":pov}),
+            json!({"year":4,"pov":pov}),
+            json!({"event":"bell","pov":pov}),
+            json!({"year":5,"pov":pov}),
+            json!({"event":"bell","offset":0,"time_order":0,"pov":pov}),
+            json!({"year":5,"time_order":1}),
+        ];
+        let spans = ranges(text);
+        assert_eq!(spans.len(), plans.len());
+        let records = spans.iter().zip(plans).enumerate().map(|(index,(span,plan))| {
+            json!({"id":format!("s{index}"),"index":index,"digest":source_version(&text[span.clone()]),
+                   "prefix":"","suffix":"","plan":plan})
+        }).collect::<Vec<_>>();
+        let meta = root.join(&doc.metadata_path);
+        let mut raw: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        raw["scene_structure"] =
+            json!({"schema":1,"source":source_version(text),"records":records});
+        fs::write(meta, raw.to_string()).unwrap();
+        fs::write(root.join(&doc.content_path), text).unwrap();
+        ws.timeline_events = vec![serde_json::from_value(json!({
+            "project_id":ws.project_id,"id":"bell","date_mode":"exact","year":5,"time_order":2
+        }))
+        .unwrap()];
+        let policy = ScenePolicy {
+            mode: "scene".into(),
+            cutoff: Some(5),
+            cutoff_order: Some(2),
+            viewpoint_id: Some(pov),
+        };
+        let get = |ws: &ProjectWorkspace| eligible_scenes(root, ws, &doc, text, &policy).unwrap();
+        let (before, allowed) = get(&ws);
+        assert_eq!(allowed, [spans[1].clone(), spans[2].clone(), spans[4].clone()]);
+        assert!(verified_chapter(root, &ws, &doc, text, &policy).is_err());
+        assert!(eligible_scenes(root, &ws, &doc, "Different draft", &policy).is_err());
+        ws.timeline_events[0].time_order = Some(3);
+        let (after, allowed) = get(&ws);
+        assert_ne!(before, after);
+        assert_eq!(allowed, [spans[1].clone(), spans[4].clone()]);
+        ws.timeline_events[0].relative_to_event_id = Some("unexpected".into());
+        assert_eq!(get(&ws).1, [spans[1].clone()]);
+        ws.timeline_events[0].relative_to_event_id = None;
+        let whole_year = ScenePolicy { cutoff_order: None, viewpoint_id: None, ..policy };
+        assert!(verified_chapter(root, &ws, &doc, text, &whole_year).is_ok());
+        Ok(())
+    }
 }

@@ -17,6 +17,19 @@ use std::{
 #[path = "fact_context_tests.rs"]
 mod tests;
 
+/// Treat an unknown within-year deadline as unconstrained within that year. This
+/// representation is for rejecting impossible cause chains, never disclosure eligibility.
+type Deadline = (i32, i32);
+
+/// Pass the earliest downstream constraint through undated intermediate links.
+fn deadline_for(fact: &WorldFact) -> Deadline {
+    if let Some(from) = fact.valid_from {
+        (from, fact.valid_from_order.unwrap_or(i32::MAX))
+    } else {
+        (fact.valid_to.unwrap_or(i32::MAX), fact.valid_to_order.unwrap_or(i32::MAX))
+    }
+}
+
 /// Per-list limit for author controls and malformed hand-edited records.
 const MAX_LINKS: usize = 64;
 /// Limit filesystem work and iterative traversal even when hand-edited files contain cycles.
@@ -54,8 +67,18 @@ pub fn story_context(fact: &WorldFact) -> Result<StoryContext, String> {
         if !valid_id(&record.entry_id) || !known.insert(&record.entry_id) {
             return Err("Choose a distinct viewpoint for each knowledge record.".into());
         }
-        if fact.valid_from.is_some_and(|from| record.learned_year < from) {
-            return Err("A viewpoint cannot learn this fact before its start year.".into());
+        if record.learned_order.is_some_and(|n| n < 0) {
+            return Err("Knowledge order must be a nonnegative integer.".into());
+        }
+        if fact.valid_from.is_some_and(|from| {
+            record.learned_year < from
+                || (record.learned_year == from
+                    && record
+                        .learned_order
+                        .zip(fact.valid_from_order)
+                        .is_some_and(|(known, start)| known < start))
+        }) {
+            return Err("A viewpoint cannot learn this fact before its start year or order.".into());
         }
     }
     let mut related = HashSet::new();
@@ -161,15 +184,10 @@ impl<'a> FactGraph<'a> {
         let context = story_context(fact)?;
         let origin = FactCause { entry_id: fact.entry_id.clone(), fact_id: fact.id.clone() };
         let mut path = HashSet::from([origin]);
-        let mut visited = HashMap::<FactCause, i32>::new();
+        let mut visited = HashMap::<FactCause, Deadline>::new();
         let mut stack = Vec::new();
         let mut remaining = MAX_CHAIN;
-        self.enqueue(
-            context,
-            fact.valid_from.or(fact.valid_to).unwrap_or(i32::MAX),
-            &mut stack,
-            &mut remaining,
-        )?;
+        self.enqueue(context, deadline_for(fact), &mut stack, &mut remaining)?;
         while let Some((key, deadline, returning)) = stack.pop() {
             if returning {
                 path.remove(&key);
@@ -184,10 +202,13 @@ impl<'a> FactGraph<'a> {
                 continue;
             }
             let source = self.cause(&key)?;
-            if source.valid_from.is_some_and(|from| from > deadline) {
+            if source
+                .valid_from
+                .is_some_and(|from| (from, source.valid_from_order.unwrap_or(0)) > deadline)
+            {
                 return Err("A cause cannot start after its effect.".into());
             }
-            let next = deadline.min(source.valid_from.or(source.valid_to).unwrap_or(i32::MAX));
+            let next = deadline.min(deadline_for(source));
             let context = story_context(source)?;
             path.insert(key.clone());
             stack.push((key, deadline, true));
@@ -200,8 +221,8 @@ impl<'a> FactGraph<'a> {
     fn enqueue(
         &mut self,
         context: StoryContext,
-        deadline: i32,
-        stack: &mut Vec<(FactCause, i32, bool)>,
+        deadline: Deadline,
+        stack: &mut Vec<(FactCause, Deadline, bool)>,
         remaining: &mut usize,
     ) -> Result<(), String> {
         for known in context.known_by {

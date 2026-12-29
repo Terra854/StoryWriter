@@ -18,6 +18,7 @@ const MIN_SIMILARITY: f32 = 0.30;
 const MAX_BYTES: usize = 8192;
 
 /// Byte ranges belong to the exact caller-owned snapshot used to compute the embedding.
+#[cfg_attr(test, derive(Clone))]
 pub(in crate::services::search) struct Candidate {
     pub(in crate::services::search) index: usize,
     start: usize,
@@ -60,22 +61,13 @@ impl Candidate {
     }
 }
 
-/// Compute scores only on already authorized text. The encoder is injectable so automated
-/// tests can verify projection and ranking without any installed weights or live endpoint.
-pub(in crate::services::search) fn semantic_candidates(
-    sources: &[RankedSource],
+/// Re-encode and validate the query even on page hits. Unknown words remain an explicit error.
+pub(super) fn query_vector(
     query: &str,
-    current_story: Option<&str>,
-    max_bytes: usize,
     encode: &dyn Fn(&str) -> Vec<f32>,
     check: &dyn Fn() -> Result<(), String>,
-    coverage: &mut SearchCoverage,
-    keep: usize,
-) -> Result<(Vec<Candidate>, usize), String> {
+) -> Result<Vec<f32>, String> {
     check()?;
-    if query.trim().is_empty() || max_bytes == 0 {
-        return Ok((Vec::new(), 0));
-    }
     let intent = encode(query.trim());
     check()?;
     if intent.is_empty() || !intent.iter().all(|v| v.is_finite()) {
@@ -84,6 +76,21 @@ pub(in crate::services::search) fn semantic_candidates(
                 .into(),
         );
     }
+    Ok(intent)
+}
+
+/// Compute scores only on already authorized text. The encoder is injectable so automated
+/// tests can verify projection and ranking without any installed weights or live endpoint.
+pub(super) fn semantic_candidates(
+    sources: &[RankedSource],
+    intent: &[f32],
+    current_story: Option<&str>,
+    max_bytes: usize,
+    encode: &dyn Fn(&str) -> Vec<f32>,
+    check: &dyn Fn() -> Result<(), String>,
+    coverage: &mut SearchCoverage,
+    keep: usize,
+) -> Result<(Vec<Candidate>, usize), String> {
     // Keep only enough rows to satisfy pagination. Incremental ordering avoids an
     // uninterruptible full-corpus sort at the end of each dense search.
     let mut candidates = BTreeMap::new();
@@ -191,9 +198,10 @@ fn rank_with(
     max_bytes: usize,
     encode: &dyn Fn(&str) -> Vec<f32>,
 ) -> Result<Vec<RankedPassage>, String> {
+    let intent = query_vector(query, encode, &checkpoint)?;
     let (candidates, _) = semantic_candidates(
         sources,
-        query,
+        &intent,
         current_story,
         max_bytes,
         encode,

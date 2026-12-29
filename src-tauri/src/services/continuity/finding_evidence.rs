@@ -148,6 +148,99 @@ fn external_quote(
     matching.next().is_none().then_some(anchor)
 }
 
+/// A location is not proof. Re-evaluate the source shape both while binding a model
+/// reply and when the UI returns a pending decision, even if it still says verified.
+pub(super) fn has_proof(issue: &ContinuityIssue) -> bool {
+    let Some(story) = issue.story_id.as_deref() else { return false };
+    let Some(range) = issue.range.as_ref() else { return false };
+    let Some(target) = issue.evidence.iter().find(|a| {
+        a.source.kind == "manuscript"
+            && a.field == "body"
+            && a.source.document_id == issue.document_id
+            && a.source.story_id.as_deref() == Some(story)
+            && a.start == range.start
+            && a.end == range.end
+    }) else {
+        return false;
+    };
+    if issue.evidence.iter().any(|a| {
+        a.source.project_id != target.source.project_id
+            || a.quote.trim().is_empty()
+            || a.end.checked_sub(a.start) != Some(a.quote.encode_utf16().count())
+    }) || issue.current_fact.as_ref().is_some_and(|v| v.is_empty() || !target.quote.contains(v))
+    {
+        return false;
+    }
+    if let Some(edit) = &issue.suggested_edit {
+        let Some(at) = &edit.range else { return false };
+        if at.start < target.start
+            || at.end > target.end
+            || at.end <= at.start
+            || crate::services::ai_harness::text_edit::slice_by_utf16_range(
+                &target.quote,
+                at.start - target.start,
+                at.end - target.start,
+            ) != Some(edit.original_text.as_str())
+        {
+            return false;
+        }
+    }
+    match issue.claim_kind.as_str() {
+        "record_conflict" => {
+            // The binder already reduced qualified labels to their owner or field.
+            // Recheck those links when a pending decision crosses the UI boundary.
+            let records = issue
+                .evidence
+                .iter()
+                .filter(|a| {
+                    matches!(a.source.kind.as_str(), "world_entry" | "world_fact")
+                        && !a.field.trim().is_empty()
+                })
+                .collect::<Vec<_>>();
+            !records.is_empty()
+                && issue
+                    .related_entry_ids
+                    .iter()
+                    .all(|id| records.iter().any(|a| &a.source.document_id == id))
+                && issue.related_fact_ids.iter().all(|id| {
+                    records.iter().any(|a| a.source.kind == "world_fact" && &a.field == id)
+                })
+        }
+        "internal_contradiction" => {
+            issue.related_entry_ids.is_empty()
+                && issue.related_fact_ids.is_empty()
+                && issue.evidence.iter().all(|a| a.source.kind == "manuscript" && a.field == "body")
+                && issue.evidence.iter().any(|a| {
+                    a.quote != target.quote
+                        && (a.source != target.source
+                            || a.end <= target.start
+                            || target.end <= a.start)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Older providers may omit the tag. Infer only a proof type evident from the
+/// supplied source domains. A tagged observation can never become a correction.
+fn claim_kind(action: &Value, issue: &ContinuityIssue) -> &'static str {
+    let record = !issue.related_entry_ids.is_empty()
+        || !issue.related_fact_ids.is_empty()
+        || issue
+            .evidence
+            .iter()
+            .any(|a| matches!(a.source.kind.as_str(), "world_entry" | "world_fact"));
+    match action.get("claim_kind").map(|v| v.as_str().unwrap_or("")) {
+        Some("record_conflict") => "record_conflict",
+        Some("internal_contradiction") => "internal_contradiction",
+        Some("observation") => "observation",
+        Some(_) => "unknown",
+        None if record => "record_conflict",
+        None if issue.evidence.len() >= 2 => "internal_contradiction",
+        None => "observation",
+    }
+}
+
 /// Enrich verified active ranges and external quotations with versioned owner identity.
 /// Bare numbers, failed quotes and unsupported edits cannot create actionable evidence.
 pub(super) fn bind(
@@ -297,6 +390,21 @@ pub(super) fn bind(
     dependencies.dedup();
     issue.evidence = anchors;
     issue.dependencies = dependencies;
+    issue.claim_kind = claim_kind(action, issue).into();
+    // An exact edit can supply a location, but never one of the two required quotes.
+    let quoted = action["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| !external(item))
+        .filter_map(|item| item["quote"].as_str().or_else(|| item.as_str()))
+        .collect::<std::collections::HashSet<_>>();
+    supported &= issue
+        .evidence
+        .iter()
+        .filter(|a| a.source == owner)
+        .all(|a| quoted.contains(a.quote.as_str()));
+    supported &= has_proof(issue);
     issue.verification =
         if action["conflicting_records"].as_array().is_some_and(|r| r.len() >= 2) {
             "disputed"

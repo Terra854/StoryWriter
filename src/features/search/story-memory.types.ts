@@ -35,6 +35,7 @@ export interface SourceDependency {
 export interface ScenePolicy {
   mode: 'research' | 'scene';
   cutoff?: number | null;
+  cutoff_order?: number | null;
   viewpoint_id?: string | null;
 }
 

@@ -11,23 +11,26 @@ import { SceneOrganizer } from './scene-organizer';
 import { useSceneDrag } from './scene-drag';
 import './story-outline.css';
 
-import { ownedSceneReferences, sceneYear } from './scene-time';
+import { orderedYear } from '../world/chronology';
+import { ownedSceneReferences, sceneOrder, sceneYear } from './scene-time';
 /** Keep unknown references visible instead of replacing them with the first option. */
 function describePlan(plan: ScenePlan, workspace: ProjectWorkspace) {
   const entries = ownedSceneReferences(workspace.world_entries, workspace.project_id);
   const name = (id: string) =>
     entries.find((e) => e.id === id)?.name ?? 'Missing entry (' + id + ')';
-  const time = sceneYear(
-    plan,
-    ownedSceneReferences(workspace.timeline_events, workspace.project_id),
-  );
+  const events = ownedSceneReferences(workspace.timeline_events, workspace.project_id);
+  const time = sceneYear(plan, events);
   return [
     plan.title,
     plan.status,
     plan.pov && 'POV ' + name(plan.pov),
     plan.location && name(plan.location),
     ...(plan.participants ?? []).map(name),
-    time != null ? 'Year ' + time : plan.event ? 'Unresolved date' : '',
+    time != null
+      ? 'Year ' + orderedYear(time, sceneOrder(plan, events))
+      : plan.event
+        ? 'Unresolved date'
+        : '',
     plan.notes,
   ]
     .filter(Boolean)

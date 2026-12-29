@@ -104,9 +104,11 @@ it('shows timeline events in chronological order', () => {
 /**
  * Covers the behavior where the app renders real timeline lanes without placeholder character tracks.
  */
-it('renders real timeline lanes without placeholder character tracks', () => {
+it('renders real timeline lanes and saves the authored order of an exact event', async () => {
+  const update = vi.fn().mockResolvedValue(undefined);
   renderApp(
     <StoryWriterWorkspace
+      onUpdateTimelineEvent={update}
       project={{ id: 'project-1', name: 'Timeline Project', path: '/tmp/timeline-project' }}
       workspace={{
         project_id: 'project-1',
@@ -193,4 +195,12 @@ it('renders real timeline lanes without placeholder character tracks', () => {
   expect(screen.queryByText('Alive characters')).not.toBeInTheDocument();
   expect(screen.getByText('World-state lanes')).toBeInTheDocument();
   expect(screen.getByText('Unavailable')).toBeInTheDocument();
+  fireEvent.doubleClick(screen.getByRole('button', { name: /Founding, YR 10/ }));
+  const order = screen.getByLabelText('Order within year');
+  fireEvent.change(order, { target: { value: '0' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
+  expect(update).toHaveBeenCalledWith(
+    expect.objectContaining({ id: 'event-founding', year: 10, time_order: 0 }),
+  );
+  await screen.findByRole('button', { name: 'Create event' });
 });

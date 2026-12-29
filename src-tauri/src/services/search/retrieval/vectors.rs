@@ -7,13 +7,13 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-/// At most 16 MiB of 256-wide floats plus fixed-size digests and container overhead.
-const CAPACITY: usize = 16_384;
+/// At most 48 MiB of 256-wide floats plus fixed-size digests and container overhead.
+const CAPACITY: usize = 49_152;
 type Key = [u8; 32];
 
 /// Both model and tokenizer hashes are pinned by the artifact manifest. Bump the
 /// algorithm revision when tokenization, pooling or passage segmentation changes.
-static REVISION: LazyLock<Sha256> = LazyLock::new(|| {
+pub(super) static REVISION: LazyLock<Sha256> = LazyLock::new(|| {
     Sha256::new()
         .chain_update(b"storywriter:wordpiece-mean:bounded-sentences:v1")
         .chain_update(include_bytes!("../semantic/artifacts.json"))
@@ -68,6 +68,13 @@ impl Store {
     }
 }
 
+/// Count hits as well as misses toward the admission window. A long ordered scan may read
+/// every resident vector, but its tail cannot evict the prefix needed by the next query.
+/// Each new query starts a fresh window, so a different project can still replace every slot.
+fn admit(visited: usize) -> bool {
+    visited <= CAPACITY
+}
+
 /// Encode outside the lock. Empty vectors are valid for unrecognized passages.
 /// Private overlays bypass even the lookup, including when equal to saved content.
 pub(super) fn embedding(
@@ -93,7 +100,8 @@ pub(super) fn embedding(
     check()?;
     if let Some(key) = key {
         coverage.reindexed += 1;
-        if (vector.is_empty() || vector.len() == width)
+        if admit(coverage.reused + coverage.reindexed)
+            && (vector.is_empty() || vector.len() == width)
             && vector.len() <= 256
             && vector.iter().all(|n| n.is_finite())
         {
@@ -155,16 +163,18 @@ mod tests {
     /// A local store avoids evicting entries in unrelated parallel integration tests.
     #[test]
     fn repeated_scans_above_capacity_keep_saved_vectors() {
-        for count in [CAPACITY - 1, CAPACITY, CAPACITY + 1, 20_001] {
+        for count in
+            [16_384, 20_001, 40_001, CAPACITY - 1, CAPACITY, CAPACITY + 1, 2 * CAPACITY + 1]
+        {
             let keys: Vec<_> =
                 (0..count).map(|i| Key::from(Sha256::digest(i.to_le_bytes()))).collect();
             let mut store = Store::default();
             for page in [1, 2, 1, 2, 3].into_iter().enumerate() {
                 let mut hits = 0;
-                for &key in &keys {
+                for (position, &key) in keys.iter().enumerate() {
                     if store.rows.contains_key(&key) {
                         hits += 1;
-                    } else {
+                    } else if admit(position + 1) {
                         store.put(key, vec![1.0].into());
                     }
                 }
@@ -176,6 +186,7 @@ mod tests {
                         _ => CAPACITY * 2 / 3,
                     };
                     assert!(hits >= minimum, "{count} passages, page {page:?}, {hits} hits");
+                    assert_eq!(hits, count.min(CAPACITY));
                 }
             }
         }

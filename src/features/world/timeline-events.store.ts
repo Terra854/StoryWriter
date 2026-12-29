@@ -7,14 +7,16 @@ import type { TimelineEventDraft, TimelineEventRecord } from './timeline-events.
 /**
  * Performs the sort Timeline Events operation used by the Timeline events workflow.
  */
-export function sortTimelineEvents<T extends { year: number | null; title: string }>(
-  events: T[],
-): T[] {
+export function sortTimelineEvents<
+  T extends { year: number | null; title: string; time_order?: number | null },
+>(events: T[]): T[] {
   return [...events].sort((left, right) => {
     const leftYear = left.year ?? Number.MAX_SAFE_INTEGER;
     const rightYear = right.year ?? Number.MAX_SAFE_INTEGER;
     if (leftYear !== rightYear) return leftYear - rightYear;
-    return left.title.localeCompare(right.title);
+    // Unknown order is a separate display group. Do not turn display position into time.
+    const order = (left.time_order ?? Infinity) - (right.time_order ?? Infinity);
+    return order || left.title.localeCompare(right.title);
   });
 }
 
@@ -28,6 +30,7 @@ export function eventToDraft(event: TimelineEventRecord): TimelineEventDraft {
     description: event.description,
     date_mode: event.date_mode || 'exact',
     year: event.year,
+    time_order: event.time_order ?? null,
     relative_to_event_id: event.relative_to_event_id ?? null,
     tags: event.tags ?? [],
   };
@@ -43,6 +46,10 @@ export function normalizeTimelineEventDraft(draft: TimelineEventDraft): Timeline
     description: draft.description.trim(),
     date_mode: draft.date_mode || 'exact',
     year: draft.year == null || Number.isNaN(Number(draft.year)) ? null : Number(draft.year),
+    time_order:
+      (draft.date_mode || 'exact') === 'exact' && draft.year != null
+        ? (draft.time_order ?? null)
+        : null,
     relative_to_event_id: draft.relative_to_event_id?.trim() || null,
     tags: [...new Set((draft.tags ?? []).map((tag) => tag.trim()).filter(Boolean))],
   };

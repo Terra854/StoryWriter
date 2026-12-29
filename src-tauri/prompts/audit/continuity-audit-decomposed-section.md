@@ -13,6 +13,11 @@ Required final response shape for findings:
   "proposed_actions": [
     {
       "action_type": "create_continuity_issue",
+      "claim_kind": "record_conflict",
+      "evidence": [
+        {"section_id":"CURRENT","quote":"Exact affected manuscript sentence."},
+        {"source_id":"world-entry:ID","quote":"Exact authorized record sentence."}
+      ],
       "id": "stable-optional-id",
       "severity": "High",
       "message": "Specific continuity issue supported by loaded evidence.",
@@ -35,6 +40,7 @@ Required final response shape for findings:
 Finding rules:
 
 - Report every distinct issue supported by loaded evidence in this bounded section.
+- Include both quotations for a record_conflict. For an internal_contradiction, quote two independent manuscript passages. For an observation with one passage, omit suggested_edit.
 - Use only "High", "Warning", or "Info" severity.
 - Include suggested_edit only when original_text is an exact contiguous substring of the active manuscript.
 - If the correction is broad or uncertain, omit suggested_edit and explain the correction in suggested_action.

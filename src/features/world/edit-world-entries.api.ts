@@ -83,7 +83,7 @@ export function saveWorldNotes(
 export function readWorldEntry(
   projectPath: string,
   entryId: string,
-  temporal?: { mode: 'research' | 'scene'; cutoff?: number | null; viewpoint_id?: string | null },
+  temporal?: import('../search/story-memory.types').ScenePolicy,
 ): Promise<WorldEntryDetails> {
   return invokeCommand<WorldEntryDetails>('read_world_entry', {
     ...(temporal ? { temporal } : {}),
@@ -101,6 +101,7 @@ export function reviewWorldFact(
   version: string,
   decision:
     | { action: 'accept' | 'reject'; fact_id: string }
+    | ({ action: 'timing'; fact_id: string } & import('./chronology').FactTiming)
     | {
         action: 'context';
         fact_id: string;
@@ -114,6 +115,8 @@ export function reviewWorldFact(
         source: string;
         valid_from: number | null;
         valid_to: number | null;
+        valid_from_order?: number | null;
+        valid_to_order?: number | null;
         provenance?: import('../search/story-memory.types').EvidenceAnchor | null;
       },
   loadedDocuments?: import('../search/project-search.types').SearchLoadedDocument[],

@@ -52,6 +52,7 @@ pub fn create_timeline_event(
         description: request.description.trim().to_string(),
         date_mode,
         year: request.year,
+        time_order: request.time_order,
         relative_to_event_id: request
             .relative_to_event_id
             .and_then(|value| non_empty(value.trim())),
@@ -154,6 +155,10 @@ fn write_timeline_events(root: impl AsRef<Path>, events: &[TimelineEvent]) -> Re
     let mut content = String::new();
     for event in sort_events(events.to_vec()) {
         let mut row = originals.remove(&event.id).unwrap_or_else(|| serde_json::json!({}));
+        // Clearing a previously authored position must remove the retained raw field.
+        if let Some(object) = row.as_object_mut() {
+            object.remove("time_order");
+        }
         let fields = serde_json::to_value(&event).map_err(|e| e.to_string())?;
         row.as_object_mut()
             .ok_or("Invalid timeline record.")?
@@ -185,6 +190,10 @@ fn sort_events(mut events: Vec<TimelineEvent>) -> Vec<TimelineEvent> {
         left.year
             .unwrap_or(i32::MAX)
             .cmp(&right.year.unwrap_or(i32::MAX))
+            .then_with(|| {
+                (left.time_order.is_none(), left.time_order)
+                    .cmp(&(right.time_order.is_none(), right.time_order))
+            })
             .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
     });
     events

@@ -54,6 +54,11 @@ pub struct ReviewWorldFactRequest {
     pub provenance: Option<super::story_memory::EvidenceAnchor>,
     pub valid_from: Option<i32>,
     pub valid_to: Option<i32>,
+    /// Explicit null orders clear a reviewed boundary. Timing actions must send both fields.
+    #[serde(default)]
+    pub valid_from_order: Option<i32>,
+    #[serde(default)]
+    pub valid_to_order: Option<i32>,
 }
 
 /// Carries World Fact Input data across the World store edit world entries backend boundary.
@@ -66,6 +71,11 @@ pub struct WorldFactInput {
     pub status: Option<String>,
     pub valid_from: Option<i32>,
     pub valid_to: Option<i32>,
+    /// Boundary positions are unknown when omitted, including in year-only projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from_order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to_order: Option<i32>,
     pub confidence: Option<f32>,
 }
 

@@ -17,6 +17,8 @@ pub mod disclosure;
 mod memory_scope;
 /// Shared whole-source checks for dated manuscript evidence.
 pub(crate) mod scene_scope;
+/// Preserve chapter coordinates while ranking isolated permitted scenes.
+pub(crate) mod scene_excerpts;
 /// Shared admission clock and attempt provider.
 pub mod execution;
 /// Operation ownership, deadlines and cancellation.

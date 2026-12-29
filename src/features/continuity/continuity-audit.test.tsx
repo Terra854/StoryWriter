@@ -200,7 +200,10 @@ it('standardizes continuity issue severity buckets', () => {
 it('renders issues and model-requested source trace', () => {
   const verified = {
     ...auditResponse.issues[0],
+    story_id: 'story-main',
     verification: 'verified' as const,
+    claim_kind: 'record_conflict' as const,
+    suggested_edit: { ...auditResponse.issues[0].suggested_edit!, range: { start: 0, end: 24 } },
     evidence: [
       {
         source: {
@@ -218,6 +221,23 @@ it('renders issues and model-requested source trace', () => {
         after: '',
         title: 'Chapter 1',
         story_name: 'Story',
+      },
+      {
+        source: {
+          project_id: 'project-1',
+          kind: 'world_entry' as const,
+          story_id: null,
+          document_id: 'entry_lyra',
+        },
+        version: 'w',
+        field: 'body',
+        start: 0,
+        end: 30,
+        quote: 'Lyra never leaves the Citadel.',
+        before: '',
+        after: '',
+        title: 'Lyra',
+        story_name: null,
       },
     ],
   };
@@ -410,6 +430,55 @@ it('announces an audit that could not start', () => {
   expect(screen.getByRole('status')).toHaveTextContent(/audit did not run/i);
   expect(screen.queryByText(/no (continuity )?issues found/i)).not.toBeInTheDocument();
 });
+
+/** Even an older verified label cannot turn a bare target into an authorized change. */
+it.each(['verified', 'unverified'] as const)(
+  'locates a %s single passage without offering to act',
+  (verification) => {
+    const issue = {
+      ...auditResponse.issues[0],
+      verification,
+      story_id: activeDocument.story_id,
+      claim_kind: 'record_conflict' as const,
+      evidence: [
+        {
+          source: {
+            project_id: 'p',
+            kind: 'manuscript' as const,
+            story_id: activeDocument.story_id,
+            document_id: 'chapter-1',
+          },
+          field: 'body',
+          version: 'v',
+          start: 0,
+          end: 24,
+          quote: activeDocument.content,
+          before: '',
+          after: '',
+          title: 'Opening',
+          story_name: null,
+        },
+      ],
+    };
+    const select = vi.fn();
+    render(
+      <ContinuityAuditView
+        activeDocument={activeDocument}
+        result={{ ...auditResponse, issues: [issue] }}
+        onRun={vi.fn()}
+        onStageIssueEdit={vi.fn()}
+        onStageAllIssueEdits={vi.fn()}
+        onSelectIssue={select}
+        onUpdateIssueState={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Passage located/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Show in manuscript' }));
+    expect(select).toHaveBeenCalledWith(issue.id, 0);
+    expect(screen.getByRole('button', { name: 'View diff in manuscript' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Resolve' })).toBeDisabled();
+  },
+);
 
 /** A supporting source is navigable separately and can invalidate the entire proposed action. */
 it.each(['verified', 'disputed', 'unverified'] as const)(

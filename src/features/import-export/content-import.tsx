@@ -20,7 +20,7 @@ interface Intake {
   import_as: 'manuscript' | 'world_entry';
   target_story_id: string | null;
   world_category_id: string | null;
-  split: 'file' | 'heading' | 'numbered' | 'custom';
+  split: 'bounded' | 'file' | 'heading' | 'numbered' | 'custom';
   level: number;
   delimiter: string;
 }
@@ -429,9 +429,16 @@ export function ProjectContentImportDialog({
                     <option value="file">One per file</option>
                     <option value="heading">By heading</option>
                     <option value="numbered">Numbered chapters</option>
+                    <option value="bounded">Split by size · up to 16 MiB per chapter</option>
                     <option value="custom">Custom delimiter</option>
                   </select>
                 </label>
+                {split === 'bounded' && (
+                  <p>
+                    For loose UTF-8 Markdown or text. Review each part before import. Line endings
+                    and headings are preserved. The complete review must fit within 48 MiB.
+                  </p>
+                )}
                 {split === 'heading' && (
                   <label className="import-export-field">
                     <span>Heading level</span>

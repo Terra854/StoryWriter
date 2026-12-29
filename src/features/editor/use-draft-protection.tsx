@@ -75,6 +75,7 @@ function createSession() {
     written: new Set<string>(),
     restored: new Map<string, EditorDraft>(),
     protected: new Map<string, number>(),
+    protectedAt: new Map<string, number>(),
     failed: new Map<string, string>(),
     readErrors: new Map<string, string>(),
     deferred: [] as DraftReview[],
@@ -162,6 +163,7 @@ export function useDraftProtection(
         state.sessions.delete(id);
         state.written.delete(id);
         state.protected.delete(id);
+        state.protectedAt.delete(id);
         state.restored.delete(id);
         state.readErrors.delete(id);
         state.failed.delete(id);
@@ -210,8 +212,13 @@ export function useDraftProtection(
             projectId: project.id,
             session,
           });
-          if (action === 'write') state.protected.set(id, tab.generation);
-          else state.protected.delete(id);
+          if (action === 'write') {
+            state.protected.set(id, tab.generation);
+            state.protectedAt.set(id, Date.now());
+          } else {
+            state.protected.delete(id);
+            state.protectedAt.delete(id);
+          }
           if (restored && state.restored.get(id) === restored && restored.token) {
             // A prior session is cleared only after its replacement became durable.
             await recoverEditorDraft(project.path, 'clear', { ...restored, projectId: project.id });
@@ -400,6 +407,12 @@ export function useDraftProtection(
               ? 'Draft protected'
               : 'Protecting draft…'
             : '';
+  const last = selected && state.protectedAt.get(selected.id);
+  const checkpointInfo = last
+    ? 'Last private checkpoint at ' +
+      new Date(last).toLocaleTimeString() +
+      '. Click to refresh or review.'
+    : 'Private recovery on this device. Click to refresh or review.';
   const status = message ? (
     <button
       type="button"
@@ -407,7 +420,7 @@ export function useDraftProtection(
       className={
         'draft-state' + (failed || unreadable || saveFailed || pending ? ' attention' : '')
       }
-      title={failed || unreadable || 'Private recovery on this device. Click to refresh or review.'}
+      title={failed || unreadable || checkpointInfo}
       onClick={() => {
         if (selected && failed) void persist(selected, selected.dirty ? 'write' : 'clear');
         else if (selected && unreadable) {

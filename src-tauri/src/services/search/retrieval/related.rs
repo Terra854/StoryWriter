@@ -90,6 +90,7 @@ pub(super) fn semantic_candidates(
     check: &dyn Fn() -> Result<(), String>,
     coverage: &mut SearchCoverage,
     keep: usize,
+    draft_root: Option<&std::path::Path>,
 ) -> Result<(Vec<Candidate>, usize), String> {
     // Keep only enough rows to satisfy pagination. Incremental ordering avoids an
     // uninterruptible full-corpus sort at the end of each dense search.
@@ -108,6 +109,7 @@ pub(super) fn semantic_candidates(
             bounded_ranges(&source.text, MAX_BYTES / 2, check)?
         };
         let namespace = vectors::namespace(source);
+        let draft = vectors::draft_namespace(source, draft_root);
         let (mut cursor, mut utf16) = (0, 0);
         for (i, &(_, end)) in ranges.iter().enumerate() {
             check()?;
@@ -115,14 +117,22 @@ pub(super) fn semantic_candidates(
             if end == start || end - start > max_bytes.min(MAX_BYTES) {
                 continue;
             }
-            let embedding = vectors::embedding(
-                namespace.as_ref(),
-                &source.text[start..end],
-                intent.len(),
-                encode,
-                check,
-                coverage,
-            )?;
+            let embedding = if let Some(hit) = draft
+                .as_ref()
+                .and_then(|hash| vectors::lookup(hash, &source.text[start..end], intent.len()))
+            {
+                coverage.draft_reused += 1;
+                hit
+            } else {
+                vectors::embedding(
+                    namespace.as_ref(),
+                    &source.text[start..end],
+                    intent.len(),
+                    encode,
+                    check,
+                    coverage,
+                )?
+            };
             if embedding.is_empty() {
                 continue;
             }
@@ -208,6 +218,7 @@ fn rank_with(
         &checkpoint,
         &mut SearchCoverage::default(),
         usize::MAX,
+        None,
     )?;
     let mut versions = HashMap::new();
     let mut used = HashSet::new();

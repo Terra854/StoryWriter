@@ -9,7 +9,7 @@ import type {
 import { useState } from 'react';
 import type { EvidenceAnchor } from '../search/story-memory.types';
 import { SourceEvidence } from '../search/source-evidence';
-import { hasContinuityProof, manuscriptLocations } from './continuity-proof';
+import { hasContinuityProof, manuscriptLocations, supportingAccounts } from './continuity-proof';
 import {
   activeContinuityIssues,
   continuityAuditCanRun,
@@ -72,8 +72,16 @@ export function ContinuityAuditView({
   const issues = activeContinuityIssues(allIssues);
   const hiddenIssueCount = allIssues.length - issues.length;
   const counts = continuityAuditIssueCounts(allIssues);
+  // A decision belongs to this exact result object. A rerun may reuse the finding ID.
+  const [choices, setChoices] = useState(new Map<ContinuityIssue, string>());
+  const permitted = (issue: ContinuityIssue) =>
+    issue.claim_kind !== 'internal_contradiction' ||
+    supportingAccounts(issue).includes(Number(choices.get(issue)));
   const diffSuggestions = issues.filter(
-    (issue) => !!issue.suggested_edit && actionable(issue, staleIssueIds.includes(issue.id)),
+    (issue) =>
+      !!issue.suggested_edit &&
+      permitted(issue) &&
+      actionable(issue, staleIssueIds.includes(issue.id)),
   );
   const canRun = continuityAuditCanRun(activeDocument) && !loading;
   const requestedSourceCount = requestedContinuityDocumentCount(result);
@@ -198,6 +206,16 @@ export function ContinuityAuditView({
                     <ContinuityIssueCard
                       key={issue.id}
                       issue={issue}
+                      choice={choices.get(issue) ?? ''}
+                      choose={(value) =>
+                        setChoices((previous) =>
+                          new Map([...previous].filter(([key]) => allIssues.includes(key))).set(
+                            issue,
+                            value,
+                          ),
+                        )
+                      }
+                      permitted={permitted(issue)}
                       onOpenCitation={onOpenCitation}
                       stale={staleIssueIds.includes(issue.id)}
                       citations={result.coverage?.evidence[issue.id]}
@@ -272,6 +290,9 @@ function actionable(issue: ContinuityIssue, stale: boolean) {
  * Renders or coordinates Continuity Issue Card for the Continuity audit UI flow.
  */
 function ContinuityIssueCard({
+  choice,
+  choose,
+  permitted,
   issue,
   stale,
   onOpenCitation,
@@ -281,6 +302,9 @@ function ContinuityIssueCard({
   onSelectIssue,
   onUpdateIssueState,
 }: {
+  choice: string;
+  choose: (value: string) => void;
+  permitted: boolean;
   issue: ContinuityIssue;
   stale: boolean;
   onOpenCitation?: (anchor: EvidenceAnchor) => void;
@@ -294,6 +318,8 @@ function ContinuityIssueCard({
   ) => void;
 }) {
   const blocked = !actionable(issue, stale);
+  const accounts =
+    issue.claim_kind === 'internal_contradiction' && !blocked ? supportingAccounts(issue) : [];
   const locations = blocked && !stale ? manuscriptLocations(issue) : [];
   const legacyRanges = !issue.verification && !issue.evidence && !!citations?.length;
   const severityClass = continuityAuditIssueSeverityClass(issue.severity);
@@ -357,7 +383,57 @@ function ContinuityIssueCard({
             </span>
           </div>
         )}
-        {issue.suggested_action && (
+        {!blocked && issue.claim_kind === 'internal_contradiction' && (
+          <div className="aud-line">
+            <strong>Check the sequence of events</strong>
+            <span>
+              Quotations match the text. A flashback, a change over time or a different owner can
+              explain both accounts.
+            </span>
+            {issue.evidence?.map((a, index) => (
+              <details key={index}>
+                <summary>Context for source {index + 1}</summary>
+                <p>
+                  {a.before}
+                  <mark>{a.quote}</mark>
+                  {a.after}
+                </p>
+              </details>
+            ))}
+            {issue.suggested_edit &&
+              (accounts.length ? (
+                <>
+                  <p>
+                    Proposed change: {issue.suggested_edit.original_text} →{' '}
+                    {issue.suggested_edit.replacement_text}
+                  </p>
+                  <label>
+                    Which account should stand?
+                    <select
+                      className="field"
+                      value={choice}
+                      onChange={(event) => choose(event.target.value)}
+                    >
+                      <option value="">Review both accounts first</option>
+                      <option value="keep">Keep the current passage</option>
+                      {accounts.map((number) => (
+                        <option key={number} value={number}>
+                          Use source {number} for this change
+                        </option>
+                      ))}
+                      <option value="both">Both can be true</option>
+                    </select>
+                  </label>
+                </>
+              ) : (
+                <p>
+                  Correction withheld. The other passage does not establish the proposed wording.
+                  Review the timeline and revise manually.
+                </p>
+              ))}
+          </div>
+        )}
+        {issue.suggested_action && (issue.claim_kind !== 'internal_contradiction' || permitted) && (
           <div className="aud-line audit-suggestion">
             <strong>{blocked ? 'Unverified suggestion' : 'Suggestion'}</strong>
             <span>{issue.suggested_action}</span>
@@ -368,7 +444,7 @@ function ContinuityIssueCard({
             type="button"
             className="audit-diff-toggle"
             onClick={() => onStageIssueEdit?.(issue)}
-            disabled={blocked || !onStageIssueEdit}
+            disabled={blocked || !permitted || !onStageIssueEdit}
           >
             View diff in manuscript
           </button>

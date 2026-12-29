@@ -351,3 +351,21 @@ it('distinguishes the second occurrence and marks its actual context', async () 
     'Nara called ',
   );
 });
+
+/** A stopped inventory cannot publish partial results or lose the selected query. */
+it('allows an in-flight search to be stopped and restarted', async () => {
+  vi.clearAllMocks();
+  vi.mocked(searchProject).mockImplementationOnce(() => new Promise(() => {}));
+  render(
+    <ProjectSearchPanel projectPath="/tmp/project" loadedDocuments={[]} onOpenResult={vi.fn()} />,
+  );
+  fireEvent.change(screen.getByLabelText('Search project'), { target: { value: 'glass bridge' } });
+  await waitFor(() => expect(searchProject).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole('button', { name: 'Stop search' }));
+  expect(cancelProjectSearch).toHaveBeenCalledOnce();
+  expect(screen.getByText('Search stopped.')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Resume search' }));
+  await screen.findByText('Chapter 1');
+  expect(searchProject).toHaveBeenCalledTimes(2);
+  expect(screen.getByLabelText('Search project')).toHaveValue('glass bridge');
+});

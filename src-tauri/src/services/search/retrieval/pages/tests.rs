@@ -119,6 +119,7 @@ fn ranking_boundaries_and_shorter_concurrent_prefixes() {
         &|| Ok(()),
         &mut SearchCoverage::default(),
         1,
+        None,
     )
     .unwrap();
     let row = one.remove(0);

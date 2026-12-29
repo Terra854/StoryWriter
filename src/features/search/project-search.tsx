@@ -76,6 +76,7 @@ function ProjectSearchSession({
   const [strictScene, setStrictScene] = React.useState(true);
   const [pendingPolicy, setPendingPolicy] = React.useState<ScenePolicy | null>(null);
   const pageSize = 20;
+  const [pausedRequest, setPausedRequest] = React.useState<symbol | null>(null);
   const [query, setQuery] = React.useState('');
   const [filters, setFilters] = React.useState<ProjectSearchFilters>(() =>
     emptyProjectSearchFilters(),
@@ -89,6 +90,7 @@ function ProjectSearchSession({
   // Only render results for the exact inputs that produced them, including overlays and refresh.
   const request = React.useMemo(
     () => ({
+      identity: Symbol(),
       projectPath,
       refresh,
       input: {
@@ -159,7 +161,7 @@ function ProjectSearchSession({
 
   React.useEffect(() => {
     let cancelled = false;
-    if (!request.input.query) return;
+    if (!request.input.query || pausedRequest === request.identity) return;
     let running = false;
     const requestId = window.crypto.randomUUID();
     const timer = window.setTimeout(() => {
@@ -199,7 +201,7 @@ function ProjectSearchSession({
       window.clearTimeout(timer);
       if (running) void cancelProjectSearch(requestId).catch(() => {});
     };
-  }, [request]);
+  }, [request, pausedRequest]);
 
   const updateArrayFilter = (key: keyof ProjectSearchFilters, value: string, exclusive = false) => {
     prepareFilterChange();
@@ -427,13 +429,28 @@ function ProjectSearchSession({
 
         <div className="results">
           <div className="results-head" role="status" aria-live="polite">
-            {loading
-              ? 'Searching...'
-              : query.trim()
-                ? results.length + ' of ' + total + ' matches · Page ' + page
-                : 'Type to search'}
+            {pausedRequest === request.identity
+              ? 'Search stopped.'
+              : loading
+                ? 'Searching...'
+                : query.trim()
+                  ? results.length + ' of ' + total + ' matches · Page ' + page
+                  : 'Type to search'}
           </div>
 
+          {loading &&
+            (pausedRequest === request.identity ? (
+              <button className="btn" onClick={() => setPausedRequest(null)}>
+                Resume search
+              </button>
+            ) : (
+              <div className="search-message">
+                Checking permitted files…{' '}
+                <button className="btn" onClick={() => setPausedRequest(request.identity)}>
+                  Stop search
+                </button>
+              </div>
+            ))}
           {error && (
             <div className="search-message error" role="alert">
               {error}

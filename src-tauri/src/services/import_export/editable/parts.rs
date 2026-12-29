@@ -138,33 +138,15 @@ pub(super) fn write(
     let mut expected = HashSet::new();
     for (index, range) in groups.iter().enumerate() {
         job.check()?;
-        let mut entries = files[range.clone()].to_vec();
         let dir = if multipart {
-            let name = folder(index);
-            let dir = stage.join(&name);
+            let dir = stage.join(folder(index));
             fs::create_dir(&dir).map_err(|_| "Cannot create an editable part folder.")?;
             expected.insert(dir.clone());
-            let prefix = format!("{name}/");
-            for (i, entry) in entries.iter_mut().enumerate() {
-                entry.path =
-                    entry.path.strip_prefix(&prefix).ok_or("Inconsistent part path.")?.into();
-                if let Some(chunks) = &mut entry.chunks {
-                    for file in &mut chunks.files {
-                        file.path = file
-                            .path
-                            .strip_prefix(&prefix)
-                            .ok_or("Inconsistent chunk path.")?
-                            .into();
-                    }
-                }
-                entry.order = i + 1;
-            }
             dir
         } else {
             stage.to_path_buf()
         };
-        let version = if entries.iter().any(|entry| entry.chunks.is_some()) { 2 } else { 1 };
-        let manifest = Manifest { format: "storywriter-editable".into(), version, files: entries };
+        let manifest = part_manifest(files, range, index, multipart)?;
         let inventory = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
         stage_bodies(&dir, &manifest.files, &bodies[range.clone()], job)?;
         stage_file(&dir.join("manifest.json"), &inventory)?;
@@ -312,4 +294,80 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// Both publication and crash recovery use precisely the same relative names and manifest bytes.
+fn part_manifest(
+    files: &[Entry],
+    range: &Range<usize>,
+    index: usize,
+    multipart: bool,
+) -> Result<Manifest, String> {
+    let mut entries = files[range.clone()].to_vec();
+    if multipart {
+        let name = folder(index);
+        let prefix = format!("{name}/");
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.path = entry.path.strip_prefix(&prefix).ok_or("Inconsistent part path.")?.into();
+            if let Some(chunks) = &mut entry.chunks {
+                for file in &mut chunks.files {
+                    file.path =
+                        file.path.strip_prefix(&prefix).ok_or("Inconsistent chunk path.")?.into();
+                }
+            }
+            entry.order = i + 1;
+        }
+    }
+    let version = if entries.iter().any(|entry| entry.chunks.is_some()) { 2 } else { 1 };
+    let manifest = Manifest { format: "storywriter-editable".into(), version, files: entries };
+    Ok(manifest)
+}
+
+/// Only allow removal of the byte-for-byte files intended for this private stage.
+pub(super) fn fingerprints(
+    files: &[Entry],
+    bodies: &[String],
+    groups: &[Range<usize>],
+    job: &Job,
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, String>, String> {
+    let mut hashes = std::collections::BTreeMap::new();
+    for (file, body) in files.iter().zip(bodies) {
+        job.check()?;
+        if let Some(chunks) = &file.chunks {
+            for chunk in &chunks.files {
+                hashes.insert(chunk.path.clone().into(), chunk.sha256.clone());
+            }
+        } else {
+            hashes
+                .insert(file.path.clone().into(), format!("{:x}", Sha256::digest(body.as_bytes())));
+        }
+    }
+    let multi = groups.len() > 1;
+    for (index, range) in groups.iter().enumerate() {
+        let manifest = part_manifest(files, range, index, multi)?;
+        let path =
+            if multi { format!("{}/manifest.json", folder(index)) } else { "manifest.json".into() };
+        hashes.insert(
+            path.into(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?)
+            ),
+        );
+    }
+    if multi {
+        let marker = PartsIndex {
+            format: "storywriter-editable-parts".into(),
+            version: 1,
+            parts: groups.len(),
+        };
+        hashes.insert(
+            "manifest.json".into(),
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec_pretty(&marker).map_err(|e| e.to_string())?)
+            ),
+        );
+    }
+    Ok(hashes)
 }

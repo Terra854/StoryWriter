@@ -15,6 +15,8 @@ use uuid::Uuid;
 pub mod schedule;
 /// Native directory identity and the free space available to the current user.
 mod storage;
+/// Physical identity for owned temporary export directories.
+pub(crate) use storage::directory_id;
 
 /// The backup envelope is separate from the unchanged project format inside it.
 const INDEX: &str = "storywriter.backup.json";

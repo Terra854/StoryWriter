@@ -534,3 +534,77 @@ it.each(['verified', 'disputed', 'unverified'] as const)(
     }
   },
 );
+
+/** Use the exact unsafe claims seen in manual evaluation without requiring a model. */
+it('requires a fresh choice for both preview routes and rejects invented wording', () => {
+  const show = vi.fn(),
+    all = vi.fn();
+  const view = (original: string, replacement: string, other: string) => {
+    const anchor = (quote: string, start: number) => ({
+      quote,
+      start,
+      end: start + quote.length,
+      source: {
+        kind: 'manuscript' as const,
+        document_id: 'chapter-1',
+        story_id: 'story-main',
+        project_id: 'one',
+      },
+      version: '1',
+      field: 'body',
+      title: 'One',
+      story_name: null,
+      before: '',
+      after: '',
+    });
+    const range = { start: 0, end: original.length };
+    const issue = {
+      ...auditResponse.issues[0],
+      story_id: 'story-main',
+      claim_kind: 'internal_contradiction' as const,
+      verification: 'verified' as const,
+      range,
+      related_entry_ids: [],
+      evidence: [anchor(original, 0), anchor(other, 100)],
+      suggested_edit: {
+        ...auditResponse.issues[0].suggested_edit!,
+        original_text: original,
+        replacement_text: replacement,
+        range,
+      },
+    };
+    return (
+      <ContinuityAuditView
+        activeDocument={activeDocument}
+        result={{ ...auditResponse, issues: [issue] }}
+        onRun={vi.fn()}
+        onStageIssueEdit={show}
+        onStageAllIssueEdits={all}
+      />
+    );
+  };
+  const safe = () => view('It was red.', 'It was blue.', 'The lantern was blue.');
+  const { rerender } = render(safe());
+  const preview = () => screen.getByRole('button', { name: 'View diff in manuscript' });
+  const bulk = () => screen.getByRole('button', { name: 'Preview all diffs' });
+  expect(preview()).toBeDisabled();
+  expect(bulk()).toBeDisabled();
+  fireEvent.change(screen.getByRole('combobox', { name: /Which account/ }), {
+    target: { value: '2' },
+  });
+  fireEvent.click(preview());
+  fireEvent.click(bulk());
+  expect(show).toHaveBeenCalledOnce();
+  expect(all).toHaveBeenCalledOnce();
+  rerender(safe());
+  expect(preview()).toBeDisabled();
+  for (const row of [
+    ['Learned on Tuesday', 'Learned on Monday morning', 'He knew it Monday evening.'],
+    ['her only violin', 'her favorite violin', 'She played that violin in 1920.'],
+  ]) {
+    rerender(view(row[0], row[1], row[2]));
+    expect(screen.getByText(/Correction withheld/)).toBeVisible();
+    expect(preview()).toBeDisabled();
+    expect(bulk()).toBeDisabled();
+  }
+});

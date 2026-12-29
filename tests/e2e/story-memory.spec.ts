@@ -210,6 +210,7 @@ async function memoryWorkspace(
         invoke: async (
           command: string,
           args: {
+            action?: string;
             storyId?: string;
             documentId?: string;
             request?: {
@@ -354,6 +355,14 @@ async function memoryWorkspace(
               return { profiles: [], active_profile_id: null };
             case 'search_filters':
               return { stories: [], categories: [], statuses: [] };
+            case 'recover_editor_draft':
+              // Count private write starts only. A simulated bridge cannot time disk latency.
+              if (sample && args.action === 'write') {
+                (window as Window & { checkpointStarts?: number[] }).checkpointStarts?.push(
+                  window.performance.now(),
+                );
+              }
+              return null;
             case 'save_batch':
               return { records: [], damaged: 0 };
             case 'read_world_tab':
@@ -729,11 +738,13 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
       type Timing = { start: number; first: number; total: number };
       type Probe = Window & {
         interval: Promise<Timing>;
+        checkpointStarts: number[];
         stalls: Array<{ start: number; duration: number }>;
       };
       await page.evaluate(() => {
         const host = window as Probe;
         host.stalls = [];
+        host.checkpointStarts = [];
         new window.PerformanceObserver((list) => {
           for (const entry of list.getEntries())
             host.stalls.push({ start: entry.startTime, duration: entry.duration });
@@ -769,6 +780,8 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
       const frameGaps = timings.map((t) => t.total - t.first).sort((a, b) => a - b);
       const samples = timings.map((t) => t.total);
       const worst = timings.reduce((a, b) => (a.total > b.total ? a : b));
+      // Track full-run outliers, including stalls outside the worst individual keystroke.
+      const checkpoints = await page.evaluate(() => (window as Probe).checkpointStarts);
       const tasks = await page.evaluate(() => (window as Probe).stalls);
       const overlapping = tasks.filter(
         (t) => t.start < worst.start + worst.total && t.start + t.duration > worst.start,
@@ -798,6 +811,10 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
           max: samples[samples.length - 1],
           firstFrameP95: firstFrames[Math.ceil(samples.length * 0.95) - 1],
           frameGapP95: frameGaps[Math.ceil(samples.length * 0.95) - 1],
+          checkpointStarts: checkpoints.length,
+          inputDelaysOver100ms: timings.filter((t) => t.first > 100).length,
+          frameGapsOver100ms: timings.filter((t) => t.total - t.first > 100).length,
+          longTasks: tasks.length,
           worstFirstFrame: worst.first,
           worstFrameGap: worst.total - worst.first,
           worstLongTask: Math.max(0, ...overlapping.map((task) => task.duration)),

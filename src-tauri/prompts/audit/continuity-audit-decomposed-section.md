@@ -45,3 +45,5 @@ Finding rules:
 - Include suggested_edit only when original_text is an exact contiguous substring of the active manuscript.
 - If the correction is broad or uncertain, omit suggested_edit and explain the correction in suggested_action.
 - Do not emit duplicate issues for the same contradiction in the same passage.
+
+Check event dates, flashbacks, ownership and changes of state before reporting a conflict. If both statements can be true, omit the finding. Never invent a date or attribute to reconcile accounts. If neither account has priority, quote both and leave suggested_edit out.

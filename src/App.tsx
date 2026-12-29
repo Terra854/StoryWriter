@@ -1160,7 +1160,7 @@ function App() {
   const timers = useRef<ReturnType<typeof createAutosaveTimers> | null>(null);
   const protectLatest = useEffectEvent((id: string, generation: number) => {
     const tab = latestTabs.current.find((t) => t.id === id);
-    if (tab?.dirty && tab.generation === generation) void checkpointTab(tab);
+    if (tab?.dirty && tab.generation === generation) return checkpointTab(tab);
   });
   const saveLatest = useEffectEvent((id: string, generation: number) => {
     const tab = latestTabs.current.find((t) => t.id === id);
@@ -1202,6 +1202,7 @@ function App() {
         tab.id,
         tab.generation,
         dirtyCloseFlow || finishingClose ? 'manual' : mode,
+        tab.content.length,
       );
     }
     timers.current?.retain(dirty);
@@ -1211,7 +1212,7 @@ function App() {
       if (!dirty.has(id)) reviewGeneration.current.delete(id);
   }, [openDocumentTabs, mode, project, dirtyCloseFlow, finishingClose]);
   useEffect(() => {
-    if (!activeDocumentTabId || mode !== 'focus-change') return;
+    if (!activeDocumentTabId) return;
     const blur = () => timers.current?.blur(activeDocumentTabId);
     const editorBlur = (event: InstanceType<typeof window.FocusEvent>) => {
       if (

@@ -10,11 +10,13 @@ interface Clock {
   deadline?: number;
   save?: number;
   deferred?: boolean;
+  writing?: boolean;
+  queued?: boolean;
 }
 
 /** Callers recheck the project, generation and conflict state when a timer fires. */
 export function createAutosaveTimers(
-  protect: (id: string, generation: number) => void,
+  protect: (id: string, generation: number) => Promise<unknown> | void,
   save: (id: string, generation: number) => void,
 ) {
   const clocks = new Map<string, Clock>();
@@ -33,6 +35,28 @@ export function createAutosaveTimers(
     window.clearTimeout(clock.save);
     clocks.delete(id);
   }
+  /** Timer writes keep only the latest generation waiting behind a slow checkpoint.
+   * Explicit Save All work still uses its own ordered, acknowledged queue. */
+  function checkpoint(id: string, clock: Clock) {
+    window.clearTimeout(clock.idle);
+    window.clearTimeout(clock.deadline);
+    clock.deadline = undefined;
+    if (clock.writing) {
+      clock.queued = true;
+      return;
+    }
+    const work = protect(id, clock.generation);
+    if (!work) return;
+    clock.writing = true;
+    const finish = () => {
+      clock.writing = false;
+      if (clock.queued && clocks.get(id) === clock) {
+        clock.queued = false;
+        checkpoint(id, clock);
+      }
+    };
+    void work.then(finish, finish);
+  }
   return {
     /** Hold elapsed timers and focus boundaries until the batch has been reconciled. */
     pause() {
@@ -48,22 +72,18 @@ export function createAutosaveTimers(
       }
     },
     /** Unrelated renders and mode changes must not extend the draft deadline. */
-    sync(id: string, generation: number, mode: SaveMode) {
+    sync(id: string, generation: number, mode: SaveMode, length = 0) {
       const previous = clocks.get(id);
       if (previous?.generation === generation && previous.mode === mode) return;
       const clock: Clock = previous ?? { generation, mode };
       clocks.set(id, clock);
       if (!previous || generation !== previous.generation) {
         clock.generation = generation;
-        const checkpoint = () => {
-          window.clearTimeout(clock.idle);
-          window.clearTimeout(clock.deadline);
-          clock.deadline = undefined;
-          protect(id, clock.generation);
-        };
+        // Large buffers include a saved ancestor in each private write.
+        const flush = () => checkpoint(id, clock);
         window.clearTimeout(clock.idle);
-        clock.idle = window.setTimeout(checkpoint, 450);
-        clock.deadline ??= window.setTimeout(checkpoint, 4000);
+        clock.idle = window.setTimeout(flush, 450);
+        clock.deadline ??= window.setTimeout(flush, length >= 500_000 ? 2000 : 1000);
       }
       window.clearTimeout(clock.save);
       clock.mode = mode;
@@ -74,6 +94,7 @@ export function createAutosaveTimers(
     /** A focus boundary is a save trigger only for the selected mode. */
     blur(id: string) {
       const clock = clocks.get(id);
+      if (clock?.deadline !== undefined) checkpoint(id, clock);
       if (clock?.mode === 'focus-change') requestSave(id, clock);
     },
     remove,

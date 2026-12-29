@@ -123,3 +123,7 @@ Stress-test artifacts belong under `harness/` and generated projects must be mar
 ## Cache
 
 `cache/story-memory.sqlite` stores derived search fields and passage boundaries for saved sources. It may contain searchable text, so treat the cache as private. Open buffers are overlaid in memory. Removing the cache while the project is closed preserves author files, revisions and decisions. A later search rebuilds it. A locked or corrupt index can fall back to a direct scan. Exported writing does not include this database. A full project backup should preserve the source files and history together.
+
+## Interrupted editable exports
+
+The device keeps recovery receipts under `editable-export-recovery` in application data. They identify the temporary export directory by path and filesystem identity and describe expected files using digests. They contain no manuscript bodies. Keep this metadata private because paths can reveal project names. Receipts are separate from the project and from completed export manifests. Cleanup requires a fresh review and rejects unexpected files or changed content.

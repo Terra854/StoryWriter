@@ -96,8 +96,50 @@ fn collect(
             return Err("ambiguous_open_buffer".into());
         }
     }
+    // Only prefetch authorized saved bodies. Keep errors attached to the individual
+    // source and consume results in inventory order so ranking and coverage stay stable.
+    let mut jobs = Vec::new();
     if filters.category_ids.is_empty() {
-        for doc in &workspace.documents {
+        for (i, doc) in workspace.documents.iter().enumerate() {
+            check()?;
+            let owner = key("manuscript", Some(doc.story_id.clone()), &doc.id);
+            if permitted(&owner)
+                && selected(&filters.story_ids, &doc.story_id)
+                && selected(&filters.statuses, &doc.status)
+                && !open.contains_key(&owner)
+            {
+                jobs.push((
+                    (false, i),
+                    doc.content_path.as_str(),
+                    doc.story_id.as_str(),
+                    doc.id.as_str(),
+                ));
+            }
+        }
+    }
+    if strict.is_none() && filters.story_ids.is_empty() {
+        for (i, entry) in workspace.world_entries.iter().enumerate() {
+            check()?;
+            let owner = key("world_entry", None, &entry.id);
+            if entry.project_id == workspace.project_id
+                && selected(&filters.category_ids, &entry.category_id)
+                && permitted(&owner)
+                && selected(&filters.statuses, &entry.status)
+                && !open.contains_key(&owner)
+            {
+                jobs.push(((true, i), entry.notes_path.as_str(), "world-entry", entry.id.as_str()));
+            }
+        }
+    }
+    let mut bodies: HashMap<_, _> = crate::services::project_store::json_store::ordered_files(
+        &jobs,
+        check,
+        |&(slot, path, story, id)| Ok(Some((slot, read_owned_text(root, path, story, id)))),
+    )?
+    .into_iter()
+    .collect();
+    if filters.category_ids.is_empty() {
+        for (index, doc) in workspace.documents.iter().enumerate() {
             check()?;
             let owner = key("manuscript", Some(doc.story_id.clone()), &doc.id);
             if !permitted(&owner)
@@ -142,7 +184,7 @@ fn collect(
             let content = match (draft, saved) {
                 (_, Some(text)) => Ok(text),
                 (Some(d), None) => Ok(d.content.clone()),
-                (None, None) => read_owned_text(root, &doc.content_path, &doc.story_id, &doc.id),
+                (None, None) => bodies.remove(&(false, index)).ok_or("missing_authorized_body")?,
             };
             if let Some(policy) = strict {
                 // A fine cutoff authorizes individual scenes. Never index a concatenation:
@@ -214,7 +256,7 @@ fn collect(
         }
     }
     if filters.story_ids.is_empty() {
-        for entry in &workspace.world_entries {
+        for (index, entry) in workspace.world_entries.iter().enumerate() {
             check()?;
             if !selected(&filters.category_ids, &entry.category_id) {
                 continue;
@@ -249,7 +291,11 @@ fn collect(
                     })
                 };
                 match draft.map_or_else(
-                    || read_owned_text(root, &entry.notes_path, "world-entry", &entry.id),
+                    || {
+                        bodies
+                            .remove(&(true, index))
+                            .unwrap_or_else(|| Err("missing_authorized_note".into()))
+                    },
                     |d| Ok(d.content.clone()),
                 ) {
                     Ok(text) => {

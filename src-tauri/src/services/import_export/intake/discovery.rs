@@ -46,7 +46,7 @@ pub(super) fn recheck(
             return Err(changed.into());
         }
         let mut digest = Sha256::new();
-        let mut file = File::open(source).map_err(|_| changed)?.take(MAX_FILE as u64 + 1);
+        let mut file = File::open(source).map_err(|_| changed)?.take(MAX_TOTAL as u64 + 1);
         std::io::copy(&mut file, &mut digest).map_err(|_| changed)?;
         if format!("{:x}", digest.finalize()) != *expected {
             return Err(changed.into());
@@ -215,12 +215,20 @@ impl Discovery<'_> {
 
     /// Bound actual bytes read even if the source grows after initial metadata checks.
     fn read(&mut self, path: &Path) -> Result<(Vec<u8>, String), String> {
-        let cap = MAX_FILE.min(self.remaining);
+        self.read_limited(path, MAX_FILE)
+    }
+
+    /// Only explicitly split loose text can exceed the per-file limit. Both input
+    /// and review totals stay bounded independently, including after a file grows.
+    fn read_limited(&mut self, path: &Path, limit: usize) -> Result<(Vec<u8>, String), String> {
+        let cap = limit.min(self.remaining);
         let meta = metadata(path)?;
         if !meta.is_file() || meta.len() > cap as u64 {
-            return Err(
-                "Expected a regular file up to 16 MiB within the 48 MiB batch limit.".into()
-            );
+            return Err(if limit == MAX_FILE {
+                "Expected a regular file up to 16 MiB within the 48 MiB batch limit. For larger loose Markdown or text, choose Split by size in manuscript import.".into()
+            } else {
+                "Import fewer files or split this source below the 48 MiB review limit.".into()
+            });
         }
         let mut bytes = vec![];
         File::open(path)
@@ -372,7 +380,14 @@ impl Discovery<'_> {
         if !matches!(ext.as_str(), "md" | "markdown" | "txt" | "docx") {
             return Err("Choose Markdown, UTF-8 text, DOCX or an editable package.".into());
         }
-        let (raw, digest) = self.read(path)?;
+        let (raw, digest) = if self.req.split == "bounded" {
+            if ext == "docx" {
+                return Err("Choose file or heading mode for DOCX.".into());
+            }
+            self.read_limited(path, MAX_TOTAL)?
+        } else {
+            self.read(path)?
+        };
         let mut warnings = vec![];
         let mut word_headings = None;
         let text = if ext == "docx" {
@@ -406,6 +421,22 @@ impl Discovery<'_> {
             word_headings.as_ref(),
             &mut warnings,
         )?;
+        // Reject the entire source if even one part would exceed the review budget.
+        if self.req.split == "bounded"
+            && parts
+                .iter()
+                .map(|(title, body)| {
+                    title.len()
+                        + body.len()
+                        + path.as_os_str().len()
+                        + warnings.iter().map(String::len).sum::<usize>()
+                        + 256
+                })
+                .sum::<usize>()
+                > self.output_budget
+        {
+            return Err("The complete document and its review information exceed 48 MiB. Split it into smaller files first.".into());
+        }
         if self.proposed + parts.len() > MAX_FILES {
             return Err(format!("All {} sections in this source were skipped. Select at most 2,000 items in one review.", parts.len()));
         }

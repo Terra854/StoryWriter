@@ -79,3 +79,31 @@ export function hasContinuityProof(issue: ContinuityIssue) {
     )
   );
 }
+
+/** Extract only the changed words. The presence of an entire new phrase in a
+ * separate quotation is a minimum requirement, not a truth judgment. */
+export function supportingAccounts(issue: ContinuityIssue) {
+  const edit = issue.suggested_edit;
+  if (!edit || !hasContinuityProof(issue)) return [];
+  const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+|[^\s]/gu) ?? [];
+  const original = words(edit.original_text),
+    next = words(edit.replacement_text);
+  let start = 0,
+    tail = 0;
+  while (start < original.length && original[start] === next[start]) start++;
+  while (
+    start + tail < Math.min(original.length, next.length) &&
+    original[original.length - 1 - tail] === next[next.length - 1 - tail]
+  )
+    tail++;
+  const phrase = next.slice(start, next.length - tail).join(' ');
+  if (!/[\p{L}\p{N}]/u.test(phrase)) return [];
+  return (issue.evidence ?? []).flatMap((anchor, index) => {
+    const own =
+      anchor.source.document_id === issue.document_id && anchor.source.story_id === issue.story_id;
+    if (own && anchor.start < issue.range!.end && anchor.end > issue.range!.start) return [];
+    return (' ' + words(anchor.quote).join(' ') + ' ').includes(' ' + phrase + ' ')
+      ? [index + 1]
+      : [];
+  });
+}

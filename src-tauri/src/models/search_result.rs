@@ -136,6 +136,10 @@ pub struct SearchCoverage {
     pub failed: Vec<String>,
     pub reused: usize,
     pub reindexed: usize,
+    /// Uncached overlay encodes never enter the saved-vector store.
+    pub draft_encoded: usize,
+    /// Exact saved passages reused while ranking a private draft.
+    pub draft_reused: usize,
 }
 
 /// Total counts every reachable occurrence before applying the one-based page.

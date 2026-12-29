@@ -129,7 +129,32 @@ pub async fn apply_editable_export(
     job_id: String,
     request: editable::ApplyRequest,
 ) -> Result<ExportProjectContentResponse, String> {
-    run(window, job_id, move |job| editable::apply(request, job)).await
+    let base = registry(&window)?;
+    run(window, job_id, move |job| editable::apply_tracked(request, job, Some(&base))).await
+}
+
+/// Store private stage receipts alongside other device-local recovery records.
+fn registry(window: &WebviewWindow) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    let base = match std::env::var_os("STORYWRITER_APP_DATA_DIR").filter(|s| !s.is_empty()) {
+        Some(root) => std::path::PathBuf::from(root),
+        None => window
+            .path()
+            .app_local_data_dir()
+            .map_err(|_| "Cannot locate export recovery storage.")?,
+    };
+    Ok(base.join("editable-export-recovery"))
+}
+
+/// Inspect abandoned exports, or remove a single unchanged, explicitly reviewed stage.
+#[tauri::command]
+pub async fn interrupted_exports(
+    window: WebviewWindow,
+    job_id: String,
+    request: editable::interrupted::Request,
+) -> Result<Vec<editable::interrupted::Review>, String> {
+    let base = registry(&window)?;
+    run(window, job_id, move |job| editable::interrupted::review(&base, request, job)).await
 }
 
 /// Inspect local sources and past receipt state without creating project items.

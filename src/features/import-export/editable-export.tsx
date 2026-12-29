@@ -55,6 +55,14 @@ function toggle(set: Set<string>, keys: string[], checked: boolean) {
   return next;
 }
 
+/** Interrupted staging directories never supply importable finished packages. */
+interface AbandonedExport {
+  path: string;
+  files: number;
+  bytes: number;
+  token: string | null;
+}
+
 /** The editable export may include world notes only after the author explicitly opts in. */
 export function ProjectContentExportDialog({
   workspace,
@@ -65,6 +73,22 @@ export function ProjectContentExportDialog({
 }: PublishingDialogProps) {
   const job = useExchangeJob();
   const [folder, setFolder] = useState('');
+  const [abandoned, setAbandoned] = useState<{ parent: string; rows: AbandonedExport[] } | null>(
+    null,
+  );
+  const [confirm, setConfirm] = useState<string | null>(null);
+  /** A changed parent invalidates the review. Native cleanup repeats the inventory checks. */
+  function inspectExports(remove: string | null = null) {
+    const parent = folder.trim();
+    setConfirm(null);
+    setAbandoned(null);
+    void job.start(
+      remove ? 'Removing reviewed temporary files…' : 'Checking interrupted exports…',
+      (invoke) => invoke<AbandonedExport[]>('interrupted_exports', { parent, remove }),
+      (rows) => setAbandoned({ parent, rows }),
+      remove ? 'apply' : 'review',
+    );
+  }
   const [name, setName] = useState('Editable copy');
   const [manuscripts, setManuscripts] = useState(true);
   const [world, setWorld] = useState(false);
@@ -127,6 +151,8 @@ export function ProjectContentExportDialog({
 
   /** Selection edits revoke the prior decision even if the new selection later changes back. */
   function reset() {
+    setConfirm(null);
+    setAbandoned(null);
     setSavedConsent('');
     setResult(null);
     setApproval(null);
@@ -244,6 +270,67 @@ export function ProjectContentExportDialog({
               Export editable Markdown in a new folder. Use Back up or restore to keep full project
               history.
             </p>
+            {folder.trim() && (
+              <div className="import-export-card">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={job.busy}
+                  onClick={() => inspectExports()}
+                >
+                  Review interrupted exports
+                </button>
+                {abandoned?.parent === folder.trim() &&
+                  (!abandoned.rows.length ? (
+                    <p>No inactive registered copies found here.</p>
+                  ) : (
+                    abandoned.rows.map((row) => (
+                      <div key={row.path}>
+                        <strong>{row.path}</strong>
+                        {row.token ? (
+                          <>
+                            <p>
+                              {row.files} temporary files · {row.bytes.toLocaleString()} bytes. May
+                              contain private text.
+                            </p>
+                            {confirm === row.token ? (
+                              <>
+                                <p>
+                                  Permanently delete these temporary files? This cannot be undone.
+                                </p>
+                                <button
+                                  type="button"
+                                  className="btn-ghost"
+                                  onClick={() => setConfirm(null)}
+                                >
+                                  Keep files
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-primary"
+                                  onClick={() => inspectExports(row.token)}
+                                >
+                                  Delete temporary files
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                onClick={() => setConfirm(row.token)}
+                              >
+                                Review removal
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <p>Contents or identity could not be verified. Inspect manually.</p>
+                        )}
+                      </div>
+                    ))
+                  ))}
+              </div>
+            )}
             <div className="exchange-line">
               <label className="import-export-field">
                 <span>Export folder</span>

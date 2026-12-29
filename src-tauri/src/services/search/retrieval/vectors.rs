@@ -21,7 +21,12 @@ pub(super) static REVISION: LazyLock<Sha256> = LazyLock::new(|| {
 
 /// A field namespace is ephemeral. Only the final passage digest enters the cache.
 pub(super) fn namespace(source: &RankedSource) -> Option<Sha256> {
-    let path = source.saved_root.as_ref()?.as_os_str().as_encoded_bytes();
+    namespace_at(source, source.saved_root.as_ref()?)
+}
+
+/// The root identifies an existing saved cache. Only canonical sources may insert.
+fn namespace_at(source: &RankedSource, root: &std::path::Path) -> Option<Sha256> {
+    let path = root.as_os_str().as_encoded_bytes();
     let owner = serde_json::to_vec(&(&source.source, &source.field)).ok()?;
     Some(
         REVISION
@@ -75,8 +80,32 @@ fn admit(visited: usize) -> bool {
     visited <= CAPACITY
 }
 
+/// A verified owner may borrow an exact previously saved passage. The key covers
+/// all encoder input bytes including any preceding sentence. Never store a miss.
+pub(super) fn draft_namespace(
+    source: &RankedSource,
+    root: Option<&std::path::Path>,
+) -> Option<Sha256> {
+    if source.saved_root.is_some() || source.source.kind != "manuscript" || source.field != "body" {
+        return None;
+    }
+    namespace_at(source, root?)
+}
+
+/// Return only model-compatible vectors. All navigation data comes from the current request.
+pub(super) fn lookup(hash: &Sha256, text: &str, width: usize) -> Option<Arc<[f32]>> {
+    let key = Key::from(hash.clone().chain_update(text.as_bytes()).finalize());
+    STORE
+        .lock()
+        .ok()?
+        .rows
+        .get(&key)
+        .cloned()
+        .filter(|v| v.is_empty() || (v.len() == width && v.iter().all(|n| n.is_finite())))
+}
+
 /// Encode outside the lock. Empty vectors are valid for unrecognized passages.
-/// Private overlays bypass even the lookup, including when equal to saved content.
+/// With no namespace, encoding a miss is strictly transient.
 pub(super) fn embedding(
     namespace: Option<&Sha256>,
     text: &str,
@@ -97,6 +126,9 @@ pub(super) fn embedding(
         }
     }
     let vector: Arc<[f32]> = encode(text).into();
+    if key.is_none() {
+        coverage.draft_encoded += 1;
+    }
     check()?;
     if let Some(key) = key {
         coverage.reindexed += 1;

@@ -134,6 +134,12 @@ pub(in crate::services::search) fn semantic_page(
     } else {
         need
     };
+    // Unsaved rows must not acquire a ranked cache key, even if every vector is a hit.
+    let root = if request.verify_open_chapters && sources.iter().any(|s| s.saved_root.is_none()) {
+        std::path::Path::new(&request.project_path).canonicalize().ok()
+    } else {
+        None
+    };
     let (rows, total) = semantic_candidates(
         sources,
         &intent,
@@ -143,6 +149,7 @@ pub(in crate::services::search) fn semantic_page(
         check,
         coverage,
         keep,
+        root.as_deref(),
     )?;
     let rows = Arc::new(rows);
     check()?;

@@ -89,3 +89,39 @@ it('forgets deferred events when their generation, mode, or owner changes', () =
   vi.advanceTimersByTime(1000);
   expect(save).toHaveBeenCalledExactlyOnceWith('edited', 2);
 });
+
+/** A delayed disk must not accumulate a chain of retained manuscript snapshots. */
+it('coalesces slow writes, flushes manual drafts on blur and never saves them', async () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  const slow = { promise, resolve };
+  const protect = vi.fn().mockReturnValueOnce(slow.promise),
+    save = vi.fn();
+  const timers = createAutosaveTimers(protect, save);
+  for (let i = 1; i <= 12; i++) {
+    timers.sync('a', i, 'manual');
+    vi.advanceTimersByTime(250);
+  }
+  expect(protect.mock.calls).toEqual([['a', 4]]);
+  slow.resolve();
+  await slow.promise;
+  expect(protect.mock.calls).toEqual([
+    ['a', 4],
+    ['a', 12],
+  ]);
+  timers.sync('a', 13, 'manual');
+  timers.blur('a');
+  vi.runAllTimers();
+  expect(protect).toHaveBeenCalledTimes(3);
+  expect(save).not.toHaveBeenCalled();
+});
+it('limits continuous large draft writes to a two-second deadline', () => {
+  const { timers, protect } = fixture();
+  for (let i = 1; i <= 8; i++) {
+    timers.sync('a', i, 'off', 990019);
+    vi.advanceTimersByTime(250);
+  }
+  expect(protect.mock.calls).toEqual([['a', 8]]);
+});

@@ -40,7 +40,7 @@ pub(super) fn require_space(needed: u64, free: Option<u64>) -> Result<(), String
 
 /// Compare physical identity as well as the resolved path. The last folder name and its
 /// index can survive a copy to a different drive or be recreated by an unrelated writer.
-pub(super) fn directory_id(path: &Path) -> Result<String, String> {
+pub(crate) fn directory_id(path: &Path) -> Result<String, String> {
     let meta = regular_metadata(path)?;
     if !meta.is_dir() || path.canonicalize().map_err(|_| REDIRECT)? != path {
         return Err(REDIRECT.into());

@@ -58,3 +58,5 @@ When reporting issues:
 - If the exact text is not present once, omit suggested_edit and use suggested_action to describe the correction instead.
 - When the issue is too large for a safe local diff, use suggested_action to recommend deleting or rebuilding the chapter or story instead of inventing a brittle patch.
 - If no correction is clear, omit suggested_action rather than inventing one.
+
+Check event dates, flashbacks, ownership and changes of state before reporting a conflict. If both statements can be true, omit the finding. Never invent a date or attribute to reconcile accounts. If neither account has priority, quote both and leave suggested_edit out.

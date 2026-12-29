@@ -161,6 +161,7 @@ pub fn run() {
             cmd::import_export::publish_manuscript,
             cmd::import_export::review_editable_export,
             cmd::import_export::apply_editable_export,
+            cmd::import_export::interrupted_exports,
             cmd::import_export::review_content_import,
             cmd::import_export::apply_content_import,
             cmd::import_export::cancel_publishing_job,

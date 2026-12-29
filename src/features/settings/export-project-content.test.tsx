@@ -233,3 +233,31 @@ it('handles Escape and restores the invoking control when the dialog closes', as
   expect(button).toHaveFocus();
   button.remove();
 });
+
+/** Never authorize removal from a folder name, or carry confirmation across destinations. */
+it('requires a reviewed receipt and separate confirmation for interrupted exports', async () => {
+  const rows = [
+    { path: '/out/temporary', bytes: 34, files: 2, token: 'checked' },
+    { path: '/out/unknown', bytes: 0, files: 0, token: null },
+  ];
+  run.mockResolvedValueOnce(rows).mockResolvedValueOnce(rows).mockResolvedValueOnce([]);
+  render(<ProjectContentExportDialog {...props} />);
+  destination();
+  const inspect = async () => {
+    fireEvent.click(screen.getByText('Review interrupted exports'));
+    fireEvent.click(await screen.findByText('Review removal'));
+  };
+  await inspect();
+  expect(screen.getByText(/Inspect manually/)).toBeVisible();
+  expect(run).toHaveBeenCalledOnce();
+  fireEvent.change(screen.getByLabelText('Export folder'), { target: { value: '/another' } });
+  expect(screen.queryByText('Delete temporary files')).toBeNull();
+  destination();
+  await inspect();
+  fireEvent.click(screen.getByText('Delete temporary files'));
+  await screen.findByText(/No inactive registered copies/);
+  expect(run.mock.calls[2].slice(0, 2)).toEqual([
+    'interrupted_exports',
+    { parent: '/out', remove: 'checked' },
+  ]);
+});

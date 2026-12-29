@@ -12,6 +12,7 @@ pub(super) fn validate(req: &Request) -> Result<(), String> {
     }
     match req.split.as_str() {
         "file" | "numbered" => Ok(()),
+        "bounded" if req.import_as == "manuscript" => Ok(()),
         "heading" if (1..=6).contains(&req.level) => Ok(()),
         "custom"
             if !req.delimiter.trim().is_empty()
@@ -77,6 +78,10 @@ pub(super) fn parts<'a>(
     word_headings: Option<&std::collections::HashSet<usize>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<(String, &'a str)>, String> {
+    if req.split == "bounded" {
+        warnings.push("Size-based parts preserve text and headings. Check chapter boundaries and Markdown formatting before import.".into());
+        return Ok(bounded(source, base, super::discovery::MAX_FILE));
+    }
     if req.split == "file" {
         if markdown && word_headings.is_none_or(|marks| marks.contains(&0)) {
             let first = source.split(['\r', '\n']).next().unwrap_or("");
@@ -129,4 +134,42 @@ pub(super) fn parts<'a>(
         }
     }
     Ok(out)
+}
+
+/// Prefer paragraph or line boundaries near the cap. Even unbroken paragraphs
+/// preserve every scalar and CRLF pair, without consuming headings as metadata.
+fn bounded<'a>(mut text: &'a str, base: &str, limit: usize) -> Vec<(String, &'a str)> {
+    let mut parts = Vec::new();
+    while !text.is_empty() {
+        let mut end = text.len().min(limit);
+        if end < text.len() {
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if text[..end].ends_with('\r') && text[end..].starts_with('\n') {
+                end -= 1;
+            }
+            let prefix = &text[..end];
+            for separator in ["\r\n\r\n", "\n\n", "\n"] {
+                if let Some(at) = prefix.rfind(separator).filter(|at| *at >= limit * 3 / 4) {
+                    end = at + separator.len();
+                    break;
+                }
+            }
+        }
+        parts.push((format!("{base} · Part {}", parts.len() + 1), &text[..end]));
+        text = &text[end..];
+    }
+    parts
+}
+
+/// Chunks must concatenate exactly, even when the boundary is inside a surrogate or newline.
+#[test]
+fn bounded_parts_preserve_text() {
+    let input = "# title\r\n012345🌊text\r\nend  ";
+    for limit in 5..22 {
+        let parts = bounded(input, "Story", limit);
+        assert!(parts.iter().all(|(_, s)| s.len() <= limit && !s.ends_with('\r')));
+        assert_eq!(parts.into_iter().map(|(_, s)| s).collect::<String>(), input);
+    }
 }

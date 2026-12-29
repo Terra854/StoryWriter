@@ -1,6 +1,8 @@
 //! Reviewed, lossless exchange of selected Markdown bodies and their portable inventory.
 //! Publishing a new directory keeps unrelated files and old world notes out of a new copy.
 use super::Job;
+/// Device-local interrupted export review.
+pub mod interrupted;
 mod parts;
 use crate::{
     models::{
@@ -549,10 +551,19 @@ fn publish(
     snapshot: Snapshot,
     workspace: ProjectWorkspace,
     job: &Job,
+    registry: Option<&Path>,
 ) -> Result<ExportProjectContentResponse, String> {
     let Snapshot { mut review, bodies, destination } = snapshot;
     let groups = parts::plan(&mut review, &bodies, job)?;
+    let mut receipt = None;
     backup::publish(&destination, |stage| {
+        if let Some(base) = registry {
+            receipt = Some(interrupted::track(
+                base,
+                stage,
+                parts::fingerprints(&review.files, &bodies, &groups, job)?,
+            )?);
+        }
         #[cfg(windows)]
         hide_stage(stage, true)?;
         parts::write(stage, &review.files, &bodies, &groups, job)?;
@@ -566,6 +577,7 @@ fn publish(
         hide_stage(stage, false)?;
         job.check()
     })?;
+    drop(receipt);
     let exported_files = review
         .files
         .into_iter()
@@ -597,6 +609,15 @@ fn publish(
 
 /// Confirm the exact reviewed material. A stale token cannot even create a staging directory.
 pub fn apply(request: ApplyRequest, job: &Job) -> Result<ExportProjectContentResponse, String> {
+    apply_tracked(request, job, None)
+}
+
+/// A desktop operation supplies its device-local recovery folder.
+pub(crate) fn apply_tracked(
+    request: ApplyRequest,
+    job: &Job,
+    registry: Option<&Path>,
+) -> Result<ExportProjectContentResponse, String> {
     let selection = &request.selection;
     let snapshot = capture(selection, job, true)?;
     if snapshot.review.token != request.token {
@@ -606,7 +627,7 @@ pub fn apply(request: ApplyRequest, job: &Job) -> Result<ExportProjectContentRes
     if workspace.project_id != selection.project_id {
         return Err(STALE.into());
     }
-    publish(selection, snapshot, workspace, job)
+    publish(selection, snapshot, workspace, job, registry)
 }
 
 /// Existing non-UI callers use empty filters for all items within an enabled class.
@@ -711,7 +732,7 @@ pub fn legacy(
         world_entry_ids,
     };
     let snapshot = capture(&selection, &job, true)?;
-    publish(&selection, snapshot, workspace, &job)
+    publish(&selection, snapshot, workspace, &job, None)
 }
 
 #[cfg(test)]

@@ -170,6 +170,16 @@ fn semantic_pages_reuse_only_saved_bytes_and_rebuild_coordinates() {
     let changed = search(&request);
     assert_eq!((changed.coverage.reused, changed.coverage.reindexed), (0, 0));
     assert_eq!(changed.results[0].anchor, *anchor);
+    assert_eq!(changed.coverage.draft_reused, 4);
+    // An unsaved phrase is recomputed on every page, but its unchanged neighbors are not.
+    request.loaded_documents[0].content = disk.replace("red", "new");
+    for _ in 0..2 {
+        let result = search(&request);
+        assert_eq!((result.coverage.draft_reused, result.coverage.draft_encoded), (3, 2));
+        assert!(calls.borrow().iter().any(|s| s == "A new car."));
+        assert!(!calls.borrow().iter().any(|s| s == "A big truck."));
+    }
+    request.loaded_documents[0].content = disk.clone();
     fs::write(&body, &disk).unwrap();
     request.loaded_documents[0].title.push('!');
     assert_eq!(search(&request).coverage.reused, 0);
@@ -543,8 +553,12 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
         .all(|result| result.status == "current"));
     for term in ["moonstone", "Goldrush"] {
         let mut search = query(&project.path, term);
-        search.temporal =
-            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(5), cutoff_order: None, viewpoint_id: None });
+        search.temporal = Some(ScenePolicy {
+            mode: "scene".into(),
+            cutoff: Some(5),
+            cutoff_order: None,
+            viewpoint_id: None,
+        });
         assert_eq!(search_story_memory(search).unwrap().total, 0);
     }
     // Strict searches must exclude every unverified field, even when that field was
@@ -552,8 +566,12 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
     let strict = |term: &str| {
         let mut request = query(&project.path, term);
         request.strict_scene = true;
-        request.temporal =
-            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(19), cutoff_order: None, viewpoint_id: None });
+        request.temporal = Some(ScenePolicy {
+            mode: "scene".into(),
+            cutoff: Some(19),
+            cutoff_order: None,
+            viewpoint_id: None,
+        });
         search_story_memory(request).unwrap()
     };
     for term in ["Tidemark", "HiddenNote", "secretSummary", "Bay", "Chapter"] {
@@ -587,8 +605,12 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
     {
         let mut search = query(&project.path, "moonstone");
         search.filters.content_types = vec!["world_fact".into()];
-        search.temporal =
-            Some(ScenePolicy { mode: "scene".into(), cutoff: Some(year), cutoff_order: None, viewpoint_id: viewpoint });
+        search.temporal = Some(ScenePolicy {
+            mode: "scene".into(),
+            cutoff: Some(year),
+            cutoff_order: None,
+            viewpoint_id: viewpoint,
+        });
         assert_eq!(search_story_memory(search.clone()).unwrap().total, expected);
         search.semantic = true;
         search.query = "jewel".into();

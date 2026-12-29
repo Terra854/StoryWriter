@@ -732,7 +732,14 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
       await page.keyboard.press(position === 'end' ? 'Control+End' : 'Control+Home');
       if (position === 'end' && variant !== 'single-line')
         await expect(editor).not.toContainText('winter ferry');
-      const count = position ? 30 : 100;
+      // A sustained sample spans multiple protection deadlines without slowing normal runs.
+      const requested = Number(process.env.STORYWRITER_EDITOR_KEYS);
+      const count =
+        Number.isInteger(requested) && requested > 0 && requested <= 1000
+          ? requested
+          : position
+            ? 30
+            : 100;
       // Measure the response and the second frame separately. Delayed frames alone cannot
       // distinguish expensive input handlers from a stalled compositor or a throttled browser.
       type Timing = { start: number; first: number; total: number };
@@ -782,6 +789,9 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
       const worst = timings.reduce((a, b) => (a.total > b.total ? a : b));
       // Track full-run outliers, including stalls outside the worst individual keystroke.
       const checkpoints = await page.evaluate(() => (window as Probe).checkpointStarts);
+      const withCheckpoint = timings.filter((t) =>
+        checkpoints.some((at) => at >= t.start && at <= t.start + t.total),
+      );
       const tasks = await page.evaluate(() => (window as Probe).stalls);
       const overlapping = tasks.filter(
         (t) => t.start < worst.start + worst.total && t.start + t.duration > worst.start,
@@ -812,6 +822,9 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
           firstFrameP95: firstFrames[Math.ceil(samples.length * 0.95) - 1],
           frameGapP95: frameGaps[Math.ceil(samples.length * 0.95) - 1],
           checkpointStarts: checkpoints.length,
+          samplesDuringCheckpointStart: withCheckpoint.length,
+          maxDuringCheckpointStart: Math.max(0, ...withCheckpoint.map((t) => t.total)),
+          worstIncludesCheckpointStart: withCheckpoint.includes(worst),
           inputDelaysOver100ms: timings.filter((t) => t.first > 100).length,
           frameGapsOver100ms: timings.filter((t) => t.total - t.first > 100).length,
           longTasks: tasks.length,

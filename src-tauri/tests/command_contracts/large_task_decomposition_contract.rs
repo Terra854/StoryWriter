@@ -493,6 +493,43 @@ fn ignore(
     .unwrap()
 }
 
+/// The same quotations must be judged by event time on both audit routes.
+#[test]
+fn chronological_review_keeps_both_locations_and_protects_later_violations() {
+    let (_temp, root) = duplicate_owners();
+    let boundary = "In 1930 Jo sold her only violin and never played it again.";
+    for (event, severity) in [
+        ("Jo remembered the winter of 1920 when she played.", "Info"),
+        ("In 1940 Jo played the same violin.", "High"),
+    ] {
+        project_lifecycle::save_document(
+            &root,
+            "story-main",
+            "chapter-1",
+            &format!("# First\n\n{boundary} {event}\n\n# Second\n\nThe tide fell."),
+        )
+        .unwrap();
+        let action = json!({"action_type":"create_continuity_issue","message":"Check the violin.",
+            "current_fact":"never played it again","severity":"High",
+            "evidence":[{"quote":boundary},{"quote":event}],
+            "suggested_edit":{"original_text":boundary,"replacement_text":"Jo borrowed a violin."}});
+        for sections in [false, true] {
+            let mut replies = vec![reply(json!([action]), json!([]))];
+            if sections {
+                replies.push(reply(json!([]), json!([])));
+            }
+            let result = review_with(&root, "story-main", sections, replies).0;
+            assert_eq!(result.issues.len(), 1);
+            let issue = &result.issues[0];
+            assert_eq!(issue.evidence.len(), 2);
+            assert_eq!(issue.severity, severity);
+            if severity == "Info" {
+                assert!(issue.suggested_edit.is_none() && issue.message.contains("1920"));
+            }
+        }
+    }
+}
+
 /// A project-wide legacy row cannot be guessed into one of two current owners.
 #[test]
 fn same_chapter_decisions_are_qualified_and_route_independent() {

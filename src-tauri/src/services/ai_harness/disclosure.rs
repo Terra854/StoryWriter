@@ -46,9 +46,9 @@ pub struct Scope {
     /// A mixed or undated active document requires its own full-document decision.
     #[serde(default)]
     pub allow_full_target: bool,
-    /// Selection edits default to the enclosing scene even when chapter access is broader.
+    /// An omitted choice must not expand a strict selection to undated prose.
     #[serde(default)]
-    pub selection_context: SelectionMode,
+    pub selection_context: Option<SelectionMode>,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]

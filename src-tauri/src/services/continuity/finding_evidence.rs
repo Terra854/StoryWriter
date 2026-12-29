@@ -423,6 +423,7 @@ pub(super) fn bind(
     {
         issue.suggested_edit = None;
     }
+    super::chronology::review(issue);
 }
 
 /// Resolve only labels reproduced from a verified quote. Never split a model ID

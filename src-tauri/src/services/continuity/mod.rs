@@ -6,6 +6,7 @@ pub mod continuity_issue_state;
 /// Groups inline warnings backend code under the Mod module.
 pub mod inline_warnings;
 mod finding_evidence;
+mod chronology;
 mod record_disputes;
 mod section_evidence;
 

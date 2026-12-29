@@ -294,6 +294,7 @@ export function useDraftProtection(
       <DraftReviewDialog
         key={review.draft.token ?? review.draft.id}
         review={review}
+        projectPath={project.path}
         canRestore={
           !owner.dirty && !owner.saving && owner.diskVersion === review.saved?.diskVersion
         }
@@ -413,6 +414,12 @@ export function useDraftProtection(
       new Date(last).toLocaleTimeString() +
       '. Click to refresh or review.'
     : 'Private recovery on this device. Click to refresh or review.';
+  // Calculate age on inspection without ticking the whole editor on every second.
+  function inspectCheckpoint(event: { currentTarget: HTMLButtonElement }) {
+    if (!last || failed || unreadable) return;
+    const seconds = Math.max(0, Math.floor((Date.now() - last) / 1000));
+    event.currentTarget.title = `Last private checkpoint acknowledged ${seconds}s ago. ${checkpointInfo}`;
+  }
   const status = message ? (
     <button
       type="button"
@@ -421,6 +428,8 @@ export function useDraftProtection(
         'draft-state' + (failed || unreadable || saveFailed || pending ? ' attention' : '')
       }
       title={failed || unreadable || checkpointInfo}
+      onMouseEnter={inspectCheckpoint}
+      onFocus={inspectCheckpoint}
       onClick={() => {
         if (selected && failed) void persist(selected, selected.dirty ? 'write' : 'clear');
         else if (selected && unreadable) {

@@ -416,6 +416,12 @@ export function AiOperationReview({
             {preview.selection && (
               <section className="model-profile-form-section">
                 <h3>Selection and surrounding text</h3>
+                {scope.strict_scene && scope.temporal.mode === 'scene' && (
+                  <p>
+                    The cutoff checks supporting sources. Even the current scene can reveal later
+                    events. Selection only leaves out surrounding prose.
+                  </p>
+                )}
                 <label className="field">
                   Surrounding text
                   <select

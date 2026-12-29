@@ -46,4 +46,4 @@ Finding rules:
 - If the correction is broad or uncertain, omit suggested_edit and explain the correction in suggested_action.
 - Do not emit duplicate issues for the same contradiction in the same passage.
 
-Check event dates, flashbacks, ownership and changes of state before reporting a conflict. If both statements can be true, omit the finding. Never invent a date or attribute to reconcile accounts. If neither account has priority, quote both and leave suggested_edit out.
+Before proposing any contradiction, order the cited EVENTS by story time, including memories and reported speech. A restriction such as “never again” starts at the event that sets it. Earlier actions are compatible in either narrative order. A later violation still counts. An explicit transfer changes ownership. A mistaken belief is not an objective fact. For simultaneous incompatible properties, cite both passages. If timing is unclear, ask a neutral timeline question at Info severity without an edit. If both statements can be true, omit the finding. Never invent a date or attribute to reconcile accounts. If neither account has priority, quote both and leave suggested_edit out.

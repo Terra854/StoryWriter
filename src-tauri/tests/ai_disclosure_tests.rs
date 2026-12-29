@@ -175,7 +175,9 @@ async fn explicit_profile_stays_pinned_and_no_follow_up_can_widen_scope() {
     );
     qualified_disclosure_checks(std::path::Path::new(&project.path)).await;
     scene_disclosure_checks(std::path::Path::new(&project.path)).await;
-    scene_scope_contract::check().await;
+    // The provider capture exercises multiple complete asynchronous workflows.
+    // Keep its state off the parent test's limited Windows thread stack.
+    Box::pin(scene_scope_contract::check()).await;
     continuity_scope_contract::check().await;
     if let Some(path) = previous {
         std::env::set_var("STORYWRITER_APP_DATA_DIR", path)

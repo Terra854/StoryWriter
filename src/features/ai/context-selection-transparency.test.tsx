@@ -742,15 +742,18 @@ it('shows the exact selection excerpt and requires a new preview to expand it', 
     if (command !== 'prepare_ai_operation') return response;
     const { scope } = args?.request as { scope: AiScope };
     const expanded = scope.selection_context === 'nearby';
+    const limited = scope.selection_context === 'selection';
     return {
       ...(response as object),
       evidence: [],
       blockers: [],
       selection: {
         selected: 'Needle',
-        excerpt: '🌊 [selected text] starts here.' + (expanded ? '\r\n***\r\nLater secret.' : ''),
-        before_bytes: 5,
-        after_bytes: expanded ? 33 : 13,
+        excerpt: limited
+          ? '[selected text]'
+          : '🌊 [selected text] starts here.' + (expanded ? '\r\n***\r\nLater secret.' : ''),
+        before_bytes: limited ? 0 : 5,
+        after_bytes: limited ? 0 : expanded ? 33 : 13,
         needs_choice: false,
       },
     };
@@ -774,6 +777,12 @@ it('shows the exact selection excerpt and requires a new preview to expand it', 
   });
   const first = session.snapshot()!;
   expect(first.scope.strict_scene).toBe(true);
+  expect(first.scope.selection_context).toBe('selection');
+  expect(screen.getByText(/Even the current scene/)).toBeVisible();
+  expect(screen.queryByText(/starts here/)).toBeNull();
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText('Surrounding text'), { target: { value: 'scene' } });
+  });
   expect(screen.getByText('Needle')).toBeVisible();
   expect(screen.getByText(/5 bytes before/)).toBeVisible();
   expect(screen.getByText('🌊 [selected text] starts here.')).toBeVisible();
@@ -783,6 +792,12 @@ it('shows the exact selection excerpt and requires a new preview to expand it', 
   });
   expect(session.snapshot()?.id).not.toBe(first.id);
   expect(screen.getByText(/Later secret/).textContent).toContain('\r\n***\r\nLater secret.');
+  fireEvent.change(screen.getByLabelText('Scene year'), { target: { value: '4' } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Apply scene' }));
+  });
+  expect(session.snapshot()?.scope.selection_context).toBe('selection');
+  expect(screen.queryByText(/Later secret/)).toBeNull();
   expect(bridge.mock.calls.some(([command]) => command === 'rewrite_selection')).toBe(false);
   await act(async () => {
     fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });

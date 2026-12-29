@@ -106,6 +106,10 @@ pub(crate) fn read_workspace_with_check(
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<ProjectWorkspace, String> {
     check()?;
+    // Opt-in phase measurements contain no paths, titles or manuscript content.
+    let timing = std::env::var_os("STORYWRITER_TRACE_OPEN")
+        .filter(|v| v == "1")
+        .map(|_| std::time::Instant::now());
     let manifest = read_manifest(root)?;
     let mut stories = Vec::new();
     let mut documents = Vec::new();
@@ -145,9 +149,11 @@ pub(crate) fn read_workspace_with_check(
             }
         }
     }
+    let stories_done = timing.map(|t| t.elapsed());
     let world_categories = read_world_categories(root)?;
     let world_entries =
         crate::services::world_store::create_world_entries::read_entries_with_check(root, check)?;
+    let world_done = timing.map(|t| t.elapsed());
     // Projecting links is read-only. Never rewrite author files during a refresh.
     for document in documents.iter_mut().filter(|doc| !doc.entity_links.is_empty()) {
         check()?;
@@ -182,6 +188,14 @@ pub(crate) fn read_workspace_with_check(
         ),
     };
     let open_tabs = workspace_open_tabs(&workspace_state);
+    if let (Some(start), Some(stories), Some(world)) = (timing, stories_done, world_done) {
+        eprintln!(
+            "workspace stories_ms={} world_ms={} links_and_session_ms={}",
+            stories.as_millis(),
+            (world - stories).as_millis(),
+            (start.elapsed() - world).as_millis()
+        );
+    }
     let active_tab_id = workspace_state
         .active_tab_id
         .filter(|active_tab_id| open_tabs.iter().any(|tab| tab.id == *active_tab_id));

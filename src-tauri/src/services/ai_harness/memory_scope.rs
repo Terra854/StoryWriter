@@ -547,8 +547,18 @@ pub(super) fn freeze(
         };
         if is_target {
             if input["selection"].is_object() {
-                let selection =
-                    selection_context(text, &input["selection"], window, scope.selection_context)?;
+                let selection = selection_context(
+                    text,
+                    &input["selection"],
+                    window,
+                    scope.selection_context.unwrap_or_else(|| {
+                        if strict.is_some() {
+                            super::scene_scope::SelectionMode::Selection
+                        } else {
+                            super::scene_scope::SelectionMode::Scene
+                        }
+                    }),
+                )?;
                 if selection.needs_choice {
                     result.blockers.push("The selection crosses a scene boundary or falls outside a scene. Choose how much surrounding text to include.".into());
                 }

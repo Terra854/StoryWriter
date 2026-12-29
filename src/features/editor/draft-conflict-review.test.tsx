@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { useAppStore } from '../../store';
 import { createOpenDocumentTab } from './multiple-document-tabs.store';
 import { useDraftProtection } from './use-draft-protection';
+import { DraftReviewDialog } from './draft-review';
 import { recoveryAncestor, previewConflictMerge } from './conflict-merge';
 
 const bridge = vi.hoisted(() => ({
@@ -20,6 +21,21 @@ afterEach(() => {
   cleanup();
   vi.resetAllMocks();
   useAppStore.getState().setProject(null);
+});
+
+/** A moved folder and a clone may share an ID but cannot share retry authority. */
+it('distinguishes the original checkpoint folder from the open project during comparison', () => {
+  const saved = { id: 'story:one', title: 'Start', content: 'On disk', diskVersion: 'v1' };
+  const review = { saved, draft: { ...saved, content: 'Recovered', origin: '/original' } };
+  const props = { review, canRestore: true, onChoice: vi.fn() };
+  const { rerender } = render(<DraftReviewDialog {...props} projectPath="/moved" />);
+  expect(screen.getByRole('note')).toHaveTextContent('/moved');
+  expect(screen.getByRole('note')).toHaveTextContent('Save All reports');
+  expect(screen.getByDisplayValue('On disk')).toHaveAttribute('readonly');
+  expect(screen.getByDisplayValue('Recovered')).toHaveAttribute('readonly');
+  rerender(<DraftReviewDialog {...props} projectPath="/original" />);
+  expect(screen.queryByRole('note')).toBeNull();
+  expect(props.onChoice).not.toHaveBeenCalled();
 });
 
 /** A second crash after recovery must keep the original ancestor paired with its version.

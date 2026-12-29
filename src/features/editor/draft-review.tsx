@@ -19,10 +19,12 @@ export interface DraftReview {
 /** The parent checks generation and identity again before applying a reviewed choice. */
 export function DraftReviewDialog({
   review,
+  projectPath,
   canRestore,
   onChoice,
 }: {
   review: DraftReview;
+  projectPath?: string;
   canRestore: boolean;
   onChoice: (
     action: 'restore' | 'discard' | 'defer' | 'reload' | 'merge',
@@ -86,6 +88,14 @@ export function DraftReviewDialog({
             ? 'Private copy from ' + draft.origin
             : 'Older copy with unverified project identity. Check the contents carefully.'}{' '}
           {draft.recordedAt}
+        </p>
+      )}
+      {!conflict && draft.origin && projectPath && draft.origin !== projectPath && (
+        <p role="note">
+          This draft came from a different folder. You are comparing it with {projectPath}. A moved
+          project and a separate copy can share an identity. Save All reports stay with the original
+          folder. Compare the text below before restoring, or save a separate copy if you are
+          unsure.
         </p>
       )}
       <div className="draft-columns">

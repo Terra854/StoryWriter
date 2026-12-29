@@ -145,10 +145,17 @@ pub(super) async fn check() {
     plan(root, "chapter-1", 0, 5, &entry.id);
     plan(root, "chapter-1", 1, 25, &entry.id);
     let policy = json!({"mode":"scene","cutoff":5,"viewpoint_id":entry.id});
-    let active = json!({"mode":"active","strict_scene":true,"temporal":policy});
+    let mut active = json!({"mode":"active","strict_scene":true,"temporal":policy});
     let edit = json!({"project_path":root,"story_id":"story-main","document_id":"chapter-1","workflow":"rewrite",
         "selection":{"start":3,"end":9,"text":"Needle"},"loaded_document":{"story_id":"story-main","document_id":"chapter-1",
             "title":"One","content":body.replace("begins","starts"),"word_count":6,"scene_count":2}});
+    // A date on the scene cannot certify every sentence inside it.
+    let (limited, ticket) = preview("rewrite", &edit, &active);
+    assert_eq!(limited["selection"]["excerpt"], "[selected text]");
+    let (wire, _) =
+        capture(authorize("scene", "rewrite", edit.clone(), Some(ticket)).unwrap(), None).await;
+    assert!(!wire[0].contains("starts here") && !wire[0].contains("ADJACENT_SECRET"));
+    active["selection_context"] = json!("scene");
     let (v, t) = preview("rewrite", &edit, &active);
     assert_eq!(v["blockers"], json!([]));
     assert_eq!(v["selection"]["excerpt"], "🌊 [selected text] starts here.");

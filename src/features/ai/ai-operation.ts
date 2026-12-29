@@ -435,6 +435,14 @@ export class AiOperationSession {
   /** Late planning replies cannot replace a renewed preview or a different tab's approval. */
   private async prepare(task: Pending, scope: AiScope) {
     const id = task.id;
+    // Strict dates apply to supporting records, not every sentence in a selection's scene.
+    if (task.input.selection && !scope.selection_context) {
+      scope = {
+        ...scope,
+        selection_context:
+          scope.strict_scene && scope.temporal.mode === 'scene' ? 'selection' : 'scene',
+      };
+    }
     // Never mutate a previously reviewed payload. A scope change creates a new local snapshot.
     task.input = {
       ...task.input,
@@ -493,10 +501,12 @@ export class AiOperationSession {
     void invokeCommand('cancel_ai_operation', { operationId: id }).catch(() => {});
     task.id = window.crypto.randomUUID();
     // A decision to include an uncertain chapter belongs to the reviewed time and viewpoint.
-    const changed = JSON.stringify(scope.temporal) !== JSON.stringify(this.review.scope.temporal);
+    const changed =
+      JSON.stringify(scope.temporal) !== JSON.stringify(this.review.scope.temporal) ||
+      scope.strict_scene !== this.review.scope.strict_scene;
     void this.prepare(task, {
       ...scope,
-      ...(changed ? { allow_full_target: false, selection_context: 'scene' as const } : {}),
+      ...(changed ? { allow_full_target: false, selection_context: undefined } : {}),
       revision: scope.revision + 1,
     });
   }

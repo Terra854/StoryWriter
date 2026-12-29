@@ -19,6 +19,9 @@ pub struct EditorDraft {
     /// A verified ancestor allows conflict review after restart. Older drafts have none.
     pub saved_title: Option<String>,
     pub saved_content: Option<String>,
+    /// Private-file optimization only. The editor always receives the full ancestor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_patch: Option<AncestorPatch>,
     pub baseline_version: Option<String>,
     pub metadata_version: Option<String>,
     pub facts_version: Option<String>,
@@ -38,6 +41,80 @@ pub struct EditorDraft {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<EditorDraft>,
+}
+
+/// A single self-contained splice relative to this record's full, readable draft.
+/// No earlier checkpoint or project file is needed after a move or crash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AncestorPatch {
+    prefix: usize,
+    suffix: usize,
+    middle: String,
+    version: String,
+}
+
+impl EditorDraft {
+    /// Compare whole blocks first so a routine keystroke near the end does not
+    /// require a per-character scan of the entire chapter in debug builds.
+    fn compact(&mut self) {
+        let Some(saved) = self.saved_content.as_deref().filter(|s| s.len() >= 65536) else {
+            return;
+        };
+        let n = saved.len().min(self.content.len());
+        let mut prefix = 0;
+        let mut suffix = 0;
+        let a = saved.as_bytes();
+        let b = self.content.as_bytes();
+        while prefix + 4096 <= n && a[prefix..prefix + 4096] == b[prefix..prefix + 4096] {
+            prefix += 4096;
+        }
+        while prefix + suffix + 4096 <= n
+            && a[a.len() - suffix - 4096..a.len() - suffix]
+                == b[b.len() - suffix - 4096..b.len() - suffix]
+        {
+            suffix += 4096;
+        }
+        while !saved.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+        while !saved.is_char_boundary(saved.len() - suffix) {
+            suffix -= 1;
+        }
+        if prefix + suffix < saved.len() / 2 {
+            return;
+        }
+        self.saved_patch = Some(AncestorPatch {
+            prefix,
+            suffix,
+            middle: saved[prefix..saved.len() - suffix].to_owned(),
+            version: disk_version(&[Some(saved)]),
+        });
+        self.saved_content = None;
+    }
+
+    /// Reject invalid offsets or a mismatched ancestor before merge or replacement.
+    fn decode(raw: &str) -> Result<Self, String> {
+        let mut draft: Self =
+            serde_json::from_str(raw).map_err(|_| "Damaged editor recovery data.")?;
+        if let Some(patch) = draft.saved_patch.take() {
+            let invalid = "Damaged recovery ancestor.";
+            let end = draft.content.len().checked_sub(patch.suffix).ok_or(invalid)?;
+            if draft.saved_content.is_some() || patch.prefix > end {
+                return Err(invalid.into());
+            }
+            let saved = [
+                draft.content.get(..patch.prefix).ok_or(invalid)?,
+                &patch.middle,
+                draft.content.get(end..).ok_or(invalid)?,
+            ]
+            .concat();
+            if disk_version(&[Some(&saved)]) != patch.version {
+                return Err(invalid.into());
+            }
+            draft.saved_content = Some(saved);
+        }
+        Ok(draft)
+    }
 }
 
 /// Prefer per-user storage, avoiding shared temporary directories for unpublished work.
@@ -128,7 +205,7 @@ fn recover_in(
                     continue;
                 }
             };
-            let Ok(mut record) = serde_json::from_str::<EditorDraft>(&raw) else {
+            let Ok(mut record) = EditorDraft::decode(&raw) else {
                 damaged = true;
                 continue;
             };
@@ -168,8 +245,7 @@ fn recover_in(
         return Err("Invalid editor recovery record.".into());
     }
     if let Some(raw) = read_optional(&path)? {
-        let saved: EditorDraft =
-            serde_json::from_str(&raw).map_err(|_| "Damaged editor recovery data.")?;
+        let saved = EditorDraft::decode(&raw)?;
         if saved.id != draft.id
             || draft.token.as_ref().is_some_and(|t| *t != disk_version(&[Some(&raw)]))
             || saved.generation > draft.generation
@@ -185,12 +261,16 @@ fn recover_in(
     }
     match action {
         "write" => {
+            if draft.saved_patch.is_some() {
+                return Err("Expected a complete recovery draft.".into());
+            }
             draft.origin = Some(project_path.to_string());
             draft.project_id = Some(project_id.to_string());
             draft.recorded_at =
                 Some(crate::services::project_store::project_lifecycle::now_rfc3339());
             draft.others.clear();
             draft.token = None;
+            draft.compact();
             write_atomic(path, &serde_json::to_vec(&draft).map_err(|e| e.to_string())?)?;
         }
         "clear" => fs::remove_file(path).map_err(|e| e.to_string())?,
@@ -209,6 +289,29 @@ mod tests {
             "diskVersion":"original","generation":generation,"session":"window-a"
         }))
         .unwrap()
+    }
+
+    /// Edits in the middle may cross both UTF-8 block boundaries and CRLF lines.
+    #[test]
+    fn compact_copies_restore_without_the_project_and_reject_damaged_splices() {
+        let mut draft = sample(1);
+        let left = "文".repeat(30000);
+        let right = "📚\r\n".repeat(18000);
+        let saved = format!("{left}original{right}");
+        draft.content = format!("{left}replacement{right}");
+        draft.saved_content = Some(saved.clone());
+        let full = serde_json::to_string(&draft).unwrap();
+        assert_eq!(EditorDraft::decode(&full).unwrap().saved_content.as_ref(), Some(&saved));
+        draft.compact();
+        let compact = serde_json::to_string(&draft).unwrap();
+        assert!(compact.len() < full.len() * 6 / 10);
+        let restored = EditorDraft::decode(&compact).unwrap();
+        assert_eq!(restored.content, draft.content);
+        assert_eq!(restored.saved_content, Some(saved));
+        draft.saved_patch.as_mut().unwrap().middle.push('x');
+        assert!(EditorDraft::decode(&serde_json::to_string(&draft).unwrap()).is_err());
+        draft.saved_patch.as_mut().unwrap().suffix = usize::MAX;
+        assert!(EditorDraft::decode(&serde_json::to_string(&draft).unwrap()).is_err());
     }
 
     /// A moved project may review its draft, but a reused folder cannot retrieve it.

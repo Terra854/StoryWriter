@@ -40,7 +40,7 @@ pub(super) fn prepare(request: &mut AssistantChatRequest) -> Result<AssistantSam
 
 /// Render quoted material only after retrieval has been decided. Its wording cannot
 /// trigger edit routing, select a source, or add a conversation turn.
-pub(super) fn brief(request: &AssistantChatRequest) -> String {
+pub(crate) fn brief(request: &AssistantChatRequest) -> String {
     let mut block = String::new();
     if let Some(creative) = &request.creative {
         let focus = match creative.focus {

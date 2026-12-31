@@ -53,7 +53,7 @@ function installBridge(ttl = 300000) {
       destination: 'http://profile.test/v1',
       model: 'Example model',
       context_limit: 4096,
-      settings: { temperature: 0.3, sampling_mode: 'editing' },
+      settings: { temperature: 0.30000001192092896, sampling_mode: 'editing' },
       budget: { input_tokens: 123, output_tokens: 256, margin: 205, shortfall: 0, estimated: true },
       included: restricted ? [active] : [active, pin],
       omitted: restricted ? [pin] : [],
@@ -95,6 +95,7 @@ it.each(['chat', 'rewrite', 'continuity'])(
       pending = started();
     });
     expect(screen.getByRole('dialog', { name: 'Review AI request' })).toBeInTheDocument();
+    expect(screen.getByText(/temperature 0\.3 · sampling mode editing/)).toBeVisible();
     expect(screen.getByText(/http:\/\/profile.test\/v1/)).toBeInTheDocument();
     expect(screen.getByText(/0.3/)).toBeInTheDocument();
     expect(screen.getByText('Required pin excluded')).toBeInTheDocument();
@@ -355,6 +356,70 @@ it('preserves an explicit route through a scope refresh and requires approval', 
   const sent = bridge.mock.calls.find(([name]) => name === 'ask_assistant_chat_with_progress');
   expect(sent?.[1]?.execution).toMatchObject({ route: 'direct', scope_revision: 2 });
 });
+/** Direct and section planning use different prompts. A rendered deficit blocks both
+ * the button and a keyboard/programmatic approval, even if no blocker was returned. */
+it('displays the selected first request cost and refuses an unfunded direct reply', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  bridge.mockImplementation(async (command, args) => {
+    const result = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return result;
+    const prepared = result as { execution: Record<string, unknown> };
+    const budget = {
+      input_tokens: 3100,
+      output_tokens: 600,
+      minimum_output: 512,
+      preferred_output: 4096,
+      instruction_tokens: 2500,
+      target: { title: 'Open draft', story_id: 'story', document_id: 'chapter' },
+      margin: 205,
+      shortfall: 0,
+      estimated: true,
+      phase: 'sections',
+    };
+    return {
+      ...prepared,
+      execution: { ...prepared.execution, route: 'automatic' },
+      routes: ['automatic', 'direct'],
+      blockers: [],
+      budget,
+      direct_budget: {
+        ...budget,
+        phase: 'contract',
+        input_tokens: 4100,
+        output_tokens: 0,
+        shortfall: 721,
+      },
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      question: 'Rewrite the chapter',
+      aiOperation: session.bind('tab', 'local'),
+    });
+  });
+  expect(screen.getByText('First request · Section plan')).toBeInTheDocument();
+  expect(screen.getByText(/Target · Open draft · story\/chapter/)).toBeInTheDocument();
+  expect(screen.getByText(/Estimated input 3100 · Output 600/)).toBeInTheDocument();
+  const route = screen.getByLabelText('Processing route');
+  fireEvent.change(route, { target: { value: 'direct' } });
+  expect(screen.getByText('First request · Rewrite plan')).toBeInTheDocument();
+  expect(screen.getByText(/Short by 721 tokens/)).toBeInTheDocument();
+  const send = screen.getByRole('button', { name: 'Approve and send' });
+  expect(send).toBeDisabled();
+  await session.approve(session.snapshot()!.id, 'direct');
+  expect(bridge.mock.calls.some(([name]) => name === 'ask_assistant_chat_with_progress')).toBe(false);
+  fireEvent.change(route, { target: { value: 'automatic' } });
+  await act(async () => {
+    fireEvent.click(send);
+    await pending;
+  });
+});
+
 /** An oversized target cannot silently switch a previously selected direct request to splitting. */
 it('blocks a stale direct choice and requires explicit splitting when the new scope no longer fits', async () => {
   installBridge();
@@ -580,6 +645,60 @@ async function prepareSiblingReview(open = true) {
   };
   return { session, pending, refresh };
 }
+
+/** Search eligibility and permission to send a whole source are separate decisions.
+ * The displayed roster comes from the native approval, including any omitted owners. */
+it('starts with excerpts and requires a fresh opt-in when changing the follow-up catalog', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  bridge.mockImplementation(async (command, args) => {
+    const preview = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return preview;
+    const { scope } = args?.request as { scope: AiScope };
+    return {
+      ...(preview as object),
+      catalog: scope.allow_followups
+        ? [{ story_id: 'book', document_id: 'archive', document_type: 'manuscript',
+            title: 'Archive ledger', kind: 'chapter', status: 'draft', pinned: false }]
+        : [],
+      catalog_omitted: 3,
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc, question: 'What happened?', aiOperation: session.bind('tab', 'local'),
+    }).catch((error) => error);
+  });
+  const label = 'Allow full-document follow-ups';
+  expect(screen.queryByLabelText(label)).toBeNull();
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText('Allowed context'), { target: { value: 'project' } });
+  });
+  expect(screen.getByLabelText(label)).not.toBeChecked();
+  expect(screen.getByText(/Excerpts only for supporting sources/)).toBeVisible();
+  expect(screen.queryByText(/Archive ledger/)).toBeNull();
+  const before = session.snapshot()!.id;
+  await act(async () => {
+    fireEvent.click(screen.getByLabelText(label));
+  });
+  expect(session.snapshot()?.id).not.toBe(before);
+  expect(session.snapshot()?.scope.allow_followups).toBe(true);
+  expect(screen.getByText(/Archive ledger/)).toHaveTextContent('book/archive');
+  expect(screen.getByText(/3 more outside the catalog limit/)).toBeVisible();
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText('Allowed context'), { target: { value: 'story' } });
+  });
+  expect(screen.getByLabelText(label)).not.toBeChecked();
+  expect(screen.queryByText(/Archive ledger/)).toBeNull();
+  expect(bridge.mock.calls.some(([command]) => command === 'ask_assistant_chat')).toBe(false);
+  await act(async () => {
+    await session.cancel(session.snapshot()!.id);
+    await pending;
+  });
+});
 
 /** A hidden edit must neither revoke the active preview nor ride along in the next wire request. */
 it('keeps an excluded same-ID chapter private and reads its latest blank overlay only after permission', async () => {

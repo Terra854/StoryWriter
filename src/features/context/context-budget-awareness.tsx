@@ -32,7 +32,7 @@ export function ContextBudgetAwarenessView({ budget }: ContextBudgetAwarenessVie
   return (
     <section className={`context-budget-card ${severity}`} aria-label="Context budget">
       <div className="context-budget-head">
-        <span>Context budget</span>
+        <span>Source estimate</span>
         <strong>
           {summary.estimated_input_tokens.toLocaleString()} / {summary.limit.toLocaleString()}{' '}
           tokens
@@ -42,7 +42,7 @@ export function ContextBudgetAwarenessView({ budget }: ContextBudgetAwarenessVie
         <i style={{ width: `${percent}%` }} />
       </div>
       <div className="context-budget-meta">
-        <span>{summary.included_count} included</span>
+        <span>{summary.included_count} {summary.included_count === 1 ? 'candidate' : 'candidates'}</span>
         <span>{summary.excluded_count} excluded</span>
         <span>{summary.truncated_count} truncated</span>
       </div>

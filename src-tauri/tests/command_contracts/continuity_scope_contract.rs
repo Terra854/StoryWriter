@@ -111,7 +111,7 @@ pub(super) async fn check() {
         "context_limit":32768,"request_mode":"chat","decomposition_enabled":true},"make_active":true})).unwrap()).unwrap();
     let mut decisions = Vec::new();
     for route in ["direct", "automatic"] {
-        for mode in ["active", "project"] {
+        for (mode, followups) in [("active", false), ("project", false), ("project", true)] {
             // An open note is permitted for retrieval. Its body cannot leak through a
             // generated catalog summary before the reviewer asks for the note.
             let input = json!({"project_path":root,"story_id":"story-main","document_id":"chapter-1",
@@ -123,11 +123,13 @@ pub(super) async fn check() {
                     session_id: "audit".into(),
                     workflow: "continuity".into(),
                     profile_id: profile.active_profile_id.clone(),
-                    scope: serde_json::from_value(json!({"mode":mode})).unwrap(),
+                    scope: serde_json::from_value(json!({"mode":mode,"allow_followups":followups}))
+                        .unwrap(),
                     input: input.clone(),
                 },
             )
             .unwrap();
+            assert_eq!(preview["catalog"].as_array().unwrap().len(), usize::from(followups));
             let mut token: Execution =
                 serde_json::from_value(preview["execution"].clone()).unwrap();
             token.route = route.into();
@@ -150,7 +152,7 @@ pub(super) async fn check() {
             assert_eq!(result.retrieval_steps.len(), targets, "route={route}, scope={mode}");
             // Only the category ID was frozen with the approved record.
             assert!(capture.bodies.iter().all(|s| !s.contains("Private category label")));
-            if mode == "active" {
+            if !followups {
                 assert_eq!(result.parsed_response.status, "partial");
                 assert_eq!(result.coverage.unwrap().missing.len(), targets);
                 assert_eq!(capture.bodies.len(), targets);

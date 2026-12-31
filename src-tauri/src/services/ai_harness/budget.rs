@@ -264,7 +264,15 @@ pub fn fit_rendered<F>(
         content: render(&evidence_block(candidates)),
     });
     let old_cost = estimate_messages(messages).unwrap_or(usize::MAX);
-    if trim_history(messages, window, class, preferred) > 0 {
+    // The chat completion cap can equal the whole context window. Reserve a quarter
+    // for a useful reply before sacrificing optional evidence or history. Transport
+    // still grants all remaining space up to the real cap and enforces the minimum.
+    let reserve = if class == OutputClass::Chat {
+        preferred.map(|cap| cap.min((window / 4).max(class.minimum())))
+    } else {
+        preferred
+    };
+    if trim_history(messages, window, class, reserve) > 0 {
         omitted.push(BudgetComponent {
             origin: "history".into(),
             tokens: old_cost.saturating_sub(estimate_messages(messages).unwrap_or(usize::MAX)),
@@ -278,7 +286,9 @@ pub fn fit_rendered<F>(
             .filter(|(_, c)| !required(c))
             .max_by_key(|(_, c)| c.priority)
             .map(|(i, _)| i);
-        if drop.is_none() || (budget.granted == budget.preferred && budget.shortfall == 0) {
+        if drop.is_none()
+            || (budget.granted >= reserve.unwrap_or(budget.minimum) && budget.shortfall == 0)
+        {
             budget.components.extend(omitted);
             plan.estimated_input_tokens = budget.input;
             plan.budget = Some(budget);

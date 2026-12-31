@@ -40,8 +40,8 @@ it('shows context size and included count', () => {
   render(<ContextBudgetAwarenessView budget={budget} />);
 
   expect(screen.getByLabelText('Context budget')).toBeInTheDocument();
-  expect(screen.getByText('1 included')).toBeInTheDocument();
-  expect(screen.getByText(/Context fits within/)).toBeInTheDocument();
+  expect(screen.getByText('1 candidate')).toBeInTheDocument();
+  expect(screen.getByText(/Rough source size only/)).toBeInTheDocument();
 });
 
 /**
@@ -61,6 +61,6 @@ it('warns without truncating when context exceeds the limit', () => {
 
   render(<ContextBudgetAwarenessView budget={budget} />);
 
-  expect(screen.getByText(/Context exceeds/)).toBeInTheDocument();
+  expect(screen.getByText(/source estimate exceeds/)).toBeInTheDocument();
   expect(screen.getByText('0 truncated')).toBeInTheDocument();
 });

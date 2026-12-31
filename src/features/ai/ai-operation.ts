@@ -1,5 +1,6 @@
 /** Coordinates one window's local AI previews and the exact requests they authorize. */
 import type { SceneSuggestion } from '../editor/scene-defaults';
+import { ModelServerQueue, type ServerSlot } from './model-server-queue';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ScenePolicy, SourceExcerpt, SourceKey } from '../search/story-memory.types';
 import type { OpenDocumentTab } from '../editor/multiple-document-tabs.types';
@@ -42,8 +43,36 @@ export interface Source {
   reason: string;
 }
 
+/** A rendered phase counts the actual first messages. Other workflows still describe
+ * the projected sources and may use section processing when the full target is too large. */
+interface PreviewBudget {
+  input_tokens: number;
+  output_tokens: number;
+  margin: number;
+  shortfall: number;
+  estimated: boolean;
+  phase?: 'chat' | 'contract' | 'sections';
+  target?: { title: string; story_id: string; document_id: string };
+  minimum_output?: number;
+  preferred_output?: number;
+  instruction_tokens?: number;
+  omitted_history?: number;
+  omitted_evidence?: number[];
+}
+
 /** Display only settings returned by the local planner, including effective overrides. */
 interface Preview {
+  /** The bounded subset of owners that can supply full text on a later model pass. */
+  catalog?: Array<{
+    story_id: string;
+    document_id: string;
+    document_type: string;
+    title: string;
+    status: string;
+    kind?: string | null;
+    pinned: boolean;
+  }>;
+  catalog_omitted?: number;
   history?: { role: string; text: string }[];
   creative?: {
     action: string;
@@ -71,15 +100,15 @@ interface Preview {
   target_warning?: string | null;
   included: Source[];
   omitted: Source[];
-  budget: {
-    input_tokens: number;
-    output_tokens: number;
-    margin: number;
-    shortfall: number;
-    estimated: boolean;
-  };
+  budget: PreviewBudget;
+  direct_budget?: PreviewBudget | null;
   routes: string[];
   blockers: string[];
+}
+
+/** The automatic and direct requests can have different templates and response classes. */
+export function firstRequestBudget(preview: Preview, route: string) {
+  return route === 'direct' && preview.direct_budget ? preview.direct_budget : preview.budget;
 }
 
 /** Replacing scope always creates a new preview and revision. */
@@ -89,6 +118,8 @@ export interface AiScope {
   strict_scene?: boolean;
   /** For this approval, permit only learned facts alongside the active manuscript target. */
   confirmed_only?: boolean;
+  /** Off for every new operation, including requests that can search the whole project. */
+  allow_followups?: boolean;
   allow_full_target?: boolean;
   selection_context?: 'scene' | 'selection' | 'nearby';
   /** Include local meaning matches only within the approved source set. */
@@ -163,6 +194,10 @@ interface Pending {
   overlays: DraftSnapshot[];
   /** Approval may precede native listener registration. Until invoke starts, edits revoke it. */
   awaitingDispatch?: Review;
+  /** Pending slots may be withdrawn immediately. In-flight slots release on native settlement. */
+  slot?: ServerSlot;
+  /** A same-text reload or reopen still retires the original approval. */
+  targetVersion?: TabVersion;
   input: WireRequest;
   workflow: AiWorkflow;
   command: string;
@@ -197,7 +232,9 @@ interface AiOperationEvent {
   payload: {
     text?: string;
     status?: 'complete' | 'failed' | 'cancelled';
-    progress?: { label?: string };
+    progress?: { label?: string; status?: string };
+    attempt_ordinal?: number;
+    max_sends?: number;
   };
 }
 
@@ -206,6 +243,12 @@ export interface AiProgress {
   operationId: string;
   sessionId: string;
   targetId: string;
+  storyId?: string;
+  documentTitle?: string;
+  waiting?: boolean;
+  attempt?: number;
+  maxSends?: number;
+  stepLabel?: string;
   sequence: number;
   workflow: AiWorkflow;
   phase: string;
@@ -227,12 +270,25 @@ export function acceptAiEvent(current: AiProgress, event: AiOperationEvent): AiP
     return current;
   const terminal = event.kind === 'terminal' ? (event.payload?.status ?? 'failed') : null;
   const text = event.payload?.text ?? '';
+  const ordinal = event.payload?.attempt_ordinal;
+  if (ordinal !== undefined && (!Number.isSafeInteger(ordinal) || ordinal < (current.attempt ?? 0)))
+    return current;
+  const newAttempt = ordinal !== undefined && ordinal !== current.attempt;
+  const label = event.payload?.progress?.label;
+  const stepLabel = label || current.stepLabel;
+  // Attempts may contain rejected prose. Never combine it with the next section or repair.
+  const previous = newAttempt || event.payload?.progress?.status === 'running' ? '' : current.text;
+  const draft = event.kind === 'delta' ? previous + text : previous;
   return {
     ...current,
     sequence: event.sequence,
     terminal,
-    phase: event.payload?.progress?.label || event.phase,
-    text: terminal ? '' : event.kind === 'delta' ? current.text + text : current.text,
+    attempt: ordinal ?? current.attempt,
+    maxSends: event.payload?.max_sends ?? current.maxSends,
+    stepLabel,
+    phase: terminal ? event.phase : stepLabel || event.phase,
+    // A bounded tail is only for the provisional display. The native result remains intact.
+    text: terminal ? '' : draft.slice(-32_768),
     warning: event.kind === 'warning' ? text : current.warning,
   };
 }
@@ -265,6 +321,7 @@ function interpretation(scope: AiScope) {
     scope.semantic ?? false,
     scope.strict_scene ?? false,
     scope.confirmed_only ?? false,
+    scope.allow_followups ?? false,
     scope.allow_full_target ?? false,
     scope.selection_context ?? 'scene',
     sorted(scope.source_keys),
@@ -340,10 +397,15 @@ function changedOverlays(task: Pending, review: Review) {
   );
 }
 
+/** Track only editor identity counters between reconciliations, never unrelated draft text. */
+type TabVersion = Pick<OpenDocumentTab, 'generation' | 'undoLifetime' | 'reloadEpoch'>;
+
 /** A session owns one modal and independent dispatches for each open target. */
 export class AiOperationSession {
   readonly id = window.crypto.randomUUID();
   private readonly pending = new Map<string, Pending>();
+  private readonly servers = new ModelServerQueue();
+  private readonly tabVersions = new Map<string, TabVersion>();
   private readonly listeners = new Set<() => void>();
   private review: Review | null = null;
   private interpretations = new Map<string, string>();
@@ -441,6 +503,7 @@ export class AiOperationSession {
         command,
         input,
         overlays: input.loaded_context_documents ?? [],
+        targetVersion: this.tabVersions.get(JSON.stringify([input.story_id, input.document_id])),
         resolve: (value) => resolve(value as T),
         reject,
       };
@@ -586,6 +649,15 @@ export class AiOperationSession {
       ...scope,
       // Applying research mode explicitly retires any previous viewpoint restriction.
       ...(scope.confirmed_only && scope.temporal.mode !== 'scene' ? { confirmed_only: false } : {}),
+      // A change of owners, scope or time can widen the roster. Require a fresh opt-in.
+      ...(scope.allow_followups &&
+      (changed ||
+        scope.mode !== this.review.scope.mode ||
+        scope.source_keys !== this.review.scope.source_keys ||
+        scope.pinned_sources !== this.review.scope.pinned_sources ||
+        scope.excluded_sources !== this.review.scope.excluded_sources)
+        ? { allow_followups: false }
+        : {}),
       ...(changed ? { allow_full_target: false, selection_context: undefined } : {}),
       revision: scope.revision + 1,
     });
@@ -614,27 +686,37 @@ export class AiOperationSession {
     )
       return;
     const execution = { ...review.preview.execution, route };
+    const budget = firstRequestBudget(review.preview, route);
+    if (budget.phase && (budget.shortfall > 0 || !budget.output_tokens)) return;
     task.awaitingDispatch = review;
+    const slot = this.servers.reserve(review.preview.destination, review.expiresAt);
+    task.slot = slot;
     const key = task.binding.key;
-    const signature = interpretation(review.scope);
-    if (this.interpretations.get(key) !== signature) {
-      this.interpretations = new Map(this.interpretations).set(key, signature);
-      this.interpretationListeners.forEach((listener) => listener());
-    }
     this.show(null);
     this.publish(key, {
       operationId: id,
       sessionId: this.id,
       targetId: task.input.document_id,
+      storyId: task.input.story_id,
+      documentTitle: task.input.loaded_document?.title,
+      waiting: !!slot.waiting,
       sequence: -1,
       workflow: task.workflow,
-      phase: 'Starting',
+      phase: slot.waiting ? 'Waiting for model server' : 'Starting',
       text: '',
       warning: '',
       terminal: null,
     });
     let unlisten: (() => void) | undefined;
     try {
+      if (slot.waiting) {
+        const outcome = await slot.waiting;
+        if (this.find(id) !== task || outcome === 'cancelled') return;
+        if (outcome === 'expired' || window.performance.now() >= review.expiresAt)
+          throw new Error('Approval expired while waiting. Review the request again before sending.');
+        const progress = this.progress.get(key);
+        if (progress) this.publish(key, { ...progress, waiting: false, phase: 'Starting' });
+      }
       unlisten = await listenForOperation((event) => {
         const current = this.queued.get(key)?.progress ?? this.progress.get(key);
         if (!current || this.find(id) !== task) return;
@@ -645,8 +727,17 @@ export class AiOperationSession {
         else this.publish(key, next);
       });
       if (this.find(id) !== task) return;
-      if (task.binding.stillCurrent && !task.binding.stillCurrent())
+      if (window.performance.now() >= review.expiresAt)
+        throw new Error('Approval expired before dispatch. Review the request again before sending.');
+      if (changedOverlays(task, review) || (task.binding.stillCurrent && !task.binding.stillCurrent()))
         throw new Error('The writing target changed. Start a new request at the intended passage.');
+      // A withdrawn waiter must not invalidate a previous result's interpretation.
+      const signature = interpretation(review.scope);
+      if (this.interpretations.get(key) !== signature) {
+        this.interpretations = new Map(this.interpretations).set(key, signature);
+        this.interpretationListeners.forEach((listener) => listener());
+      }
+      if (this.find(id) !== task) return;
       task.awaitingDispatch = undefined;
       const result = await invokeCommand(task.command, { request: task.input, execution });
       if (this.find(id) !== task) return;
@@ -658,11 +749,19 @@ export class AiOperationSession {
       if (this.find(id) !== task) return;
       // Rust can reject an approval just before disclosure, even if the UI timer had time left.
       if (/preview_expired|preview_invalid/.test(String(error)) && !this.review) {
-        this.show({ ...review, expiresAt: 0 });
+        if (slot.waiting) {
+          // A background tab must never reopen a stale dialog over another chapter.
+          task.reject(new Error('Approval is no longer current. Review this request again.'));
+        } else this.show({ ...review, expiresAt: 0 });
         return;
+      }
+      if (task.awaitingDispatch) {
+        void invokeCommand('cancel_ai_operation', { operationId: id }).catch(() => {});
       }
       task.reject(error);
     } finally {
+      slot.release();
+      task.slot = undefined;
       unlisten?.();
       if (this.progress.get(key)?.operationId === id) this.publish(key);
       if (this.find(id) === task && this.snapshot()?.id !== id)
@@ -676,6 +775,8 @@ export class AiOperationSession {
     if (!task) return;
     const reviewing = this.review?.id === id;
     this.pending.delete(task.binding.key);
+    // A dispatched request continues to own its slot until the IPC call settles.
+    if (task.awaitingDispatch) task.slot?.release();
     if (reviewing) this.show(null);
     if (this.progress.has(task.binding.key)) this.publish(task.binding.key);
     task.reject(
@@ -688,14 +789,25 @@ export class AiOperationSession {
 
   /** Stop affected requests on tab close. A preview is invalid after its captured draft changes. */
   reconcile(tabs: OpenDocumentTab[], activeId?: string | null) {
+    this.tabVersions.clear();
+    for (const tab of tabs) {
+      const story = tab.kind === 'worldEntry' ? 'world-entry' : tab.storyId;
+      const key = JSON.stringify([story, tab.documentId ?? tab.entryId]);
+      const { generation, undoLifetime, reloadEpoch } = tab;
+      this.tabVersions.set(key, { generation, undoLifetime, reloadEpoch });
+    }
     for (const task of this.pending.values()) {
       const tab = tabs.find(
         (tab) =>
           (tab.documentId ?? tab.entryId) === task.input.document_id &&
           (tab.kind === 'worldEntry' ? 'world-entry' : tab.storyId) === task.input.story_id,
       );
-      if (!tab) {
-        this.cancel(task.id);
+      const prior = task.targetVersion;
+      if (
+        !tab ||
+        (prior && (prior.undoLifetime !== tab.undoLifetime || prior.reloadEpoch !== tab.reloadEpoch))
+      ) {
+        void this.cancel(task.id);
         continue;
       }
       task.overlays = tabs.filter((candidate) => candidate !== tab).map(draftFromTab);
@@ -704,6 +816,8 @@ export class AiOperationSession {
       const target = task.input.loaded_document;
       const attachment = task.input.selection_attachment;
       if (
+        tab.pendingClose ||
+        (prior && prior.generation !== tab.generation) ||
         (attachment &&
           (attachment.generation !== tab.generation ||
             (activeId !== undefined && activeId !== tab.id) ||
@@ -718,6 +832,7 @@ export class AiOperationSession {
 
   /** Never carry an approval into a new project or window. */
   dispose() {
+    this.tabVersions.clear();
     for (const task of this.pending.values()) this.cancel(task.id);
     if (this.interpretations.size) {
       this.interpretations = new Map();

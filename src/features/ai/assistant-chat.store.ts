@@ -151,6 +151,8 @@ export function assistantMessagesWithUser(
     {
       id: `user_${Date.now()}`,
       role: 'user',
+      // The optimistic bubble is private until this exact attempt receives a complete reply.
+      incomplete: true,
       text: question.trim(),
       created_at: new Date().toISOString(),
     },
@@ -174,13 +176,20 @@ export function assistantMessagesWithAssistant(
     : [];
   const message = response.assistant_message;
   const evidence = responseEvidence(response.parsed_response?.metadata?.evidence);
+  const complete = isCompleteReply(response);
+  // Never promote earlier failed or stopped attempts when a retry eventually succeeds.
+  const paired = currentMessages.map((turn, index) =>
+    complete && index === currentMessages.length - 1 && turn.role === 'user' && turn.incomplete
+      ? { ...turn, incomplete: false }
+      : turn,
+  );
   return [
-    ...currentMessages,
+    ...paired,
     {
       ...message,
       ...(intent ? { intent } : {}),
       ...(requiresAttachment ? { requiresAttachment } : {}),
-      ...(response.parsed_response?.status !== 'success' ? { incomplete: true } : {}),
+      ...(!complete ? { incomplete: true } : {}),
       ...(intent?.action === 'explore' ? { alternatives: validatedAlternatives(response) } : {}),
       ...(reviewAdvice.length ? { reviewAdvice } : {}),
       ...(evidence.length ? { evidence } : {}),
@@ -217,15 +226,24 @@ export function assistantErrorMessage(
   };
 }
 
-/**
- * Performs the assistant Staged Edit From Response operation used by the Assistant chat
- * workflow.
- */
+/** Apply the same completion boundary to visible suggestions and future history. */
+function isCompleteReply(response: AssistantChatResponse): boolean {
+  const message = response.assistant_message;
+  return (
+    response.parsed_response?.status === 'success' &&
+    !response.parsed_response.errors?.length &&
+    message?.role === 'assistant' &&
+    message.kind !== 'error' &&
+    !message.incomplete
+  );
+}
+
+/** Only a complete model response may create a new review. */
 export function assistantStagedEditFromResponse(
   response: AssistantChatResponse | null | undefined,
 ): AssistantChatStagedEdit | null {
   // A plausible hunk from an incomplete stream must never reach editor decorations.
-  return response?.parsed_response?.status === 'success' ? (response.staged_edit ?? null) : null;
+  return response && isCompleteReply(response) ? (response.staged_edit ?? null) : null;
 }
 
 /**

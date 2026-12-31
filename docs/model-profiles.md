@@ -119,7 +119,16 @@ model invalidates the previous evidence. Test the new configuration separately.
    A preview is single-use and expires after five minutes. Use **Refresh
    preview** after expiry and review the current inputs again.
 
-Follow-up retrieval stays within the approved scope. An intentionally blank
+The first direct chat estimate includes the rendered instructions and request.
+The conservative fallback can count one token per UTF-8 byte plus overhead.
+A short visible question may therefore exceed a small window. A blocked
+preview does not contact the provider. Verify the server window before
+increasing the profile limit. Additional evidence, repairs and later passes
+must still fit when dispatched.
+
+Use **Allow full-document follow-ups** only after reviewing the catalog.
+Enabling it permits the assistant to request the listed documents in full
+during this request. A narrower scope may omit this option. An intentionally blank
 open draft takes precedence over its saved version. Inspect the proposed diff
 before accepting. Rejection leaves your manuscript unchanged.
 

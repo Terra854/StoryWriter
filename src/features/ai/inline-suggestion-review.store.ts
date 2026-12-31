@@ -13,6 +13,7 @@ import type {
 import { revisionSplice } from '../revisions/revision-history.store';
 import { joinedReview } from './replacement-joins';
 import { validInsertion } from './inline-suggestion-review.cursor';
+import { bindReviewOrigin, rebaseOccurrences } from './inline-suggestion-review.progress';
 import {
   decisionGroup,
   remainingProposal,
@@ -96,7 +97,7 @@ export function stageInlineReview(
     return null;
   const resolved = resolveInlineSuggestionReview(content, { ...suggestion, targetId });
   if (!resolved || resolved[revisionSplice]) return resolved;
-  return { ...resolved, [joinedReview]: reviewJoins(content, resolved) };
+  return { ...bindReviewOrigin(resolved, content), [joinedReview]: reviewJoins(content, resolved) };
 }
 
 /** Change one pending proposal only. Staging again rechecks all ranges, retains
@@ -176,7 +177,7 @@ export function reviewInlineAcceptance(
   const next = applyInlineSuggestionReview(content, subset(current, chosen));
   const pending = remainingProposal(current, chosen, true);
   if (!pending) return { status: 'accepted' as const, content: next };
-  const remaining = stageInlineReview(next, pending, targetId);
+  const remaining = stageInlineReview(next, rebaseOccurrences(pending, next), targetId);
   if (!remaining) return { status: 'invalid' as const };
   return { status: 'accepted' as const, content: next, remaining };
 }

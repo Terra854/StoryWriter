@@ -1,7 +1,8 @@
 /** Local, bounded wording checks. A match warrants review, never automatic deletion. */
 import type { SelectionAiSuggestionHunk } from './selection-ai-actions.types';
 
-const windowSize = 1024;
+/** Keep neighboring proposed text bounded independently from the shorter visual preview. */
+export const repetitionWindow = 1024;
 
 /** Keep words comparable across quotation styles, typography and case. A short
  * repeated complete sentence is useful even when it is under the phrase threshold. */
@@ -39,23 +40,19 @@ function passagePhrases(text: string) {
   return new Set([...phrases(text.slice(0, 4096)), ...phrases(text.slice(-4096))]);
 }
 
-/** Only compare untouched prose between the pending edits. Do not warn about
+/** Compare the text on each side after all selected changes. Do not warn about
  * an author's existing repetition simply because another sentence was edited. */
 export function repetitionWarnings(
-  content: string,
   hunk: SelectionAiSuggestionHunk,
-  previous: number,
-  next: number,
+  before: string,
+  after: string,
 ) {
   const added = passagePhrases(hunk.replacementText);
   if (!added.size) return [];
   for (const phrase of passagePhrases(hunk.originalText)) added.delete(phrase);
   if (!added.size) return [];
   const warnings: string[] = [];
-  const neighbors = [
-    ['before', content.slice(Math.max(previous, hunk.rangeStart - windowSize), hunk.rangeStart)],
-    ['after', content.slice(hunk.rangeEnd, Math.min(next, hunk.rangeEnd + windowSize))],
-  ];
+  const neighbors = [['before', before], ['after', after]];
   for (const [side, text] of neighbors) {
     let best = '';
     for (const phrase of phrases(text)) {

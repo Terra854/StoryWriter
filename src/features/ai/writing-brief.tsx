@@ -3,6 +3,7 @@ import { type ComponentRef, useEffect, useRef, useState, type ReactNode } from '
 import { defaultSelectionInstruction } from './selection-ai-actions.store';
 import type { SelectionAiWorkflow } from './selection-ai-actions.types';
 import type { AiScope } from './ai-operation';
+import { freshWritingDraft, type WritingDraft } from './writing-drafts';
 import './writing-brief.css';
 
 /** A one-request brief. Reopening the dialog never reuses a previous disclosure. */
@@ -37,6 +38,10 @@ export function WritingBrief({
   selected,
   location,
   guides,
+  initialDraft,
+  stepNumber,
+  cursorPosition,
+  onDraft,
   onCancel,
   onReview,
 }: {
@@ -46,20 +51,29 @@ export function WritingBrief({
     value: WritingDirections['writingGuides'],
     change: (value: WritingDirections['writingGuides']) => void,
   ) => ReactNode;
+  initialDraft?: WritingDraft;
+  stepNumber?: number;
+  cursorPosition?: number;
+  onDraft?: (draft: WritingDraft) => void;
   onCancel: () => void;
-  onReview: (brief: WritingDirections) => void;
+  onReview: (brief: WritingDirections, draft: WritingDraft) => void;
 }) {
   const dialog = useRef<ComponentRef<'dialog'>>(null);
   const continuing = !selected;
-  const [preset, setPreset] = useState<keyof typeof presets>('rewrite');
-  const [limit, setLimit] = useState('120');
+  const [draft, setDraft] = useState(initialDraft ?? freshWritingDraft);
+  const { preset, limit, brief, intent } = draft;
+  // Save the author's own text immediately. Context checkboxes and guides stay opt-in per review.
+  const update = (patch: Partial<WritingDraft>) => {
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    onDraft?.(next);
+  };
   const [following, setFollowing] = useState(false);
   const [scene, setScene] = useState(false);
-  const [brief, setBrief] = useState('');
-  const [intent, setIntent] = useState('');
   const [writingGuides, setGuides] = useState<WritingDirections['writingGuides']>();
   const words = Number(limit);
-  const invalid = continuing && (!Number.isInteger(words) || words < 1 || words > 500);
+  const invalidLimit = continuing && (!Number.isInteger(words) || words < 1 || words > 500);
+  const missingStep = !!stepNumber && !brief.trim();
   const workflow = continuing
     ? 'continue'
     : preset === 'dialogue' || preset === 'atmosphere'
@@ -84,6 +98,18 @@ export function WritingBrief({
         <span className="sub">{location}</span>
       </header>
       <div className="modal-body">
+        {stepNumber && (
+          <p>
+            Step {stepNumber} · Only these directions are included. Mark progress yourself after
+            reviewing the edit.
+          </p>
+        )}
+        {continuing && cursorPosition !== undefined && (
+          <p>Insert at character {cursorPosition + 1} in this draft.</p>
+        )}
+        {initialDraft && (
+          <p>Local directions restored. Review this target and choose any context again.</p>
+        )}
         {continuing ? (
           <>
             <label className="field">
@@ -93,10 +119,10 @@ export function WritingBrief({
                 min={1}
                 max={500}
                 value={limit}
-                onChange={(e) => setLimit(e.target.value)}
+                onChange={(e) => update({ limit: e.target.value })}
               />
             </label>
-            {invalid && <span role="alert">Choose a whole number from 1 to 500.</span>}
+            {invalidLimit && <span role="alert">Choose a whole number from 1 to 500.</span>}
             <label>
               <input type="checkbox" checked={scene} onChange={(e) => setScene(e.target.checked)} />{' '}
               Include preceding prose from this scene
@@ -121,7 +147,7 @@ export function WritingBrief({
               Revision approach
               <select
                 value={preset}
-                onChange={(e) => setPreset(e.target.value as keyof typeof presets)}
+                onChange={(e) => update({ preset: e.target.value as keyof typeof presets })}
               >
                 {Object.entries(presets).map(([id, label]) => (
                   <option key={id} value={id}>
@@ -138,7 +164,7 @@ export function WritingBrief({
           <textarea
             rows={3}
             value={brief}
-            onChange={(e) => setBrief(e.target.value)}
+            onChange={(e) => update({ brief: e.target.value })}
             placeholder={
               continuing
                 ? 'What should happen next?'
@@ -151,10 +177,11 @@ export function WritingBrief({
           <textarea
             rows={2}
             value={intent}
-            onChange={(e) => setIntent(e.target.value)}
+            onChange={(e) => update({ intent: e.target.value })}
             placeholder="Add only details you want the model to see."
           />
         </label>
+        {missingStep && <p role="alert">Enter directions for this step before review.</p>}
         {guides(writingGuides, setGuides)}
       </div>
       <footer className="modal-foot">
@@ -164,22 +191,25 @@ export function WritingBrief({
         <button
           type="button"
           className="btn primary"
-          disabled={invalid}
+          disabled={invalidLimit || missingStep}
           onClick={() =>
-            onReview({
-              workflow,
-              instruction: [
-                base,
-                brief.trim(),
-                intent.trim() && 'Scene intent and constraints\n' + intent.trim(),
-              ]
-                .filter(Boolean)
-                .join('\n\n'),
-              maxWords: continuing ? words : undefined,
-              includeFollowing: continuing && scene && following,
-              excerpt: continuing && scene ? 'scene' : 'selection',
-              writingGuides,
-            })
+            onReview(
+              {
+                workflow,
+                instruction: [
+                  base,
+                  brief.trim(),
+                  intent.trim() && 'Scene intent and constraints\n' + intent.trim(),
+                ]
+                  .filter(Boolean)
+                  .join('\n\n'),
+                maxWords: continuing ? words : undefined,
+                includeFollowing: continuing && scene && following,
+                excerpt: continuing && scene ? 'scene' : 'selection',
+                writingGuides,
+              },
+              draft,
+            )
           }
         >
           Review request

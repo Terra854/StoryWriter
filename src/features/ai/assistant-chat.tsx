@@ -36,6 +36,7 @@ import type {
   AssistantRetrievalStep,
 } from './assistant-chat.types';
 import type { AssistantChatStagedEdit } from './assistant-chat-staged-edits.types';
+import { reviewOutcome } from './inline-suggestion-review.progress';
 import type { ContextAssemblyPlan } from './context-assembly-from-worldbuilding.types';
 import type { ContextBudgetAwarenessResult } from '../context/context-budget-awareness.types';
 import type { ModelProfile } from './model-connection-profiles.types';
@@ -428,6 +429,7 @@ export function AssistantChatView({
     priorMessagesForRequest: AssistantChatMessage[],
     retryExcludeMessageIds: string[] = [],
     creative?: AssistantCreativeRequest,
+    fromComposer = false,
   ) => {
     if (!activeDocument || isProcessing) return;
     if (modelProfileSelectionRequired && !resolvedSelectedModelProfileId) return;
@@ -451,7 +453,8 @@ export function AssistantChatView({
       applyProgressEvents([]);
       setProgressNowMs(assistantNowMs());
     }
-    setQuestion('');
+    // Retrying an earlier turn must leave an unrelated draft in the composer.
+    if (fromComposer) setQuestion('');
     applyLocalMessages(messagesWithUser);
     try {
       const response = creative
@@ -499,13 +502,13 @@ export function AssistantChatView({
         // The unsent question stays editable and cannot become conversation history.
         applyLocalMessages(visibleMessages);
         if (mountedRef.current) {
-          setQuestion(nextQuestion);
+          setQuestion((current) => current || nextQuestion);
           composerRef.current?.focus();
         }
         return;
       }
       // A retry cannot silently replace a removed attachment with the whole chapter.
-      if (requiresAttachment && mountedRef.current) setQuestion(nextQuestion);
+      if (requiresAttachment && mountedRef.current) setQuestion((current) => current || nextQuestion);
       const failedMessages = assistantMessagesWithError(
         messagesWithUser,
         err,
@@ -536,7 +539,7 @@ export function AssistantChatView({
       : action === 'general'
         ? undefined
         : { action, focus, ...(reuse ? { reuse: reuse.excerpt } : {}) };
-    await submitQuestion(question, visibleMessages, [], creative);
+    await submitQuestion(question, visibleMessages, [], creative, true);
   };
 
   const retryAssistantMessage = (message: AssistantChatMessage) => {
@@ -672,6 +675,9 @@ export function AssistantChatView({
                       }}
                     />
                   )}
+                  {message.role === 'user' && message.incomplete && !isProcessing && (
+                    <small>Unanswered · excluded from future chat context</small>
+                  )}
                   {message.kind === 'error' && message.retry && !selectionAttached && !reuse && (
                     <button
                       type="button"
@@ -735,7 +741,15 @@ export function AssistantChatView({
                     'Thinking through the current context...'}
                 </p>
               </div>
-              <AssistantProgressView events={visibleProgressItems} nowMs={progressNowMs} />
+              {!!operationProgress?.attempt && (
+                <small>
+                  Attempt {operationProgress.attempt}
+                  {operationProgress.maxSends ? ' · Limit ' + operationProgress.maxSends : ''}
+                </small>
+              )}
+              {(!operationProgress || visibleProgressItems.length > 0) && (
+                <AssistantProgressView events={visibleProgressItems} nowMs={progressNowMs} />
+              )}
             </div>
           )}
         </div>
@@ -929,9 +943,17 @@ function AssistantStagedEditSummary({
   proposal,
   onView,
 }: {
-  proposal: AssistantChatStagedEdit;
+  proposal: AssistantChatStagedEdit & { [reviewOutcome]?: string };
   onView?: (proposal: AssistantChatStagedEdit) => void;
 }) {
+  // The message survives a completed decision or a reload, but the original action does not.
+  if (proposal[reviewOutcome]) {
+    return (
+      <div className="assistant-staged-edit-summary">
+        <strong>{proposal[reviewOutcome] === 'unavailable' ? 'Earlier draft' : 'Review complete'}</strong>
+      </div>
+    );
+  }
   const hunkCount = proposal.hunks?.length ?? 0;
   const detailText =
     hunkCount > 1

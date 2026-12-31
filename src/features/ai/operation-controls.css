@@ -1,0 +1,49 @@
+/* A bounded list keeps Stop reachable without exposing background request text. */
+/* Reserve a row above the status bar so the composer, editor and review controls stay clickable. */
+.app:has(> .ai-server-queue) {
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr) auto var(--status-h);
+}
+.ai-operation-stop.ai-server-queue {
+  position: static;
+  z-index: auto;
+  max-width: 100%;
+  border-radius: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  max-height: min(22vh, 170px);
+  overflow-y: auto;
+  gap: 0;
+  padding-block: 0;
+}
+.ai-server-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 0;
+  font-size: 12px;
+}
+.ai-server-row + .ai-server-row {
+  border-top: 1px solid var(--border);
+}
+.ai-server-row > div {
+  flex: 1;
+  min-width: 0;
+}
+.ai-server-row strong,
+.ai-server-row span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.ai-server-row strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ai-server-row span {
+  color: var(--text-mid);
+  margin-top: 3px;
+}
+.ai-server-row button {
+  flex-shrink: 0;
+}

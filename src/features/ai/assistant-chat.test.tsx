@@ -11,6 +11,9 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { AssistantChatView } from './assistant-chat';
 import { acceptAiEvent, AiPreviewCancelled } from './ai-operation';
 import {
+  assistantMessagesWithUser,
+  assistantMessagesWithAssistant,
+  assistantMessagesWithError,
   assistantConversationKey,
   assistantConversationTurnsForRequest,
   assistantChatCanAsk,
@@ -734,10 +737,14 @@ it('retries failed assistant requests from the error message', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Ask' }));
 
   const retry = await screen.findByRole('button', { name: 'Retry' });
+  fireEvent.change(screen.getByLabelText('Ask assistant'), {
+    target: { value: 'A different question in progress' },
+  });
   fireEvent.click(retry);
 
   await waitFor(() => expect(onAsk).toHaveBeenCalledTimes(2));
   expect(onAsk).toHaveBeenLastCalledWith('Try this again', [], null);
+  expect(screen.getByLabelText('Ask assistant')).toHaveValue('A different question in progress');
 });
 
 /** Interleaved operation events must never mix drafts or resurrect a finished stream. */
@@ -886,4 +893,25 @@ it('opens the verified source of an answer without attaching its evidence to his
   fireEvent.click(await screen.findByRole('button', { name: /Open source 1 · Second · Opening/ }));
   expect(onOpenCitation).toHaveBeenCalledWith(anchor);
   expect(screen.getByText('Exact term')).toBeInTheDocument();
+});
+
+it('only contributes a successful attempt to a later independent chat', () => {
+  const stopped = assistantMessagesWithUser([], 'Stopped private prompt');
+  const failed = assistantMessagesWithError(
+    assistantMessagesWithUser(stopped, 'Failed private prompt'),
+    new Error('Unavailable'),
+  );
+  const partial = assistantMessagesWithAssistant(
+    assistantMessagesWithUser(failed, 'Incomplete private prompt'),
+    { ...response, parsed_response: { ...response.parsed_response, status: 'partial' } },
+  );
+  expect(assistantConversationTurnsForRequest(partial)).toEqual([]);
+  const complete = assistantMessagesWithAssistant(
+    assistantMessagesWithUser(partial, 'New question'),
+    response,
+  );
+  expect(assistantConversationTurnsForRequest(complete)).toEqual([
+    { role: 'user', text: 'New question' },
+    { role: 'assistant', text: response.assistant_message.text },
+  ]);
 });

@@ -190,12 +190,125 @@ fn hybrid_passages_respect_field_identity_order_and_utf8_budget() {
 pub(super) struct Snapshot {
     pub allowed: Sources,
     pub catalog: Vec<AssistantAvailableDocument>,
+    pub catalog_omitted: usize,
     pub world: Vec<WorldEntry>,
     pub included: Vec<Value>,
     pub omitted: Vec<Value>,
     pub blockers: Vec<String>,
     pub evidence: Evidence,
     pub required_bytes: usize,
+}
+
+/// All phases share the same small roster. Its limit bounds cumulative body requests
+/// as well as metadata disclosure, independently of per-pass transport limits.
+pub(super) const MAX_FOLLOWUP_DOCUMENTS: usize = 12;
+
+/// Bound the catalog before preview and freeze exactly the owners a provider can
+/// request later. Keep automatic ranking and pinning separate from this permission.
+fn review_catalog(
+    snapshot: &mut Snapshot,
+    scope: &Scope,
+    input: &Value,
+    story: &str,
+    target: &str,
+    window: usize,
+) {
+    let enabled = scope.allow_followups
+        && !scope.confirmed_only
+        && scope.mode != "active"
+        && input["workflow"] != "continue"
+        && !matches!(input["creative"]["action"].as_str(), Some("ask" | "explore"));
+    // Charge a conservative per-row allowance for each workflow's formatting. This
+    // is also below continuity's 2 KiB chapter list bound. Final prompts are refit.
+    let mut remaining = (window / 8).min(2048);
+    let mut roster = Vec::new();
+    for doc in std::mem::take(&mut snapshot.catalog) {
+        if doc.pinned || (doc.story_id == story && doc.document_id == target) {
+            continue;
+        }
+        let owner = (doc.story_id.clone(), doc.document_id.clone());
+        let size = snapshot.evidence.body_sizes.get(&owner).copied().unwrap_or(0);
+        if size == 0
+            || size >= window
+            || snapshot.evidence.anchors.iter().any(|a| {
+                a.field == "body"
+                    && matches!(a.source.kind.as_str(), "manuscript" | "world_entry")
+                    && a.source.story_id.as_deref().unwrap_or("world-entry") == doc.story_id
+                    && a.source.document_id == doc.document_id
+                    && a.quote.len() == size
+            })
+        {
+            continue;
+        }
+        let cost = 96
+            + doc.story_id.len()
+            + doc.document_id.len()
+            + doc.document_type.len()
+            + doc.title.len()
+            + doc.status.len()
+            + doc.kind.as_ref().map_or(0, String::len);
+        // Control characters could forge an extra catalog row in a plain-text prompt.
+        let malformed = [&doc.story_id, &doc.document_id, &doc.title, &doc.status]
+            .iter()
+            .any(|text| text.chars().any(char::is_control))
+            || doc.kind.as_ref().is_some_and(|text| text.chars().any(char::is_control))
+            || doc.story_id.len() > 512
+            || doc.document_id.len() > 512;
+        if !enabled || malformed || roster.len() == MAX_FOLLOWUP_DOCUMENTS || cost > remaining {
+            snapshot.catalog_omitted += 1;
+            continue;
+        }
+        remaining -= cost;
+        roster.push(doc);
+    }
+    snapshot.catalog = roster;
+    // Continuity renders a separate world catalog. Never convey aliases, a generated
+    // note summary, or a name outside the roster through this alternate representation.
+    snapshot.world.retain_mut(|entry| {
+        entry.aliases.clear();
+        entry.summary.clear();
+        snapshot
+            .catalog
+            .iter()
+            .any(|doc| doc.story_id == "world-entry" && doc.document_id == entry.id)
+    });
+}
+
+/// A long title must not consume the list, and neither cap may be bypassed by
+/// shrinking the other. Malformed line breaks must never forge a second owner.
+#[test]
+fn reviewed_catalog_limits_metadata_and_owner_count_independently() {
+    let roster = |window: usize| {
+        let mut snapshot = Snapshot::default();
+        for index in 0..20 {
+            let id = index.to_string();
+            let title = match index {
+                0 => "🌊".repeat(900),
+                1 => "Label\nforged row".into(),
+                _ => format!("Book {index}"),
+            };
+            snapshot.evidence.body_sizes.insert(("s".into(), id.clone()), 10);
+            snapshot.catalog.push(AssistantAvailableDocument {
+                story_id: "s".into(),
+                document_id: id,
+                document_type: "manuscript".into(),
+                title,
+                status: "draft".into(),
+                kind: None,
+                pinned: false,
+            });
+        }
+        let scope = Scope { mode: "project".into(), allow_followups: true, ..Default::default() };
+        review_catalog(&mut snapshot, &scope, &json!({}), "s", "target", window);
+        snapshot
+    };
+    let roomy = roster(32_768);
+    assert_eq!(roomy.catalog.len(), MAX_FOLLOWUP_DOCUMENTS);
+    assert_eq!(roomy.catalog[0].document_id, "2");
+    assert_eq!(roomy.catalog_omitted, 20 - MAX_FOLLOWUP_DOCUMENTS);
+    let small = roster(2048);
+    assert!(!small.catalog.is_empty() && small.catalog.len() < MAX_FOLLOWUP_DOCUMENTS);
+    assert_eq!(small.catalog.len() + small.catalog_omitted, 20);
 }
 
 /// Resolve legacy IDs against the complete catalog before narrowing it to the approved set.
@@ -322,17 +435,21 @@ pub(super) fn freeze(
         result.blockers.push("Set a scene cutoff year before sending.".into());
     }
     let mut pins: HashSet<_> = scope.pinned_sources.iter().cloned().collect();
-    for doc in input["context_documents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["source"] == "pinned")
-    {
-        pins.insert(owner(
-            project,
-            doc["story_id"].as_str().unwrap_or_default(),
-            doc["document_id"].as_str().unwrap_or_default(),
-        ));
+    // An incoming request cannot synthesize a tool result, pin a previously unreviewed
+    // body, or attach the active target again to bypass a bounded selection. Desktop
+    // pin hints are redundant with the on-disk pins and the explicitly reviewed scope.
+    for doc in input["context_documents"].as_array().into_iter().flatten() {
+        let s = doc["story_id"].as_str().unwrap_or_default();
+        let id = doc["document_id"].as_str().unwrap_or_default();
+        if doc["source"] != "pinned"
+            || (s == story && id == target)
+            || !(pins.contains(&owner(project, s, id))
+                || catalog
+                    .iter()
+                    .any(|item| item.pinned && item.story_id == s && item.document_id == id))
+        {
+            return Err("invalid_context_request".into());
+        }
     }
     let mut active = None;
     let mut snapshots = Vec::new();
@@ -665,9 +782,9 @@ pub(super) fn freeze(
         &result.allowed,
         scope.mode == "project" && scope.excluded_sources.is_empty() && !scene,
     )?;
-    if scope.confirmed_only && input.get("context_documents").is_some() {
-        // A redundant explicit reference to the target must not upgrade a selection to
-        // a whole-document context attachment. The active target has its own permission.
+    if input.get("context_documents").is_some() {
+        // Pins have already been materialized as reviewed, versioned evidence. Full
+        // follow-up attachments originate solely within the running approved operation.
         input["context_documents"] = json!([]);
     }
     input["loaded_document"] = active;
@@ -846,6 +963,7 @@ pub(super) fn freeze(
             row["anchor"] = json!(anchor);
         }
     }
+    review_catalog(&mut result, scope, input, story, target, window);
     Ok(result)
 }
 

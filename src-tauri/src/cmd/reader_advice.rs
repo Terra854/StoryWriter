@@ -126,6 +126,10 @@ pub async fn send_reader_advice(
         session_id: id,
         target_id: FLOW.into(),
     };
+    // Reader advice and writing workflows can point at the same local provider.
+    let _slot = crate::services::ai_harness::operations::reserve_server(
+        &view.profile.model_service_address,
+    )?;
     let op = REGISTRY.register(owner, expires, 0, |_| {})?;
     drop(guard);
     op.run(Box::pin(model_client::send_chat_completion_with_options(

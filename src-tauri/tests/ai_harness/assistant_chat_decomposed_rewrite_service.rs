@@ -10,6 +10,126 @@ use storytelling_ai_canvas_lib::services::ai_harness::assistant_chat::{
 use storytelling_ai_canvas_lib::services::ai_harness::document_sections::detect_document_sections;
 use storytelling_ai_canvas_lib::services::project_store::project_lifecycle;
 
+/// A strict replay ensures repair attempts do not silently consume another target's response.
+fn reviewed_rewrite(
+    content: &str,
+    replies: Vec<String>,
+    creative: serde_json::Value,
+) -> storytelling_ai_canvas_lib::models::ai_harness_assistant_chat::AssistantChatResponse {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project_lifecycle::create_project(parent.path(), "Reviewed sections").unwrap();
+    let request: AssistantChatRequest = serde_json::from_value(serde_json::json!({
+        "project_path":project.path, "story_id":"story-main", "document_id":"chapter-1",
+        "question":"Rewrite the entire chapter and revamp the story.",
+        "sampling_mode":"drafting","creative":creative,"model_responses":replies,
+        "loaded_document":{"story_id":"story-main","document_id":"chapter-1","title":"Opening",
+            "content":content,"word_count":12,"scene_count":2}
+    }))
+    .unwrap();
+    tauri::async_runtime::block_on(crate::chat_provider::chat(true, ask_assistant_chat, request))
+        .unwrap()
+}
+
+/// Repeated headings are valid. The second copy must not resolve to the first or split the emoji.
+#[test]
+fn repeated_sections_have_independent_utf16_hunks_and_preserve_crlf_seams() {
+    let source = "# Bridge 🌙\r\nThe same moon rises.\r\n\r\n".repeat(2);
+    let ids = ["section-1", "section-2"];
+    let result = reviewed_rewrite(
+        &source,
+        vec![
+            semantic_contract_response(),
+            analysis_response(&ids),
+            plan_response(&ids),
+            blueprint_response(),
+            section_response("imprecise original", "# Bridge 🌙\nA new moon rises.\n\n"),
+            blueprint_response(),
+            "# Bridge 🌙\nClouds hide the moon.".into(),
+        ],
+        serde_json::Value::Null,
+    );
+    let mut units = source.encode_utf16().collect::<Vec<_>>();
+    let staged = result.staged_edit.expect("both repeated sections are unambiguous");
+    assert_eq!(staged.hunks.len(), 2);
+    for hunk in staged.hunks.iter().rev() {
+        let range = hunk.range_start..hunk.range_end;
+        assert_eq!(String::from_utf16(&units[range.clone()]).unwrap(), hunk.original_text);
+        units.splice(range, hunk.replacement_text.encode_utf16());
+    }
+    assert_eq!(
+        String::from_utf16(&units).unwrap(),
+        "# Bridge 🌙\r\nA new moon rises.\r\n\r\n# Bridge 🌙\r\nClouds hide the moon.\r\n\r\n"
+    );
+}
+
+/// A refusal, a structured failure and a mixed retrieval/edit response cannot become prose.
+#[test]
+fn unsafe_recovered_responses_never_stage_section_prose() {
+    let source = "The valley looked peaceful.\n\n***\n\nThe river ran beneath the old bridge.";
+    let ids = ["section-1", "section-2"];
+    let mut error: serde_json::Value =
+        serde_json::from_str(&section_response(source, "A false rewrite.")).unwrap();
+    error["status"] = serde_json::json!("error");
+    error["proposed_actions"] = serde_json::json!([]);
+    error["user_visible_text"] = serde_json::json!("Something went terribly wrong.");
+    let mut mixed: serde_json::Value =
+        serde_json::from_str(&section_response(source, "A false rewrite.")).unwrap();
+    mixed["proposed_actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"action_type":"request_context_documents","documents":[]}));
+    let response = reviewed_rewrite(
+        source,
+        vec![
+            semantic_contract_response(),
+            analysis_response(&ids),
+            plan_response(&ids),
+            blueprint_response(),
+            "The valley lay still.".into(),
+            blueprint_response(),
+            "I cannot help with that request.".into(),
+            error.to_string(),
+            mixed.to_string(),
+        ],
+        serde_json::Value::Null,
+    );
+    assert!(response.staged_edit.is_none());
+    // Even a valid first action must stay out of a partially failed batch.
+    assert!(response.parsed_response.proposed_actions.is_empty());
+    assert_eq!(response.decomposed_rewrite.unwrap().status, "error");
+}
+
+/// The explicit action carries the reviewed brief through all phases. Model text may omit
+/// the scene break, but its absence must not collapse the author's separate scenes.
+#[test]
+fn broad_revision_retains_creative_brief_and_scene_divider() {
+    let source = "They waited for dawn.\r\n\r\n***\r\n\r\nCold rain fell.";
+    let ids = ["section-1", "section-2"];
+    let response = reviewed_rewrite(
+        source,
+        vec![
+            semantic_contract_response(),
+            analysis_response(&ids),
+            plan_response(&ids),
+            blueprint_response(),
+            "They watched the sky.".into(),
+            blueprint_response(),
+            "Clouds filled the valley.\nThunder rolled.".into(),
+        ],
+        serde_json::json!({"action":"revise","focus":"motivation","reuse":{"label":"Idea","text":"Preserve the search for home."}}),
+    );
+    let prompt = &response.prepared_request.messages[1].content;
+    assert!(
+        prompt.contains("character's motivation")
+            && prompt.contains("Preserve the search for home.")
+    );
+    let hunks = response.staged_edit.unwrap().hunks;
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0].original_text, "They waited for dawn.");
+    assert_eq!(hunks[1].original_text, "Cold rain fell.");
+    assert_eq!(hunks[1].replacement_text, "Clouds filled the valley.\r\nThunder rolled.");
+}
+
 /// Checks that document sections group initial title with first body section.
 #[test]
 fn document_sections_group_initial_title_with_first_body_section() {

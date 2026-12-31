@@ -108,21 +108,20 @@ function summarizeBudget(
   if (!hasActiveDocument) warnings.push('Open a document to estimate active manuscript context.');
   if (includedCount === 0) warnings.push('No extra context entries are selected.');
   if (estimatedInputTokens > contextLimit) {
-    warnings.push('Selected context exceeds the model limit; full documents were not truncated.');
+    warnings.push('Check the request preview to see which excerpts fit.');
     return {
       summary: {
         severity: 'over_limit',
-        message: 'Context exceeds the configured model limit.',
+        message: 'The source estimate exceeds the configured window.',
       },
       warnings,
     };
   }
   if (estimatedInputTokens * 100 >= contextLimit * 80) {
-    warnings.push('Context is close to the configured model limit.');
     return {
       summary: {
         severity: 'warning',
-        message: 'Context is close to the configured model limit.',
+        message: 'The source estimate is close to the window. Review the request before sending.',
       },
       warnings,
     };
@@ -130,7 +129,7 @@ function summarizeBudget(
   return {
     summary: {
       severity: 'ok',
-      message: 'Context fits within the configured model limit.',
+      message: 'Rough source size only. Review the request for approved excerpts and instructions.',
     },
     warnings,
   };

@@ -11,6 +11,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  firstRequestBudget,
   manageCapture,
   sourceIdentity,
   type AiOperationSession,
@@ -241,9 +242,12 @@ export function AiOperationReview({
     return () => window.clearTimeout(timer);
   }, [review]);
   if (!review) return null;
-  const { preview, scope, id } = review;
+  const { preview: prepared, scope, id } = review;
+  const route = review.selectedRoute ?? prepared?.execution.route ?? '';
+  const preview = prepared && { ...prepared, budget: firstRequestBudget(prepared, route) };
+  const overBudget = preview?.budget.phase &&
+    (preview.budget.shortfall > 0 || !preview.budget.output_tokens);
   const expired = !!preview && clock >= review.expiresAt;
-  const route = review.selectedRoute ?? preview?.execution.route ?? '';
   const routeAvailable = preview?.routes.includes(route);
   const draft = sceneDraft?.id === id ? sceneDraft.policy : null;
   const choices = [...(preview?.included ?? []), ...(preview?.omitted ?? [])].filter((item) => {
@@ -367,7 +371,11 @@ export function AiOperationReview({
                 (preview.history.length ? (
                   <details>
                     <summary>Conversation history · {preview.history.length} turns</summary>
-                    <p>Older turns may be trimmed to fit the model’s context limit.</p>
+                    {preview.budget.omitted_history == null ? (
+                      <p>Older turns may be trimmed to fit the model’s context limit.</p>
+                    ) : (
+                      <p>Oldest turns omitted from the first request · {preview.budget.omitted_history}</p>
+                    )}
                     {preview.history.map((turn, index) => (
                       <pre key={index}>
                         {turn.role}: {turn.text}
@@ -384,11 +392,34 @@ export function AiOperationReview({
                 </>
               )}
               <p>Context limit {preview.context_limit} tokens</p>
+              {preview.budget.phase && (
+                <>
+                  <h4>
+                    First request · {preview.budget.phase === 'chat' ? 'Chat' :
+                      preview.budget.phase === 'contract' ? 'Rewrite plan' : 'Section plan'}
+                  </h4>
+                  {preview.budget.target && (
+                    <p style={{ overflowWrap: 'anywhere' }}>
+                      Target · {preview.budget.target.title} · {preview.budget.target.story_id}/
+                      {preview.budget.target.document_id}
+                    </p>
+                  )}
+                  <p>
+                    The estimate counts one token per UTF-8 byte plus message framing. It includes
+                    the system instructions ({preview.budget.instruction_tokens} tokens).
+                    Later requests are checked separately.
+                  </p>
+                </>
+              )}
               <p>
                 {Object.entries(preview.settings)
                   .map(
                     ([name, value]) =>
-                      name.replace(/_/g, ' ') + ' ' + String(value ?? 'unavailable'),
+                      // Native sampling settings are f32 values, expanded to doubles over IPC.
+                      name.replace(/_/g, ' ') + ' ' +
+                      (typeof value === 'number' && !Number.isInteger(value)
+                        ? Number(value.toPrecision(7))
+                        : String(value ?? 'unavailable')),
                   )
                   .join(' · ')}
               </p>
@@ -397,10 +428,16 @@ export function AiOperationReview({
                 {preview.budget.input_tokens} · Output {preview.budget.output_tokens} · Margin{' '}
                 {preview.budget.margin}
               </p>
+              {preview.budget.phase && (
+                <p>
+                  Minimum reply {preview.budget.minimum_output} · Requested limit{' '}
+                  {preview.budget.preferred_output}
+                </p>
+              )}
               {preview.budget.shortfall > 0 && (
                 <p role="alert">
-                  Short by {preview.budget.shortfall} tokens. Narrow the scope or choose a larger
-                  window.
+                  Short by {preview.budget.shortfall} tokens.
+                  {!preview.budget.phase && ' Narrow the scope or choose a larger window.'}
                 </p>
               )}
             </section>
@@ -739,8 +776,61 @@ export function AiOperationReview({
                 </PagedSources>
               </fieldset>
             )}
+            {!review.askSelection && !scope.confirmed_only && scope.mode !== 'active' &&
+              !preview.continuation && preview.creative?.action !== 'ask' &&
+              preview.creative?.action !== 'explore' && (
+              <section className="model-profile-form-section">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={!!scope.allow_followups}
+                    disabled={!!draft}
+                    onChange={(event) =>
+                      session.refresh(id, { ...scope, allow_followups: event.target.checked })
+                    }
+                  />
+                  Allow full-document follow-ups
+                </label>
+                {scope.allow_followups ? (
+                  <>
+                    <p>
+                      The model can see this list and request any listed document in full,
+                      including unsaved edits, without another approval.
+                    </p>
+                    <h4>Follow-up catalog · {preview.catalog?.length ?? 0}</h4>
+                    {preview.catalog?.length ? (
+                      <ul style={{ overflowWrap: 'anywhere' }}>
+                        {preview.catalog.map((doc) => (
+                          <li key={JSON.stringify([doc.story_id, doc.document_id])}>
+                            {doc.title} · {doc.story_id}/{doc.document_id} · {doc.document_type} ·{' '}
+                            {doc.status} · {doc.kind || 'No kind'} · {doc.pinned ? 'Pinned' : 'Unpinned'}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p>No additional full documents are available.</p>
+                    )}
+                    {!!preview.catalog_omitted && (
+                      <p>
+                        {preview.catalog_omitted} more outside the catalog limit. Narrow the scope
+                        to review a different list.
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p>
+                    Excerpts only for supporting sources, except full pins. No additional
+                    document titles or bodies can be requested.
+                  </p>
+                )}
+              </section>
+            )}
             <SourceEvidence
-              evidence={preview.evidence}
+              evidence={preview.evidence?.map((item, index) =>
+                preview.budget.omitted_evidence?.includes(index)
+                  ? { ...item, reason: 'Omitted from the first request for space. ' + item.reason }
+                  : item,
+              )}
               heading="Planned excerpts"
               action="Cancel preview and open source"
               onOpenCitation={
@@ -754,7 +844,7 @@ export function AiOperationReview({
             />
             {!review.askSelection && !scope.confirmed_only && (
               <p>
-                Available sources can be requested later. Excluding a note also excludes its facts.
+                Excluding a note also excludes its facts.
                 Include required pins or unpin them before sending.
               </p>
             )}
@@ -846,7 +936,7 @@ export function AiOperationReview({
           <button
             type="button"
             className="btn-primary"
-            disabled={!preview || !!preview.blockers.length || !routeAvailable || !!draft}
+            disabled={!preview || !!preview.blockers.length || !routeAvailable || !!draft || !!overBudget}
             onClick={() => {
               if (preview) void session.approve(id, route);
             }}

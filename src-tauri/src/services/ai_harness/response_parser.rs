@@ -41,7 +41,16 @@ fn strip_markdown_fence(raw: &str) -> String {
 fn extract_json_object(raw: &str) -> Result<&str, serde_json::Error> {
     let start = raw.find('{').unwrap_or(0);
     let end = raw.rfind('}').map(|index| index + 1).unwrap_or(raw.len());
-    serde_json::from_str::<serde_json::Value>(&raw[start..end]).map(|_| &raw[start..end])
+    // A model can emit the closing brace first. Keep that invalid reply on the normal
+    // parse-error path instead of slicing with inverted byte offsets.
+    let candidate = raw.get(start..end).unwrap_or(raw);
+    serde_json::from_str::<serde_json::Value>(candidate).map(|_| candidate)
+}
+
+/// A reversed pair, including non-ASCII noise between the delimiters, must not panic.
+#[test]
+fn reversed_json_delimiters_return_a_parse_error() {
+    assert!(parse_structured_response("} unfinished 🌙 {").is_err());
 }
 
 /// Implements the escape raw control characters in json strings operation for Response parser.

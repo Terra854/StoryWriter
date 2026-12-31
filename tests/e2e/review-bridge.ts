@@ -78,7 +78,8 @@ export async function installReviewBridge(
       replacementText: 'tolled once',
       status: 'pending',
     };
-    let release: (() => void) | undefined;
+    // Cancelling a queued approval must leave a different chapter's active reply pending.
+    const releases = new Map<string, () => void>();
     let calls = 0;
     let saves = 0;
     const requests: string[] = [];
@@ -101,7 +102,7 @@ export async function installReviewBridge(
               input?: { max_words: number; include_following: boolean };
               selection?: { start: number; end: number; text: string };
             };
-            execution?: { profile_id: string };
+            execution?: { profile_id: string; operation_id: string };
             operationId?: string;
             action?: string;
             draft?: { content: string };
@@ -251,7 +252,7 @@ export async function installReviewBridge(
               // Stop resolves the first call with a deliberately late proposal.
               if (scenario === 'single' && calls === 1)
                 await new Promise<void>((resolve) => {
-                  release = resolve;
+                  releases.set(args.execution!.operation_id, resolve);
                 });
               return {
                 assistant_message: {
@@ -281,7 +282,10 @@ export async function installReviewBridge(
               };
             }
             case 'cancel_ai_operation':
-              release?.();
+              if (args.operationId) {
+                releases.get(args.operationId)?.();
+                releases.delete(args.operationId);
+              }
               return 'cancelled';
             case 'save_batch':
               return { records: [], damaged: 0 };

@@ -266,7 +266,10 @@ async fn run_assistant_chat(
         .as_ref()
         .map(|profile| profile.context_limit)
         .unwrap_or(DEFAULT_CONTEXT_LIMIT);
-    if should_use_decomposed_broad_rewrite(&question, sampling_mode, model_profile.as_ref()) {
+    if should_use_decomposed_broad_rewrite(&question, sampling_mode, model_profile.as_ref())
+        || (super::assistant_rewrite_decomposition::explicit_broad_revision(&request)
+            && model_profile.as_ref().is_some_and(profile_uses_large_task_decomposition))
+    {
         return run_decomposed_broad_rewrite(DecomposedRewriteInput {
             root,
             request,
@@ -475,6 +478,17 @@ async fn run_assistant_chat(
             interpretation.response.warnings.push(reason);
         }
         let schema_error = assistant_strict_schema_error(&raw_response, &interpretation);
+        // A malformed retrieval response must not turn into an unrestricted repair
+        // pass. A naked needs_context status cannot authorize an accompanying edit.
+        if super::disclosure::pinned_profile().is_some() {
+            let asks =
+                interpretation.response.proposed_actions.iter().any(action_is_context_request);
+            if (schema_error.is_some() && asks)
+                || (interpretation.response.status == "needs_context" && !asks)
+            {
+                return Err("invalid_context_request".into());
+            }
+        }
         if let Some(schema_error) = schema_error.as_ref() {
             if can_request_model_repair(
                 pass_index,
@@ -513,6 +527,17 @@ async fn run_assistant_chat(
             &assembly.active_document.document_id,
         );
         let should_continue = added_count > 0 && pass_index + 1 < MAX_ASSISTANT_MODEL_PASSES;
+        // A denied, duplicate or exhausted tool call is terminal. Never offer an edit
+        // or a repair pass based on a source the provider did not receive.
+        if retrieval_step.is_some()
+            && !should_continue
+            && super::disclosure::pinned_profile().is_some()
+        {
+            return Err(
+                "context_unavailable: repeated, excluded, oversized or exhausted source request"
+                    .into(),
+            );
+        }
         if let Some(mut retrieval_step) = retrieval_step {
             retrieval_step.continued = should_continue;
             if added_count > 0 {
@@ -721,6 +746,7 @@ async fn run_semantic_broad_markdown_rewrite(
 
     let contract_prepared_request = build_semantic_contract_prepared_request(
         &assembly,
+        build_document_catalog(&assembly.workspace),
         &question,
         &working_request.conversation_turns,
         context_limit,
@@ -1102,6 +1128,64 @@ fn assistant_response_is_single_json_payload(raw: &str) -> bool {
     body.starts_with('{') && body.ends_with('}')
 }
 
+/// Render direct chat locally from the frozen preview. This deliberately shares both
+/// production renderers, including the contract-first path for a broad direct rewrite.
+pub(super) fn preview_first_request(
+    request: &mut AssistantChatRequest,
+    workspace: ProjectWorkspace,
+    catalog: &[AssistantAvailableDocument],
+    candidates: &[ContextEntryCandidate],
+    profile: &ModelProfile,
+) -> Result<(AssistantPreparedRequest, usize), String> {
+    let question =
+        required_text(&request.question, "Ask a question before sending it to the assistant.")?;
+    let mode = creative::prepare(request)?;
+    let loaded = request.loaded_document.as_ref().ok_or("target_required")?;
+    let document = super::context_assembly::loaded_document_content(request, loaded)?;
+    let limit = profile.context_limit;
+    let assembly = super::context_assembly::assemble_frozen(
+        workspace, request, document, candidates, limit, WORKFLOW,
+    );
+    let contract = if should_use_semantic_broad_markdown_rewrite(&question, mode, Some(profile)) {
+        let first = build_semantic_contract_prepared_request(
+            &assembly,
+            catalog.to_vec(),
+            &question,
+            &request.conversation_turns,
+            limit,
+            Some(profile),
+        );
+        if first.context_plan.budget.as_ref().is_some_and(|plan| plan.shortfall > 0) {
+            return Ok((first, 0));
+        }
+        Some(first)
+    } else {
+        None
+    };
+    // A direct rewrite must be able to render its mandatory second prompt even
+    // before adding the model's variable contract. Never spend a first call when
+    // the fixed instructions and required sources alone make that impossible.
+    let draft = build_prepared_request(
+        assembly.active_document,
+        catalog.to_vec(),
+        assembly.context_plan,
+        assembly.context_candidates,
+        &question,
+        request,
+        limit,
+        Some(profile),
+        None,
+        None,
+        mode,
+    );
+    if let Some(first) = contract {
+        let lower_bound = draft.context_plan.budget.as_ref().ok_or("budget_exceeded")?;
+        Ok((first, lower_bound.shortfall))
+    } else {
+        Ok((draft, 0))
+    }
+}
+
 /// Implements the build prepared request operation for Assistant chat.
 fn build_prepared_request(
     active_document: AssistantActiveDocument,
@@ -1118,23 +1202,7 @@ fn build_prepared_request(
 ) -> AssistantPreparedRequest {
     let instruction_pack = instruction_pack_for_workflow(WORKFLOW)
         .expect("assistant chat instruction pack must exist");
-    let catalog_block = document_catalog
-        .iter()
-        .map(|document| {
-            let kind = document.kind.as_deref().unwrap_or("none");
-            format!(
-                "- [{}] {}/{} | {} | status {} | kind {} | pinned {}",
-                document.document_type,
-                document.story_id,
-                document.document_id,
-                document.title,
-                document.status,
-                kind,
-                document.pinned
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let catalog_block = document_catalog_block(&document_catalog);
     let brief = creative::brief(request);
     let render = |context_block: &str| {
         if sampling_mode == AssistantSamplingMode::Advice {
@@ -1222,6 +1290,8 @@ fn build_prepared_request(
         role: "system".to_string(),
         content: if sampling_mode == AssistantSamplingMode::Advice {
             creative::ADVICE_SYSTEM.to_owned()
+        } else if document_catalog.is_empty() {
+            format!("{}\n\nNo document retrieval is available for this request. Do not request more documents. Use only the supplied material.", instruction_pack.system_prompt)
         } else {
             instruction_pack.system_prompt
         },
@@ -1256,12 +1326,12 @@ fn build_prepared_request(
 /// Implements the build semantic contract prepared request operation for Assistant chat.
 fn build_semantic_contract_prepared_request(
     assembly: &AssistantContextAssembly,
+    document_catalog: Vec<AssistantAvailableDocument>,
     question: &str,
     conversation_turns: &[AssistantConversationTurn],
     context_limit: usize,
     model_profile: Option<&ModelProfile>,
 ) -> AssistantPreparedRequest {
-    let document_catalog = build_document_catalog(&assembly.workspace);
     let mut candidates = assembly.context_candidates.clone();
     let catalog_block = document_catalog_block(&document_catalog);
     let story_function_ledger = story_function_ledger_block(&assembly.document.content);
@@ -2493,24 +2563,71 @@ pub(crate) fn build_document_catalog(
 pub(crate) fn checked_context_requests(
     actions: &[Value],
 ) -> Result<Vec<AssistantContextDocumentRequest>, String> {
+    if !actions.iter().any(action_is_context_request) {
+        return Ok(Vec::new());
+    }
+    // Every request consumes a distinct owner in the bounded catalog. Reject mixed
+    // proposals before adding even one body or evaluating a replacement.
+    const MAX: usize = super::memory_scope::MAX_FOLLOWUP_DOCUMENTS;
+    if actions.len() > MAX || !actions.iter().all(action_is_context_request) {
+        return Err("ambiguous_context_request".into());
+    }
     let mut requests = Vec::new();
-    for action in actions.iter().filter(|action| action_is_context_request(action)) {
+    for action in actions {
+        if action.get("action_type").is_some() && action.get("type").is_some()
+            || action.get("replacement_text").is_some()
+            || ambiguous_owner(action)
+        {
+            return Err("ambiguous_context_request".into());
+        }
         let mut expected = None;
         for field in ["documents", "document_paths", "document_ids", "documentIds"] {
             if let Some(value) = action.get(field) {
                 let count = value.as_array().ok_or("invalid_context_request")?.len();
-                if expected.replace(count).is_some() {
+                if count == 0 || count > MAX - requests.len() || expected.replace(count).is_some() {
                     return Err("ambiguous_context_request".into());
                 }
             }
         }
         let parsed = context_documents_from_action(action);
-        if parsed.is_empty() || parsed.len() != expected.unwrap_or(1) {
+        if parsed.is_empty()
+            || parsed.len() != expected.unwrap_or(1)
+            || parsed.len() > MAX - requests.len()
+            || parsed.iter().any(|d| d.story_id.len() > 512 || d.document_id.len() > 512)
+        {
             return Err("invalid_context_request".into());
         }
         requests.extend(parsed);
     }
     Ok(requests)
+}
+
+/// A qualified owner is one representation. Never prefer a nested key or array
+/// when a second, potentially conflicting path or ID is supplied alongside it.
+fn ambiguous_owner(value: &Value) -> bool {
+    let nested = usize::from(value.get("source_key").is_some())
+        + usize::from(value.get("source").is_some_and(Value::is_object));
+    let batches = ["documents", "document_paths", "document_ids", "documentIds", "document"]
+        .iter()
+        .filter(|field| value.get(**field).is_some())
+        .count();
+    let ids = [
+        "document_path",
+        "documentPath",
+        "document_id",
+        "documentId",
+        "entry_id",
+        "entryId",
+        "path",
+    ]
+    .iter()
+    .filter(|field| value.get(**field).is_some())
+    .count();
+    let owners =
+        ["story_id", "storyId"].iter().filter(|field| value.get(**field).is_some()).count();
+    nested + batches + ids > 1
+        || owners > 1
+        || ((owners > 0 || value.get("project_id").is_some()) && nested + batches > 0)
 }
 
 /// Implements the context documents from action operation for Assistant chat.
@@ -2563,6 +2680,9 @@ fn context_documents_from_action(action: &Value) -> Vec<AssistantContextDocument
 
 /// Implements the context document from value operation for Assistant chat.
 fn context_document_from_value(value: &Value) -> Option<AssistantContextDocumentRequest> {
+    if ambiguous_owner(value) {
+        return None;
+    }
     // An explicit project identity must never fall through to a less specific slug.
     if let Some(raw) = value
         .get("source_key")
@@ -2716,6 +2836,11 @@ pub(crate) fn apply_requested_context_documents(
         };
         document.story_id = catalog_document.story_id.clone();
         document.document_id = catalog_document.document_id.clone();
+        if super::disclosure::pinned_profile().is_some() {
+            // Provider-controlled reasons and priorities are not instructions or pins.
+            document.reason = None;
+            document.priority = None;
+        }
         if let Some(reason) =
             super::disclosure::followup_blocker(&document.story_id, &document.document_id)
         {
@@ -2784,7 +2909,11 @@ fn matching_catalog_document<'a>(
             candidate.story_id == document.story_id && candidate.document_id == document.document_id
         })
         .or_else(|| {
-            if document.story_id != "world-entry" || document.document_id.starts_with("entry_") {
+            // The displayed identifier is authoritative for approved desktop calls.
+            if super::disclosure::pinned_profile().is_some()
+                || document.story_id != "world-entry"
+                || document.document_id.starts_with("entry_")
+            {
                 return None;
             }
             let prefixed_id = format!("entry_{}", document.document_id);
@@ -3326,10 +3455,14 @@ fn action_is_stage_text_edit(action: &Value) -> bool {
 
 /// Implements the action is context request operation for Assistant chat.
 fn action_is_context_request(action: &Value) -> bool {
-    matches!(
-        action_type(action).as_str(),
-        "request_context_documents" | "request_context_document" | "request_context"
-    )
+    // Inspect both spellings so an edit cannot hide a second conflicting type
+    // behind the parser's normal preference for action_type. Validation rejects it.
+    ["action_type", "type"].iter().any(|field| {
+        matches!(
+            action[*field].as_str().unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+            "request_context_documents" | "request_context_document" | "request_context"
+        )
+    })
 }
 
 /// Implements the action type operation for Assistant chat.

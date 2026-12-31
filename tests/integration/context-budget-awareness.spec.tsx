@@ -52,5 +52,7 @@ it('shows pre-request context budget in the assistant panel', () => {
   );
 
   expect(screen.getByLabelText('Context budget')).toBeInTheDocument();
-  expect(screen.getByText('1 included')).toBeInTheDocument();
+  expect(screen.getByText('1 candidate')).toBeInTheDocument();
+  expect(screen.getByText(/Rough source size only/)).toBeInTheDocument();
+  expect(screen.queryByText(/Context fits within/)).not.toBeInTheDocument();
 });

@@ -93,8 +93,33 @@ pub fn assemble_assistant_context(
     entries.retain(|entry| super::disclosure::permits("world-entry", &entry.id));
     let context_candidates =
         resolve_context_candidates(root, request, &entries, &document, question)?;
-    let (context_plan, context_candidates) =
-        build_context_plan(&document, &context_candidates, context_limit, workflow);
+    Ok(assemble_frozen(
+        project_lifecycle::read_workspace(root)?,
+        request,
+        document,
+        &context_candidates,
+        context_limit,
+        workflow,
+    ))
+}
+
+/// Preview already has a verified target, workspace and candidate set. Pack them exactly as
+/// dispatch does, without rescanning the library or fetching additional context.
+pub(super) fn assemble_frozen(
+    workspace: ProjectWorkspace,
+    request: &AssistantChatRequest,
+    document: ProjectDocumentContent,
+    candidates: &[ContextEntryCandidate],
+    context_limit: usize,
+    workflow: &str,
+) -> AssistantContextAssembly {
+    let (context_plan, context_candidates) = build_context_plan(
+        &document,
+        candidates,
+        context_limit,
+        workflow,
+        super::disclosure::pinned_profile().is_some_and(|p| p.decomposition_enabled),
+    );
     let active_uses_loaded_document = request.loaded_document.as_ref().is_some_and(|loaded| {
         loaded.story_id == document.story_id && loaded.document_id == document.document_id
     });
@@ -109,13 +134,13 @@ pub fn assemble_assistant_context(
         scene_count: document.scene_count,
     };
 
-    Ok(AssistantContextAssembly {
+    AssistantContextAssembly {
         document,
         active_document,
         context_plan,
         context_candidates,
-        workspace: project_lifecycle::read_workspace(root)?,
-    })
+        workspace,
+    }
 }
 
 /// Implements the read target document operation for Context assembly.
@@ -157,7 +182,7 @@ fn read_context_document(
 }
 
 /// Implements the loaded document content operation for Context assembly.
-fn loaded_document_content(
+pub(super) fn loaded_document_content(
     request: &AssistantChatRequest,
     loaded_document: &AssistantLoadedDocument,
 ) -> Result<ProjectDocumentContent, String> {
@@ -284,6 +309,18 @@ fn resolve_context_candidates(
     };
 
     for context_document in &request.context_documents {
+        // Initial pins were frozen as evidence. Only a later, catalog-authorized
+        // tool result may add a body, always from the matching reviewed snapshot.
+        if super::disclosure::pinned_profile().is_some()
+            && (context_document.source.as_deref() != Some("requested")
+                || super::disclosure::followup_blocker(&context_document.story_id, &context_document.document_id).is_some()
+                || !request.loaded_context_documents.iter().any(|snapshot| {
+                    snapshot.story_id == context_document.story_id
+                        && snapshot.document_id == context_document.document_id
+                }))
+        {
+            return Err("context_unavailable: source was not reviewed for follow-up".into());
+        }
         if !super::disclosure::permits(&context_document.story_id, &context_document.document_id) {
             return Err("scope_changed".into());
         }
@@ -425,12 +462,13 @@ fn upsert_context_candidate(
     candidates.push(candidate);
 }
 
-/// Implements the build context plan operation for Context assembly.
-fn build_context_plan(
+/// Use the selected route's target allowance at both preview and transport time.
+pub(super) fn build_context_plan(
     document: &ProjectDocumentContent,
     candidates: &[ContextEntryCandidate],
     context_limit: usize,
     workflow: &str,
+    decomposition_enabled: bool,
 ) -> (ContextAssemblyPlan, Vec<ContextEntryCandidate>) {
     let selection = super::disclosure::selection_context();
     let class = if selection.is_some() {
@@ -447,7 +485,7 @@ fn build_context_plan(
         // the entire manuscript here would discard every permitted optional excerpt.
         if let Some((cost, _)) = selection {
             cost
-        } else if super::disclosure::pinned_profile().is_some_and(|p| p.decomposition_enabled) {
+        } else if decomposition_enabled {
             document.content.len().min(context_limit / 2)
         } else {
             document.content.len()

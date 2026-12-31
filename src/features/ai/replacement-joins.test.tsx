@@ -34,6 +34,33 @@ function proposal(
   return { ...hunk, workflow, title: 'Edit', explanation: '', hunks: [hunk] };
 }
 
+/** An interrupted correction stays with its exact reply. It cannot silently replace a new
+ * proposal with identical provider IDs, and a failed restage must leave it editable. */
+it('keeps unfinished local corrections on navigation and clears only after restaging', () => {
+  const source = 'Mara ran.';
+  const make = () => stageInlineReview(source, proposal(source, 'ran', 'walked'), 'tab')!;
+  const first = make();
+  const later = make();
+  const revise = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  const view = (suggestion: typeof first) => (
+    <ReplacementReview suggestion={suggestion} onRevise={revise} onConfirm={vi.fn()} />
+  );
+  const ui = render(view(first));
+  fireEvent.click(ui.getByRole('button', { name: 'Edit replacement' }));
+  fireEvent.change(ui.getByLabelText('Replacement text'), { target: { value: 'hurried' } });
+  ui.rerender(view(later));
+  expect(ui.queryByLabelText('Replacement text')).not.toBeInTheDocument();
+  ui.rerender(view(first));
+  expect(ui.getByLabelText('Replacement text')).toHaveValue('hurried');
+  fireEvent.click(ui.getByText('Preview changes'));
+  expect(ui.getByLabelText('Replacement text')).toHaveValue('hurried');
+  fireEvent.click(ui.getByText('Preview changes'));
+  expect(ui.queryByLabelText('Replacement text')).not.toBeInTheDocument();
+  ui.rerender(view(later));
+  ui.rerender(view(first));
+  expect(ui.queryByLabelText('Replacement text')).not.toBeInTheDocument();
+});
+
 it.each([
   ['Mara ran home.', 'ran ', 'walked', 'walked ', 'Words'],
   ['Mara ran home.', ' ran', 'walked', ' walked', 'Words'],

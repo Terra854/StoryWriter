@@ -5,6 +5,7 @@
 import type { ManuscriptCursorPosition } from '../../shared/components/ManuscriptEditor';
 import { sourceOffset } from '../editor/scene-boundaries';
 import { dividesSourceUnit, validInsertion } from './inline-suggestion-review.cursor';
+import { matchesOccurrence } from './inline-suggestion-review.progress';
 import type {
   SelectionAiActionResponse,
   SelectionAiSuggestion,
@@ -223,7 +224,8 @@ function resolveHunkForContent(
     hunk.originalText === hunk.replacementText
   )
     return null;
-  if (dividesSourceUnit(content, start) || dividesSourceUnit(content, end)) return null;
+  if (dividesSourceUnit(content, start) || dividesSourceUnit(content, end) ||
+      !matchesOccurrence(content, hunk)) return null;
   if (!hunk.originalText && !insertion && (content.length !== 0 || start !== 0)) return null;
 
   if (content.slice(start, end) === hunk.originalText) {

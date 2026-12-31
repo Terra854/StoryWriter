@@ -1,5 +1,6 @@
 //! Build a single permitted view before rendering prompts. Preview state lives in memory only.
 pub use super::scene_scope::SelectionMode;
+mod chat_budget;
 use super::{
     execution::{Clock, MonotonicClock},
     request_identity::fingerprint,
@@ -50,6 +51,9 @@ pub struct Scope {
     /// Kept on this approval only, separate from search, planning and global scene defaults.
     #[serde(default)]
     pub confirmed_only: bool,
+    /// A source eligible for excerpts is never automatically eligible for a full-body request.
+    #[serde(default)]
+    pub allow_followups: bool,
     /// A mixed or undated active document requires its own full-document decision.
     #[serde(default)]
     pub allow_full_target: bool,
@@ -243,6 +247,9 @@ tokio::task_local! {static CURRENT: Approved;}
 // Audit section planning precedes the operation's task-local scope. Render its time
 // policy identically during that synchronous cost check without exposing any sources.
 tokio::task_local! {static PLANNING_SCENE: ScenePolicy;}
+// Only formatting context is available before authorization. A renderer must not
+// gain permission to read other documents just because an estimate was requested.
+tokio::task_local! {static PLANNING_CHAT: chat_budget::RenderContext;}
 /// Pending submissions are isolated from the context of already-running operations.
 pub static PREVIEWS: LazyLock<PreviewBook<MonotonicClock>> =
     LazyLock::new(|| PreviewBook::new(MonotonicClock::default()));
@@ -282,7 +289,11 @@ pub fn approved_candidates() -> Option<Vec<ContextEntryCandidate>> {
 
 /// Supply the exact previewed guide without reopening notes or mixing it into retrieval.
 pub(super) fn writing_guidance() -> Option<String> {
-    CURRENT.try_with(|a| a.writing_guidance.clone()).ok().flatten()
+    CURRENT
+        .try_with(|a| a.writing_guidance.clone())
+        .or_else(|_| PLANNING_CHAT.try_with(|plan| plan.guidance.clone()))
+        .ok()
+        .flatten()
 }
 
 /// Persisted reviews include the approved time interpretation. Independent
@@ -296,13 +307,17 @@ pub fn approved_scene() -> ScenePolicy {
 
 /// Keep the model instruction tied to the same single-use approval as the filtered facts.
 pub(super) fn confirmed_only() -> bool {
-    CURRENT.try_with(|approval| approval.confirmed_only).unwrap_or(false)
+    CURRENT
+        .try_with(|approval| approval.confirmed_only)
+        .or_else(|_| PLANNING_CHAT.try_with(|plan| plan.confirmed_only))
+        .unwrap_or(false)
 }
 
 /// While a selection is open, budget and render precisely the excerpt that was approved.
 pub(super) fn selection_context() -> Option<(usize, String)> {
     CURRENT
         .try_with(|a| a.evidence.selection.as_ref().map(|s| (s.bytes(), s.excerpt.clone())))
+        .or_else(|_| PLANNING_CHAT.try_with(|plan| plan.selection.clone()))
         .ok()
         .flatten()
 }
@@ -403,6 +418,9 @@ pub(super) fn verify_followups(
 pub(super) fn followup_blocker(story: &str, document: &str) -> Option<&'static str> {
     CURRENT
         .try_with(|a| {
+            if !a.catalog.iter().any(|d| d.story_id == story && d.document_id == document) {
+                return Some("not_found");
+            }
             let key = (story.to_owned(), document.to_owned());
             let Some(size) = a.evidence.body_sizes.get(&key) else { return Some("not_found") };
             if *size == 0 {
@@ -485,6 +503,7 @@ fn normalize(workflow: &str, input: Value) -> Result<Value, String> {
 
 /// Only permitted, frozen document snapshots are used for follow-up retrieval.
 struct Projection {
+    chat_sections: usize,
     writing_guidance: Option<String>,
     digest: String,
     project_id: String,
@@ -556,6 +575,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     let super::memory_scope::Snapshot {
         allowed,
         catalog,
+        catalog_omitted,
         world,
         included,
         omitted,
@@ -603,6 +623,16 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             "Start a request without reused output, or turn off confirmed knowledge only.".into(),
         );
     }
+    // The local guide verifier needed the full snapshots. Only a document listed in
+    // the reviewed roster may now remain available as a full-body tool result. The
+    // continuity planner also derives its chapter titles from these snapshots.
+    if let Some(snapshots) = input["loaded_context_documents"].as_array_mut() {
+        snapshots.retain(|snapshot| {
+            catalog.iter().any(|doc| {
+                snapshot["story_id"] == doc.story_id && snapshot["document_id"] == doc.document_id
+            })
+        });
+    }
     let digest = fingerprint(&(
         &request.workflow,
         &request.session_id,
@@ -624,17 +654,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         .saturating_add(input["question"].as_str().map_or(0, str::len))
         .saturating_add(input["instruction"].as_str().map_or(0, str::len));
     use crate::models::context::OutputClass;
-    let question = input["question"].as_str().unwrap_or_default();
-    let mode = input["sampling_mode"].as_str().unwrap_or_default().trim().to_lowercase();
-    let creative_action = input["creative"]["action"].as_str();
-    let broad = request.workflow == "chat"
-        && !input["selection_attachment"].is_object()
-        && creative_action.is_none()
-        && !matches!(mode.as_str(), "editing" | "edit" | "ask" | "ask_mode")
-        && (super::assistant_chat::question_requests_broad_story_edit(question)
-            || super::assistant_chat::question_requests_document_wide_edit(question));
     let class = match request.workflow.as_str() {
-        "chat" if broad => OutputClass::Prose,
         "chat" => OutputClass::Chat,
         "continuity" => OutputClass::Analysis,
         _ => OutputClass::Selection,
@@ -648,7 +668,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         .filter(|c| super::budget::required(c))
         .cloned()
         .collect::<Vec<_>>();
-    if !pins.is_empty()
+    if request.workflow != "chat" && !pins.is_empty()
         && super::budget::plan_budget(
             profile.context_limit,
             super::budget::evidence_block(&pins).len(),
@@ -685,18 +705,40 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
             .sum::<usize>(),
     );
     let plan = super::budget::plan_budget(profile.context_limit, total, class, None);
-    let split = (broad || request.workflow == "continuity")
+    let split = request.workflow == "continuity"
         && super::large_task_routing::profile_uses_large_task_decomposition(&profile);
-    let route = if split { "automatic" } else { "direct" }.to_owned();
-    if let Err(reason) = super::large_task_routing::route_by_budget(&required, split) {
-        blockers.push(reason);
-    }
-    let routes = match (split, required.shortfall) {
+    let mut route = if split { "automatic" } else { "direct" }.to_owned();
+    let mut routes = match (split, required.shortfall) {
         (true, 0) => vec!["automatic", "direct"],
         (true, _) => vec!["automatic"],
         _ => vec!["direct"],
     };
+    let project_id = workspace.project_id.clone();
+    let mut chat_sections = 0;
+    let mut direct_budget = None;
+    let budget = if request.workflow == "chat" {
+        let chat = chat_budget::plan(
+            &input, workspace, &profile, &request.scope, &catalog, &evidence,
+            writing_guidance.as_deref(), &mut blockers,
+        )?;
+        route = chat.default_route.into();
+        routes = chat.routes;
+        chat_sections = chat.sections;
+        if let Some(automatic) = chat.automatic {
+            direct_budget = Some(chat.direct);
+            automatic
+        } else {
+            chat.direct
+        }
+    } else {
+        if let Err(reason) = super::large_task_routing::route_by_budget(&required, split) {
+            blockers.push(reason);
+        }
+        json!({"estimated":true,"input_tokens":total,"output_tokens":plan.minimum,
+            "margin":plan.margin,"shortfall":plan.shortfall})
+    };
     let summary = json!({
+        "catalog":catalog,"catalog_omitted":catalog_omitted,
         "destination":profile.model_service_address,"model":profile.model_name,"context_limit":profile.context_limit,
         "settings":{"request_mode":profile.request_mode,"sampling_mode":input["sampling_mode"],
             "editing":profile.temperature_defaults.editing,"analysis":profile.temperature_defaults.analysis,
@@ -719,14 +761,14 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         } else { None },
         "evidence":evidence.anchors.iter().zip(&evidence.candidates).map(|(anchor,c)|json!({"anchor":anchor,"reason":c.reason})).collect::<Vec<_>>(),
         "temporal":request.scope.temporal,
-        "budget":{"estimated":true,"input_tokens":total,"output_tokens":plan.minimum,
-            "margin":plan.margin,"shortfall":plan.shortfall},
+        "budget":budget, "direct_budget":direct_budget,
         "expires_in_ms":PREVIEW_MS
     });
     Ok(Projection {
+        chat_sections,
         writing_guidance,
         digest,
-        project_id: workspace.project_id,
+        project_id,
         profile,
         input,
         allowed,
@@ -797,8 +839,7 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
     }
     // Narrow the pinned settings only after validating the original saved profile.
     let section_targets = if token.route == "direct" {
-        view.profile.decomposition_enabled = false;
-        view.profile.broad_rewrite_strategy = "full_document_markdown".into();
+        chat_budget::select_direct(&mut view.profile);
         0
     } else if workflow == "continuity" {
         let audit = serde_json::from_value(view.input.clone()).map_err(|_| "invalid_ai_request")?;
@@ -811,19 +852,8 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
             )
         })?
     } else {
-        let body = view.input["loaded_document"]["content"].as_str().unwrap_or_default();
-        let pins = view
-            .evidence
-            .candidates
-            .iter()
-            .filter(|c| super::budget::required(c))
-            .fold(0usize, |total, c| total.saturating_add(c.content.len()));
-        let allowance = super::assistant_rewrite_decomposition::rewrite_section_allowance(
-            view.profile.context_limit,
-            view.input["question"].as_str().map_or(0, str::len),
-            pins,
-        );
-        super::document_sections::bounded_sections(body, allowance)?.len()
+        // project() just re-rendered the selected split plan against the current snapshot.
+        view.chat_sections
     };
     let approved = Approved {
         writing_guidance: view.writing_guidance,

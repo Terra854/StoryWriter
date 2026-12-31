@@ -3,7 +3,7 @@ import type {
   SelectionAiSuggestion,
   SelectionAiSuggestionHunk,
 } from './selection-ai-actions.types';
-import { repetitionWarnings } from './replacement-joins.repetition';
+import { repetitionWarnings, repetitionWindow } from './replacement-joins.repetition';
 
 /** A provider cannot supply or acknowledge the local review through a JSON field. */
 export const joinedReview = Symbol('reviewed replacement boundaries');
@@ -155,9 +155,9 @@ export function inspectReplacements(content: string, suggestion: SelectionAiSugg
   let cursor = 0;
   let tail = '';
   const left = suggestion.hunks.map((hunk) => {
-    const gap = content.slice(Math.max(cursor, hunk.rangeStart - limit), hunk.rangeStart);
-    const before = (tail + gap).slice(-limit);
-    tail = (before + hunk.replacementText.slice(-limit)).slice(-limit);
+    const gap = content.slice(Math.max(cursor, hunk.rangeStart - repetitionWindow), hunk.rangeStart);
+    const before = (tail + gap).slice(-repetitionWindow);
+    tail = (before + hunk.replacementText.slice(-repetitionWindow)).slice(-repetitionWindow);
     cursor = hunk.rangeEnd;
     return before;
   });
@@ -166,22 +166,18 @@ export function inspectReplacements(content: string, suggestion: SelectionAiSugg
   let head = '';
   for (let i = suggestion.hunks.length - 1; i >= 0; i--) {
     const hunk = suggestion.hunks[i];
-    const gap = content.slice(hunk.rangeEnd, Math.min(cursor, hunk.rangeEnd + limit));
-    const after = (gap + head).slice(0, limit);
-    head = (hunk.replacementText.slice(0, limit) + after).slice(0, limit);
+    const gap = content.slice(hunk.rangeEnd, Math.min(cursor, hunk.rangeEnd + repetitionWindow));
+    const next = (gap + head).slice(0, repetitionWindow);
+    head = (hunk.replacementText.slice(0, repetitionWindow) + next).slice(0, repetitionWindow);
     cursor = hunk.rangeStart;
-    const before = left[i];
+    // Show the short visual context, but check repeated wording in the full bounded
+    // neighborhood, including text added by this same bulk decision.
+    const before = left[i].slice(-limit);
+    const after = next.slice(0, limit);
     const start = before.length > radius && !/[\uDC00-\uDFFF]/.test(before.charAt(1)) ? 1 : 0;
     const end = /[\uD800-\uDBFF]/.test(after.charAt(radius - 1)) ? limit : radius;
     rows[i] = inspect(hunk, before.slice(start), after.slice(0, end));
-    rows[i].warnings.push(
-      ...repetitionWarnings(
-        content,
-        hunk,
-        suggestion.hunks[i - 1]?.rangeEnd ?? 0,
-        suggestion.hunks[i + 1]?.rangeStart ?? content.length,
-      ),
-    );
+    rows[i].warnings.push(...repetitionWarnings(hunk, left[i], next));
   }
   return rows;
 }

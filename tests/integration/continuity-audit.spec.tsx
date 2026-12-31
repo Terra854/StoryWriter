@@ -6,6 +6,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 
 import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
+import { AiOperationStopped, AiPreviewCancelled } from '../../src/features/ai/ai-operation';
 import { renderApp } from './renderApp';
 
 /**
@@ -214,4 +215,14 @@ it('runs continuity audit from the left activity panel using the current loaded 
   expect(
     within(panel).getByText('Clarify whether this is a deliberate exception.'),
   ).toBeInTheDocument();
+
+  // An unsuccessful replacement cannot erase a previous review or its inline anchors.
+  for (const error of [new AiPreviewCancelled(), new AiOperationStopped(), new Error('Busy')]) {
+    onRunContinuityAudit.mockRejectedValueOnce(error);
+    fireEvent.click(within(panel).getByRole('button', { name: 'Run audit' }));
+    expect(within(panel).getByText(/Showing findings from the previous audit/)).toBeVisible();
+    await waitFor(() => expect(within(panel).getByRole('button', { name: 'Run audit' })).toBeEnabled());
+    expect(within(panel).getByText('Lyra leaves despite canon context.')).toBeInTheDocument();
+  }
+  expect(within(panel).getByText(/Busy/)).toBeVisible();
 });

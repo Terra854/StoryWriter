@@ -4,12 +4,14 @@ import { sourceOffset } from '../editor/scene-boundaries';
 import type { InlineSuggestionReviewSuggestion } from './inline-suggestion-review.types';
 import { joinedReview, type JoinedReplacement } from './replacement-joins';
 import { decisionGroups } from './inline-suggestion-review.decisions';
+import { correctionDraft } from './inline-suggestion-review.progress';
+import { useSurfaceDraft } from '../workspace/private-drafts';
 import './replacement-review.css';
 
 /** Corrections return to the existing review lifecycle, never to the model or editor. */
 interface ReviewProps {
   suggestion: InlineSuggestionReviewSuggestion;
-  onRevise: (hunkId: string, text: string) => void;
+  onRevise: (hunkId: string, text: string) => boolean | void;
   onConfirm: (hunkId?: string) => void;
 }
 
@@ -33,6 +35,7 @@ export function ReplacementReview({ suggestion, onRevise, onConfirm }: ReviewPro
       )}
       {joins.map((combined, index) => {
         const join = combined.individual ?? combined;
+        const draft = correctionDraft(suggestion, join.id, join.replacement);
         const different =
           join.before !== combined.before ||
           join.after !== combined.after ||
@@ -69,6 +72,8 @@ export function ReplacementReview({ suggestion, onRevise, onConfirm }: ReviewPro
                 </button>
               )}
               <EditReplacement
+                key={draft.key}
+                draft={draft}
                 join={join}
                 original={suggestion.hunks[index].originalText}
                 onRevise={onRevise}
@@ -118,17 +123,27 @@ function updateProposal(raw: string, next: string) {
 
 /** A modal keeps Accept and editor shortcuts separate from an unfinished manual correction. */
 function EditReplacement({
+  draft,
   join,
   original,
   onRevise,
 }: {
+  draft: ReturnType<typeof correctionDraft>;
   join: JoinedReplacement;
   original: string;
   onRevise: ReviewProps['onRevise'];
 }) {
   const dialog = useRef<ComponentRef<'dialog'>>(null);
-  const [text, setText] = useState<string | null>(null);
+  const [text, setText] = useState<string | null>(draft.text);
   const editing = text !== null;
+  const dirty = editing && text !== join.replacement;
+  const markDraft = useSurfaceDraft(dirty, 'AI replacement');
+  const [failed, setFailed] = useState(false);
+  const close = () => {
+    draft.update(null);
+    setText(null);
+    setFailed(false);
+  };
   useEffect(() => {
     if (!editing) return;
     const node = dialog.current;
@@ -145,14 +160,23 @@ function EditReplacement({
         <dialog
           ref={dialog}
           aria-label="Edit replacement"
-          onCancel={() => setText(null)}
+          onCancel={(event) => {
+            if (dirty) event.preventDefault();
+            else close();
+          }}
+          onInputCapture={markDraft}
           onKeyDown={(event) => event.stopPropagation()}
         >
           <label>
             Replacement text
             <textarea
               value={text}
-              onChange={(event) => setText(updateProposal(text, event.target.value))}
+              onChange={(event) => {
+                const next = updateProposal(text, event.target.value);
+                draft.update(next);
+                setText(next);
+                setFailed(false);
+              }}
             />
           </label>
           <p className="joined-passage">
@@ -160,17 +184,18 @@ function EditReplacement({
             <mark>{text}</mark>
             {join.after}
           </p>
+          {failed && <p role="alert">The target changed. Copy your correction before leaving.</p>}
           <div className="ai-staged-edit-actions">
-            <button type="button" onClick={() => setText(null)}>
-              Cancel
+            <button type="button" onClick={close}>
+              {dirty ? 'Discard correction' : 'Cancel'}
             </button>
             <button
               type="button"
               className="primary"
               disabled={!text.trim() || text === original || text === join.replacement}
               onClick={() => {
-                setText(null);
-                onRevise(join.id, text);
+                if (onRevise(join.id, text) === false) setFailed(true);
+                else close();
               }}
             >
               Preview changes

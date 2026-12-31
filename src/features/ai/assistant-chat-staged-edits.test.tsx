@@ -11,6 +11,7 @@ import { expect, it, vi } from 'vitest';
 import { AssistantChatView } from './assistant-chat';
 import { assistantStagedEditFromResponse } from './assistant-chat.store';
 import type { AssistantChatResponse } from './assistant-chat.types';
+import { bindReviewOrigin, ReviewProgress } from './inline-suggestion-review.progress';
 
 /**
  * Stores the active Document value used by the Assistant chat staged edits workflow.
@@ -316,4 +317,34 @@ it('separates optional advice from rejection and manual regeneration', async () 
   await waitFor(() => expect(onAsk).toHaveBeenCalledTimes(2));
   expect(onAsk.mock.calls[1][0]).toBe('Review this sentence.');
   expect(onAsk.mock.calls[1][1]).toEqual([]);
+});
+
+/** A retained chat response is useful context, never an invitation to apply a finished diff. */
+it('leaves a completed review visible without an actionable old message button', () => {
+  const session = new ReviewProgress();
+  const pending = bindReviewOrigin(
+    { ...response.staged_edit!, targetId: 'original' },
+    activeDocument.content,
+  );
+  session.remember(pending);
+  session.finish(pending, 'rejected');
+  const message = response.assistant_message;
+  const stored = { [message.id + '-' + message.created_at + '-0']: pending };
+  const props = {
+    activeDocument,
+    contextCandidates: [],
+    messages: [message],
+    onStagedEditsChange: vi.fn(),
+    onAsk: vi.fn(),
+  };
+  const ui = render(
+    <AssistantChatView {...props} stagedEditsByMessageKey={session.messages(stored, 'original')} />,
+  );
+  expect(screen.getByText('Review complete')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Review changes' })).not.toBeInTheDocument();
+  ui.rerender(
+    <AssistantChatView {...props} stagedEditsByMessageKey={session.messages(stored, 'reloaded')} />,
+  );
+  expect(screen.getByText('Earlier draft')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Review changes' })).not.toBeInTheDocument();
 });

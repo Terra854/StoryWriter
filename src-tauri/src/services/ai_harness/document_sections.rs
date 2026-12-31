@@ -184,6 +184,11 @@ pub fn bounded_sections(content: &str, max_bytes: usize) -> Result<Vec<DocumentS
             while end > 0 && !remaining.is_char_boundary(end) {
                 end -= 1;
             }
+            // Two adjacent raw source units form a single editor line break. Keep them
+            // together so a split proposal cannot target one half of a CRLF sequence.
+            if remaining[..end].ends_with('\r') && remaining[end..].starts_with('\n') {
+                end -= 1;
+            }
             if end == 0 {
                 return Err(
                     "budget_exceeded: one source character exceeds the available section window"

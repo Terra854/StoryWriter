@@ -74,6 +74,11 @@ where
     .await
     .map_err(|_| "preview_unavailable")?;
     let (approved, request) = result?;
+    // The project queue already waited before authorization. A different window cannot
+    // keep an approved request parked here without observing the original editor drafts.
+    let _slot = crate::services::ai_harness::operations::reserve_server(
+        &approved.profile.model_service_address,
+    )?;
     let owner = OperationOwner {
         operation_id: uuid::Uuid::parse_str(&approved.operation_id)
             .map_err(|_| "invalid_operation")?,

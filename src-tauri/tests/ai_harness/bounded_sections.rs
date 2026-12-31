@@ -42,6 +42,14 @@ fn oversized_scenes_partition_without_loss_or_overlapping_targets() {
     assert!(bounded_sections("🪶", 3).is_err());
 }
 
+/// A byte limit between CR and LF must leave the editor's one logical line break intact.
+#[test]
+fn a_section_never_ends_inside_crlf() {
+    let sections = bounded_sections("abcd\r\nef", 5).unwrap();
+    assert_eq!(sections[0].text, "abcd");
+    assert_eq!(sections[1].text, "\r\nef");
+}
+
 /// A missing middle target or duplicate result cannot be presented as a complete rewrite.
 #[test]
 fn require_one_ordered_result_per_target() {

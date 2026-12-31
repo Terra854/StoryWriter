@@ -114,7 +114,7 @@ export interface AssistantChatMessage {
   intent?: Omit<AssistantCreativeRequest, 'reuse'>;
   requiresAttachment?: boolean;
   alternatives?: AssistantAlternative[];
-  /** Failed responses must not be offered as a source for another request. */
+  /** Pending or failed questions and answers are visible locally but excluded from future history. */
   incomplete?: boolean;
   /** Local validation guidance is never attached to subsequent prompt messages. */
   reviewAdvice?: string[];
@@ -132,6 +132,9 @@ export interface AssistantChatMessage {
  * Describes the Assistant Retry Action shape used by the Assistant chat workflow.
  */
 export interface AssistantRetryAction {
+  /** Local pointers only. A retry must reopen the current brief at a newly verified target. */
+  writingStepId?: string;
+  reopenWritingBrief?: boolean;
   intent?: Omit<AssistantCreativeRequest, 'reuse'>;
   kind: 'chat' | 'selection_edit' | string;
   question?: string;

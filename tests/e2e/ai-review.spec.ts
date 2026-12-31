@@ -66,6 +66,99 @@ test('rejecting one change neither edits the draft nor rejects its independent n
     .toContain('attributed-save');
 });
 
+/** The second chapter deliberately has identical prose. Only the first owns the
+ * proposal, including decisions and corrections made after the original reply. */
+/** Add another openable chapter to exercise independent requests on identical drafts. */
+async function twoChapters(page: Page, scenario: 'single' | 'partial') {
+  await installReviewBridge(page, scenario);
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const bridge = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (name: string, args?: { documentId?: string }) => Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    const original = (await invoke('read_active_document')) as object;
+    const second = {
+      ...original,
+      id: 'second',
+      document_id: 'second',
+      title: 'Second',
+      kind: 'chapter',
+      display_order: 1,
+      status: 'draft',
+      disk_version: 'second',
+    };
+    bridge.invoke = async (name, args) => {
+      if (name === 'get_workspace_summary' || name === 'save_workspace_open_tabs') {
+        const workspace = (await invoke(name, args)) as { documents: object[] };
+        return { ...workspace, documents: [...workspace.documents, second] };
+      }
+      if (name === 'read_project_document' || name === 'focus_project_document')
+        return args?.documentId === 'second' ? second : original;
+      return invoke(name, args);
+    };
+  });
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await activate(page, 'Open Assistant');
+}
+
+test('a background request leaves the next chapter’s Ask and Stop buttons clickable', async ({ page }) => {
+  await twoChapters(page, 'single');
+  await submit(page);
+  const second = page.getByRole('button', { name: 'Open Second', exact: true }).first();
+  if (!(await second.isVisible())) await activate(page, 'Stories');
+  await second.press('Enter');
+  const input = page.getByLabel('Ask assistant');
+  if (!(await input.isVisible())) await activate(page, 'Open Assistant');
+  const background = page.getByRole('region', { name: 'Background AI requests' });
+  await expect(background).toContainText('Opening');
+  await input.fill('Private second prompt');
+  // Use real pointer checks here. A floating queue used to cover these controls at 800×600.
+  await page.getByRole('button', { name: 'Ask', exact: true }).click();
+  await activate(page, 'Approve and send');
+  await expect(page.getByText(/Waiting for model server/).first()).toBeVisible();
+  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  await expect(background).toContainText('Opening');
+  await background.getByRole('button', { name: 'Stop Opening' }).click();
+  await expect(background).toHaveCount(0);
+  const commands = await page.evaluate(() => (window as typeof window & { reviewCommands: string[] }).reviewCommands);
+  expect(commands.filter((command) => command === 'ask_assistant_chat_with_progress')).toHaveLength(1);
+});
+
+test('returning to a partial review preserves the correction and never revives rejected text', async ({
+  page,
+}) => {
+  await twoChapters(page, 'partial');
+  await submit(page);
+  const editor = page.locator('.cm-content').first();
+  const changes = editor.locator('.cm-ai-diff-delete');
+  await editor.getByRole('button', { name: 'Reject change 1' }).press('Enter');
+  await expect(changes).toHaveText('rang quickly');
+  await activate(page, 'Edit replacement');
+  await page.getByLabel('Replacement text').fill('rang twice');
+  await activate(page, 'Preview changes');
+  await expect(editor.locator('.cm-ai-diff-insert')).toHaveText('rang twice');
+  const open = (title: string) =>
+    page.getByRole('button', { name: 'Open ' + title, exact: true }).first();
+  if (!(await open('Second').isVisible())) await activate(page, 'Stories');
+  await open('Second').press('Enter');
+  await expect(changes).toHaveCount(0);
+  await open('Opening').press('Enter');
+  await expect(changes).toHaveText('rang quickly');
+  const reopen = page.getByRole('button', { name: 'Review changes', exact: true });
+  if (!(await reopen.isVisible())) await activate(page, 'Open Assistant');
+  await reopen.press('Enter');
+  await expect(editor.locator('.cm-ai-diff-insert')).toHaveText('rang twice');
+  await activate(page, 'Accept');
+  await expect(editor).toHaveText('The bell rang twice.');
+  await expect(page.getByText('Review complete', { exact: true })).toBeVisible();
+  await expect(reopen).toHaveCount(0);
+});
+
 test('repeated neighboring action requires an explicit decision and can be kept', async ({
   page,
 }) => {

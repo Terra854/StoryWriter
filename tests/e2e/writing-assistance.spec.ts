@@ -130,3 +130,37 @@ test('moving the caret invalidates a pending insertion', async ({ page }) => {
   await expect(editor).toHaveText('The bell rang quickly.');
   await expect(page.getByText(/cursor or draft changed/).first()).toBeVisible();
 });
+
+test('drafting steps stay private and rejection never advances the sequence', async ({ page }) => {
+  await installReviewBridge(page, 'single');
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  const editor = page.locator('.cm-content').first();
+  await editor.focus();
+  await page.keyboard.press('Control+End');
+  await page.getByRole('button', { name: 'Open Assistant', exact: true }).press('Enter');
+  const open = page.getByRole('button', { name: 'Draft in steps' });
+  await open.press('Enter');
+  const steps = page.getByRole('dialog', { name: 'Draft in steps' });
+  for (const direction of ['Keep the bell in sight.', 'Private future plot twist.']) {
+    await steps.getByLabel('Step directions').fill(direction);
+    await steps.getByRole('button', { name: 'Add step' }).press('Enter');
+  }
+  await steps.getByRole('button', { name: 'Review step 1 at cursor' }).press('Enter');
+  const brief = page.getByRole('dialog', { name: 'Continue from cursor' });
+  await expect(brief.getByLabel('Writing brief')).toHaveValue('Keep the bell in sight.');
+  await brief.getByRole('button', { name: 'Review request' }).press('Enter');
+  const preview = page.getByRole('dialog', { name: 'Review AI request' });
+  await expect(preview).toContainText('Keep the bell in sight.');
+  await expect(preview).not.toContainText('Private future plot twist.');
+  await preview.getByRole('button', { name: 'Approve and send' }).press('Enter');
+  await expect(editor.locator('.cm-ai-diff-widget')).toBeVisible();
+  await page.locator('.ai-staged-edit-bar')
+    .getByRole('button', { name: 'Reject', exact: true }).press('Enter');
+  await expect(editor).toHaveText('The bell rang quickly.');
+  await open.press('Enter');
+  await expect(steps).toContainText('0 of 2 marked done');
+  await steps.getByRole('button', { name: 'Mark step 1 done' }).press('Enter');
+  await expect(steps).toContainText('1 of 2 marked done');
+  await expect(editor).toHaveText('The bell rang quickly.');
+});

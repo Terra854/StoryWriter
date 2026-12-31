@@ -1540,6 +1540,11 @@ fn build_prepared_request(
         catalog_block.push_str("\nAdditional chapters available by qualified ID:");
         catalog_block.push_str(chapters);
     }
+    let retrieval = if catalog_block.is_empty() {
+        "No sources are available for follow-up. Use loaded evidence only."
+    } else {
+        "Request missing evidence using request_context_documents and a listed document ID in a separate pass without findings."
+    };
     let mut messages = vec![AssistantModelMessage {
         role: "system".into(),
         content: if repair_instruction.is_some_and(|s| s.starts_with(SECTION_INSTRUCTION)) {
@@ -1560,12 +1565,12 @@ fn build_prepared_request(
             if let Some(target) = repair_instruction.filter(|s| s.starts_with(SECTION_INSTRUCTION))
             {
                 return format!(
-                    "Manuscript title:\n{}\n\nCurrent audit target:\n{}\n\nRead-only catalog:\n{}\n\nLoaded sources:\n{}\n\n{}",
+                    "Manuscript title:\n{}\n\nCurrent audit target:\n{}\n\nRead-only catalog:\n{}\n{retrieval}\n\nLoaded sources:\n{}\n\n{}",
                     active_document.title, active_document.excerpt, catalog_block, context_block, target
                 );
             }
             let mut user_content=format!(
-            "Active manuscript title:\n{}\n\nActive manuscript text (complete document; audit all of it, including the end):\n{}\n\nApproved catalog (request missing source text before citing it):\n{}\n\nLoaded worldbuilding context and chapter evidence:\n{}\n\nRequest missing evidence using request_context_documents and a listed document ID. After checking loaded facts, return one create_continuity_issue action for every distinct continuity issue across the complete active manuscript. Keep user_visible_text to a one-sentence summary; do not put issue details only in the summary.",
+            "Active manuscript title:\n{}\n\nActive manuscript text (complete document; audit all of it, including the end):\n{}\n\nApproved catalog:\n{}\n\nLoaded worldbuilding context and chapter evidence:\n{}\n\n{retrieval} After checking loaded facts, return one create_continuity_issue action for every distinct continuity issue across the complete active manuscript. Keep user_visible_text to a one-sentence summary; do not put issue details only in the summary.",
             active_document.title,active_document.excerpt,
             if catalog_block.is_empty(){"None"}else{catalog_block.as_str()},context_block);
             user_content.push_str("\n\nCheck internal contradictions first. Then check each worldbuilding fact. Distinguish a clear contradiction against one entry from a Warning about two conflicting worldbuilding entries. For the latter include both titles and verbatim values in conflicting_records.");

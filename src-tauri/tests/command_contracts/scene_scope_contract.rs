@@ -28,11 +28,24 @@ use storytelling_ai_canvas_lib::services::{
 #[derive(Default)]
 struct Recorder {
     followup: Option<String>,
+    /// Only the first request is deterministic before the model replies.
+    first_budget: Option<Value>,
+    /// Repeat an untrusted tool batch until the harness stops or rejects it.
+    batch: Option<Value>,
     prompts: Vec<String>,
 }
 
 impl AttemptProvider for Recorder {
     fn observe_request(&mut self, body: &Value) {
+        if let Some(estimate) = self.first_budget.take() {
+            let messages: Vec<_> = serde_json::from_value(body["messages"].clone()).unwrap();
+            let cost = storytelling_ai_canvas_lib::services::ai_harness::budget::estimate_messages(
+                &messages,
+            )
+            .unwrap();
+            assert_eq!(estimate["input_tokens"], cost);
+            assert_eq!(estimate["output_tokens"], body["max_tokens"]);
+        }
         self.prompts.push(
             body["messages"].as_array().unwrap().last().unwrap()["content"]
                 .as_str()
@@ -42,7 +55,9 @@ impl AttemptProvider for Recorder {
     }
 
     fn provide(&mut self, request: &AttemptRequest) -> Result<Vec<ProviderEvent>, String> {
-        let (status, actions) = if let Some(path) = self.followup.take() {
+        let (status, actions) = if let Some(actions) = self.batch.clone() {
+            ("needs_context", actions)
+        } else if let Some(path) = self.followup.take() {
             (
                 "needs_context",
                 json!([{"action_type":"request_context_documents","document_ids":[path]}]),
@@ -71,11 +86,20 @@ impl AttemptProvider for Recorder {
 
 /// Compare all passes in a workflow without a network transport or a live model.
 async fn capture(
-    (approved, input): (Approved, Value),
+    request: (Approved, Value),
     followup: Option<String>,
 ) -> (Vec<String>, Value) {
+    capture_checked(request, followup, None).await
+}
+
+/// Independently count the final provider envelope after content filtering and fitting.
+async fn capture_checked(
+    (approved, input): (Approved, Value),
+    followup: Option<String>,
+    first_budget: Option<Value>,
+) -> (Vec<String>, Value) {
     within(approved, async {
-        let recorder = Arc::new(Mutex::new(Recorder { followup, prompts: vec![] }));
+        let recorder = Arc::new(Mutex::new(Recorder { followup, first_budget, ..Default::default() }));
         let reply = with_provider(pinned_profile().unwrap(), recorder.clone(), async move {
             if input["workflow"] == "rewrite" {
                 rewrite_selection(serde_json::from_value(input).unwrap())
@@ -121,6 +145,91 @@ fn preview(flow: &str, input: &Value, scope: &Value) -> (Value, Execution) {
     .unwrap();
     let execution = serde_json::from_value(view["execution"].clone()).unwrap();
     (view, execution)
+}
+
+/// The same tiny chapter and learned pin need a larger window for unrestricted chat.
+/// Advice is an explicit author choice and uses a different, much smaller system prompt.
+async fn check_chat_windows(chat: &Value, scope: &Value) {
+    use storytelling_ai_canvas_lib::services::ai_harness::model_connection_profiles::save_model_profile;
+    let profiles = save_model_profile(serde_json::from_value(json!({"profile":{
+        "name":"Small offline","model_service_address":"http://small.invalid/v1",
+        "model_name":"small","context_limit":8192,"request_mode":"chat"
+    },"make_active":false})).unwrap()).unwrap();
+    let mut small = chat.clone();
+    small["model_profile_id"] =
+        json!(profiles.profiles.iter().find(|p| p.name == "Small offline").unwrap().id);
+    let (view, ticket) = preview("chat", &small, scope);
+    let budget = &view["budget"];
+    assert_eq!(view["context_limit"], 8192);
+    assert!(budget["instruction_tokens"].as_u64().unwrap() > 8192);
+    assert_eq!(budget["shortfall"], budget["input_tokens"].as_u64().unwrap() + 410 + 256 - 8192);
+    assert_eq!(budget["output_tokens"], 0);
+    assert!(view["blockers"].to_string().contains("instructions alone"));
+    assert!(authorize("scene", "chat", small.clone(), Some(ticket)).is_err());
+
+    // The analysis prompt fits, but the guaranteed next drafting call cannot.
+    let mut rewrite = small.clone();
+    rewrite["question"] = json!("Rewrite the chapter in the past tense.");
+    let (plan, denied) = preview("chat", &rewrite, &json!({"mode":"active"}));
+    assert_eq!(plan["budget"]["phase"], "contract");
+    assert_eq!(plan["budget"]["shortfall"], 0);
+    assert!(plan["blockers"].to_string().contains("rewrite after planning"));
+    assert!(authorize("scene", "chat", rewrite.clone(), Some(denied)).is_err());
+
+    // A deliberate broad revision can use sections on a supporting profile. Switching
+    // to direct changes the initial output class; Ask never inherits this split.
+    let profiles = save_model_profile(serde_json::from_value(json!({"profile":{
+        "name":"Sections offline","model_service_address":"http://sections.invalid/v1",
+        "model_name":"sections","context_limit":32768,"decomposition_enabled":true,
+        "request_mode":"chat"
+    },"make_active":false})).unwrap()).unwrap();
+    rewrite["model_profile_id"] =
+        json!(profiles.profiles.iter().find(|p| p.name == "Sections offline").unwrap().id);
+    rewrite["creative"] = json!({"action":"revise","focus":"general"});
+    let (plan, mut direct) = preview("chat", &rewrite, &json!({"mode":"active"}));
+    assert_eq!(plan["routes"], json!(["automatic","direct"]));
+    assert_eq!(plan["budget"]["phase"], "sections");
+    assert_eq!(plan["direct_budget"]["phase"], "chat");
+    direct.route = "direct".into();
+    capture_checked(
+        authorize("scene", "chat", rewrite.clone(), Some(direct)).unwrap(),
+        None,
+        Some(plan["direct_budget"].clone()),
+    )
+    .await;
+    rewrite["creative"] = json!({"action":"ask","focus":"general"});
+    let (advice, _) = preview("chat", &rewrite, &json!({"mode":"active"}));
+    assert_eq!(advice["routes"], json!(["direct"]));
+
+    small["creative"] = json!({"action":"ask","focus":"general"});
+    let (view, ticket) = preview("chat", &small, scope);
+    assert_eq!(view["blockers"], json!([]));
+    assert_eq!(view["budget"]["shortfall"], 0);
+    assert_eq!(view["budget"]["target"]["document_id"], "chapter-1");
+    let (wire, _) = capture_checked(
+        authorize("scene", "chat", small.clone(), Some(ticket)).unwrap(),
+        None,
+        Some(view["budget"].clone()),
+    )
+    .await;
+    assert!(wire[0].contains("LEARNED_MARK"));
+
+    // Unicode history and optional evidence are still useful on small windows.
+    small["conversation_turns"] = json!([
+        {"role":"user","text":"Where did the crew find it?"},
+        {"role":"assistant","text":"At the quay 🛶."}
+    ]);
+    let (view, ticket) = preview("chat", &small, &json!({"mode":"project"}));
+    assert_eq!(view["history"].as_array().unwrap().len(), 2);
+    assert_eq!(view["budget"]["omitted_history"], 0);
+    assert!(!view["evidence"].as_array().unwrap().is_empty());
+    assert_eq!(view["budget"]["omitted_evidence"], json!([]));
+    capture_checked(
+        authorize("scene", "chat", small, Some(ticket)).unwrap(),
+        None,
+        Some(view["budget"].clone()),
+    )
+    .await;
 }
 
 /// The active scene, a supporting chapter and a note each contain independent markers.
@@ -198,6 +307,7 @@ pub(super) async fn check() {
     let mut scope =
         json!({"mode":"selected","source_keys":[key],"strict_scene":true,"temporal":policy});
     let chat = json!({"project_path":root,"story_id":"story-main","document_id":"chapter-1","question":"compass"});
+    Box::pin(followup_permissions(&chat, &key, &edit)).await;
     let (blocked, t) = preview("chat", &chat, &scope);
     assert!(blocked["target_warning"].is_string());
     assert!(authorize("scene", "chat", chat.clone(), Some(t)).is_err());
@@ -223,7 +333,11 @@ pub(super) async fn check() {
         "anchors":[metadata["evidence"][0]["anchor"]],"dependencies":metadata["evidence_dependencies"]})).unwrap()).unwrap()
     };
     assert!(validate().dependencies_current);
+    let (limited, _) = preview("rewrite", &edit, &scope);
+    assert_eq!(limited["catalog"], json!([]));
+    scope["allow_followups"] = json!(true);
     let (v, t) = preview("rewrite", &edit, &scope);
+    assert_eq!(v["catalog"][0]["document_id"], second);
     let path = format!("manuscript/story-main/{second}");
     let (wire, _) =
         capture(authorize("scene", "rewrite", edit.clone(), Some(t)).unwrap(), Some(path)).await;
@@ -314,8 +428,14 @@ pub(super) async fn check() {
     assert_eq!(view["blockers"], json!([]));
     assert_eq!(view["evidence"].as_array().unwrap().len(), 1);
     assert_eq!(view["evidence"][0]["anchor"]["title"], "World fact");
-    let (wire, metadata) =
-        capture(authorize("scene", "chat", chat.clone(), Some(ticket)).unwrap(), None).await;
+    assert_eq!(view["context_limit"], 32768);
+    let (wire, metadata) = capture_checked(
+        authorize("scene", "chat", chat.clone(), Some(ticket)).unwrap(),
+        None,
+        Some(view["budget"].clone()),
+    )
+    .await;
+    Box::pin(check_chat_windows(&chat, &confirmed)).await;
     assert_eq!(metadata["confirmed_only"], true);
     assert!(wire[0].contains("Confirmed viewpoint knowledge only"));
     assert!(wire[0].contains("LEARNED_MARK"));
@@ -333,6 +453,74 @@ pub(super) async fn check() {
         .to_string()
         .contains("Choose an existing viewpoint"));
     approved_mentions(root, &category.id, &edit).await;
+}
+
+/// A denied tool batch must end the attempt without staging edits or sending a
+/// permitted sibling's body. A repeated request can use only the first approved pass.
+async fn rejected_batch(input: &Value, scope: &Value, batch: Value, calls: usize) {
+    let (view, ticket) = preview("chat", input, scope);
+    assert_eq!(view["blockers"], json!([]));
+    let (bound, projected) = authorize("scene", "chat", input.clone(), Some(ticket)).unwrap();
+    let recorder = Arc::new(Mutex::new(Recorder { batch: Some(batch), ..Default::default() }));
+    let error = within(bound, async {
+        with_provider(
+            pinned_profile().unwrap(),
+            recorder.clone(),
+            ask_assistant_chat(serde_json::from_value(projected).unwrap()),
+        )
+        .await
+        .unwrap_err()
+    })
+    .await;
+    assert!(error.contains("context_"), "{error}");
+    let capture = recorder.lock().unwrap();
+    assert_eq!(capture.prompts.len(), calls);
+    assert!(!capture.prompts[0].contains("SUPPORT_SECRET"));
+    if calls == 2 {
+        assert!(capture.prompts[1].contains("SUPPORT_SECRET"));
+    }
+}
+
+/// Select one chapter with no lexical overlap. Its title and body are independently
+/// observable, including when an untrusted caller tries to attach the target twice.
+async fn followup_permissions(chat: &Value, key: &Value, edit: &Value) {
+    let mut input = chat.clone();
+    input["question"] = json!("Weather?");
+    let path = format!("manuscript/story-main/{}", key["document_id"].as_str().unwrap());
+    let request = json!({"action_type":"request_context_documents","document_ids":[path]});
+    let mut scope = json!({"mode":"selected","source_keys":[key]});
+    let (view, t) = preview("chat", &input, &scope);
+    assert_eq!(view["catalog"], json!([]));
+    let (wire, _) =
+        capture(authorize("scene", "chat", input.clone(), Some(t)).unwrap(), None).await;
+    assert!(!wire[0].contains("Harbor") && !wire[0].contains("SUPPORT_SECRET"));
+    rejected_batch(&input, &scope, json!([request]), 1).await;
+    scope["allow_followups"] = json!(true);
+    let (view, _) = preview("chat", &input, &scope);
+    assert_eq!(view["catalog"].as_array().unwrap().len(), 1);
+    assert_eq!(view["catalog"][0]["title"], "Harbor");
+    let unknown =
+        json!({"action_type":"request_context_documents","document_ids":["world-entry:guessed"]});
+    let stage = json!({"action_type":"stage_manuscript_text","replacement_text":"Not reviewed."});
+    rejected_batch(&input, &scope, json!([request, unknown]), 1).await;
+    rejected_batch(&input, &scope, json!([request, stage]), 1).await;
+    let mut disguised = stage.clone();
+    disguised["type"] = json!("request_context_documents");
+    rejected_batch(&input, &scope, json!([disguised]), 1).await;
+    rejected_batch(&input, &scope, json!([request, request]), 1).await;
+    rejected_batch(&input, &scope, json!([request]), 2).await;
+    scope["excluded_sources"] = json!([key]);
+    rejected_batch(&input, &scope, json!([request]), 1).await;
+
+    for (id, source) in
+        [("chapter-1", "pinned"), (key["document_id"].as_str().unwrap(), "requested")]
+    {
+        let (_, t) = preview("rewrite", edit, &scope);
+        let mut injected = edit.clone();
+        injected["context_documents"] =
+            json!([{"story_id":"story-main","document_id":id,"source":source}]);
+        assert!(authorize("scene", "rewrite", injected, Some(t)).is_err());
+    }
 }
 
 /// Two identically named owners require a verified link. An earlier unapproved

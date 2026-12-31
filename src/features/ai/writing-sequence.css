@@ -1,0 +1,44 @@
+/* Preserve the existing approval dialog's shape and keyboard access in a narrow window. */
+.writing-sequence .modal-body,
+.writing-sequence .step-beats,
+.writing-sequence .writing-step {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.writing-sequence .modal-body > * {
+  flex-shrink: 0;
+}
+.writing-sequence .step-beats {
+  align-items: flex-start;
+}
+.writing-sequence .step-beats :is(.field, select, pre) {
+  width: 100%;
+  min-width: 0;
+}
+.writing-sequence .writing-step {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.writing-sequence .step-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.writing-sequence .step-actions [role='status'] {
+  color: var(--text-md);
+}
+.writing-sequence [role='alert'] {
+  color: var(--text-hi);
+  font-weight: 600;
+}
+.writing-sequence .modal-head .sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.writing-sequence textarea {
+  resize: vertical;
+}

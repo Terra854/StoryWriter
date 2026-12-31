@@ -10,12 +10,14 @@ use uuid::Uuid;
 
 use crate::models::ai_conversation::{AiConversation, AiMessage};
 use crate::models::ai_harness_assistant_chat::{
-    AssistantActiveDocument, AssistantChatRequest, AssistantChatResponse,
+    AssistantActiveDocument, AssistantAvailableDocument, AssistantChatRequest, AssistantChatResponse,
     AssistantDecomposedRewriteTrace, AssistantModelMessage, AssistantPreparedRequest,
     AssistantRetrievalStep, AssistantRewritePhaseTrace, AssistantRewriteSectionPlan,
     AssistantRewriteSectionTrace,
 };
 use crate::models::ai_harness_selection_edit::InlineSelectionSuggestion;
+use crate::models::context::{ContextAssemblyPlan, TokenBudget};
+use crate::models::context_pin_context_entries::ContextEntryCandidate;
 use crate::models::model_profile::ModelProfile;
 use crate::models::project_workspace::ProjectDocumentContent;
 use crate::models::structured_response::StructuredResponse;
@@ -33,6 +35,10 @@ use super::model_connection_profiles::{
     send_chat_completion_with_options_and_timeout_detailed, ChatCompletionOptions,
 };
 use super::response_parser::parse_structured_response;
+
+mod planning;
+mod staging;
+pub(crate) use planning::{explicit_broad_revision, planned_rewrite_budget};
 
 /// Defines the ANALYZE PROMPT constant used by Assistant rewrite decomposition.
 const ANALYZE_PROMPT: &str = include_str!("../../../prompts/writing/assistant-rewrite-analyze.md");
@@ -123,28 +129,20 @@ pub async fn run_decomposed_broad_rewrite(
     let mut prepared_request = build_decomposed_prepared_request(
         "analyze",
         &assembly,
-        &state.question,
+        &state.working_request,
         state.context_limit,
         state.model_profile,
         Vec::new(),
     );
     // Keep source-preserving partitions small enough for a plan, a local blueprint and a repair.
     // The final renderer rechecks every attempt, including variable model-produced instructions.
-    let pinned = assembly
-        .context_candidates
-        .iter()
-        .filter(|c| super::budget::required(c))
-        .fold(0usize, |n, c| n.saturating_add(c.content.len()));
-    let guidance_bytes = super::disclosure::writing_guidance().map_or(0, |text| text.len());
-    let allowance = rewrite_section_allowance(
-        state.context_limit, state.question.len().saturating_add(guidance_bytes), pinned,
-    );
-    let sections = bounded_sections(&assembly.document.content, allowance)?;
-    if sections.len().saturating_mul(2).saturating_add(3) > 128 {
-        return Err(
-            "attempt_limit: narrow the proposed rewrite or use a larger verified window".into()
-        );
-    }
+    let sections = planning::targets(
+        &assembly.document.content,
+        &state.working_request,
+        state.context_limit,
+        &assembly.context_candidates,
+        super::disclosure::writing_guidance().as_deref(),
+    )?;
     if sections.is_empty() {
         return Ok(failure_response(
             &state,
@@ -217,6 +215,9 @@ pub async fn run_decomposed_broad_rewrite(
     let status = if staged_edit.is_some() && parsed_response.errors.is_empty() {
         "success"
     } else {
+        // Keep partial results in validation traces only. No consumer should mistake a
+        // valid first section of a failed rewrite for an independently actionable edit.
+        parsed_response.proposed_actions.clear();
         "error"
     };
     state.phases.push(AssistantRewritePhaseTrace {
@@ -270,7 +271,7 @@ async fn run_semantic_contract_phase(
     *prepared_request = build_decomposed_prepared_request(
         "semantic-contract",
         assembly,
-        &state.question,
+        &state.working_request,
         state.context_limit,
         state.model_profile,
         vec![sections_catalog_block(sections)],
@@ -310,7 +311,7 @@ async fn run_analysis_phase(
         *prepared_request = build_decomposed_prepared_request(
             "analyze",
             assembly,
-            &state.question,
+            &state.working_request,
             state.context_limit,
             state.model_profile,
             extra_blocks,
@@ -404,7 +405,7 @@ async fn run_plan_phase(
     *prepared_request = build_decomposed_prepared_request(
         "plan",
         assembly,
-        &state.question,
+        &state.working_request,
         state.context_limit,
         state.model_profile,
         extra_blocks,
@@ -459,7 +460,6 @@ async fn run_section_rewrite_phase(
 ) -> Result<(Vec<AssistantRewriteSectionTrace>, Vec<Value>), String> {
     let mut traces = Vec::new();
     let mut actions = Vec::new();
-    let mut accepted_ranges = Vec::new();
 
     let total_sections = plan.len();
     for (section_index, section_plan) in plan.iter().enumerate() {
@@ -496,7 +496,7 @@ async fn run_section_rewrite_phase(
             *prepared_request = build_decomposed_prepared_request(
                 "section",
                 assembly,
-                &state.question,
+                &state.working_request,
                 state.context_limit,
                 state.model_profile,
                 section_extra_blocks(
@@ -525,36 +525,12 @@ async fn run_section_rewrite_phase(
                 .await;
             state.section_progress = None;
             let raw = raw_result?;
-            let response = parse_decomposed_response(&raw, WORKFLOW);
-            let mut recovered_plain_text = false;
-            let mut stage_actions = response
-                .proposed_actions
-                .iter()
-                .filter(|action| action_type(action) == "stage_manuscript_text")
-                .cloned()
-                .collect::<Vec<_>>();
-            if stage_actions.is_empty() {
-                if let Some(action) = fallback_section_action_from_plain_text(
-                    &raw,
-                    &response,
-                    section,
-                    &mut state.warnings,
-                ) {
-                    recovered_plain_text = true;
-                    stage_actions.push(action);
+            match staging::review_action(&assembly.document, section, &raw, &mut state.warnings) {
+                Ok(action) => {
+                    accepted_action = Some(action);
+                    break;
                 }
-            }
-            canonicalize_section_stage_actions(section, &mut stage_actions);
-            validation_errors = response_contract_errors(&response, recovered_plain_text);
-            validation_errors.extend(validate_section_actions(
-                &assembly.document,
-                section,
-                &stage_actions,
-                &accepted_ranges,
-            ));
-            if validation_errors.is_empty() {
-                accepted_action = stage_actions.first().cloned();
-                break;
+                Err(error) => validation_errors = vec![error],
             }
             if attempt < SECTION_REPAIR_ATTEMPTS {
                 correction = Some(format!(
@@ -565,7 +541,6 @@ async fn run_section_rewrite_phase(
         }
 
         if let Some(action) = accepted_action {
-            accepted_ranges.push((section.range_start, section.range_end));
             actions.push(action);
             traces.push(section_trace_from_section(
                 section,
@@ -618,7 +593,7 @@ async fn run_section_blueprint_phase(
         *prepared_request = build_decomposed_prepared_request(
             "blueprint",
             assembly,
-            &state.question,
+            &state.working_request,
             state.context_limit,
             state.model_profile,
             section_extra_blocks(
@@ -788,67 +763,25 @@ fn decomposed_task_label(
 fn build_decomposed_prepared_request(
     phase: &str,
     assembly: &AssistantContextAssembly,
-    question: &str,
+    request: &AssistantChatRequest,
     _context_limit: usize,
     model_profile: Option<&ModelProfile>,
     extra_blocks: Vec<String>,
 ) -> AssistantPreparedRequest {
     let document_catalog = build_document_catalog(&assembly.workspace);
-    let catalog_block = document_catalog
-        .iter()
-        .map(|document| {
-            format!(
-                "- [{}] {}/{} | {} | status {} | pinned {}",
-                document.document_type,
-                document.story_id,
-                document.document_id,
-                document.title,
-                document.status,
-                document.pinned
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    // A bounded preview never copies the entire original back into a section prompt.
     let mut context_candidates = assembly.context_candidates.clone();
-    let system_prompt = match phase {
-        "semantic-contract" => SEMANTIC_REWRITE_CONTRACT_PROMPT,
-        "analyze" => ANALYZE_PROMPT,
-        "blueprint" => BLUEPRINT_PROMPT,
-        "plan" => PLAN_PROMPT,
-        _ => SECTION_PROMPT,
-    };
-    let render = |context_block: &str| {
-        let mut user_content = format!(
-            "Question:\n{question}\n\nActive document title:\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
-            assembly.active_document.title,context_block,if catalog_block.is_empty() {"None"} else {&catalog_block});
-        for block in &extra_blocks {
-            if !block.trim().is_empty() {
-                user_content.push_str("\n\n");
-                user_content.push_str(block);
-            }
-        }
-        super::assistant_chat::creative::append_guidance(&mut user_content);
-        user_content
-    };
-    let mut messages = vec![AssistantModelMessage {
-        role: "system".into(),
-        content: system_prompt.trim().to_owned(),
-    }];
     let mut context_plan = assembly.context_plan.clone();
     context_plan.workflow = DECOMPOSED_WORKFLOW.to_owned();
-    let options = if phase == "section" {
-        broad_rewrite_options(model_profile)
-    } else {
-        ChatCompletionOptions::rewrite_planning()
-    };
-    super::budget::fit_rendered(
+    let messages = render_phase(
+        phase,
+        request,
+        &assembly.active_document.title,
+        &document_catalog,
         &mut context_plan,
-        &mut messages,
         &mut context_candidates,
-        options.output_class,
-        options.max_tokens,
-        render,
+        model_profile,
+        extra_blocks,
+        super::disclosure::writing_guidance().as_deref(),
     );
 
     AssistantPreparedRequest {
@@ -870,6 +803,80 @@ fn build_decomposed_prepared_request(
         context_candidates,
         messages,
     }
+}
+
+/// The first approved budget and every actual pass use the same renderer. Quoted creative
+/// guidance is appended only after retrieval and target selection are complete.
+fn render_phase(
+    phase: &str,
+    request: &AssistantChatRequest,
+    title: &str,
+    document_catalog: &[AssistantAvailableDocument],
+    context_plan: &mut ContextAssemblyPlan,
+    context_candidates: &mut Vec<ContextEntryCandidate>,
+    model_profile: Option<&ModelProfile>,
+    extra_blocks: Vec<String>,
+    guidance: Option<&str>,
+) -> Vec<AssistantModelMessage> {
+    let question = request.question.trim();
+    let brief = super::assistant_chat::creative::brief(request);
+    let catalog_block = document_catalog
+        .iter()
+        .map(|document| {
+            format!(
+                "- [{}] {}/{} | {} | status {} | pinned {}",
+                document.document_type,
+                document.story_id,
+                document.document_id,
+                document.title,
+                document.status,
+                document.pinned
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let system_prompt = match phase {
+        "semantic-contract" => SEMANTIC_REWRITE_CONTRACT_PROMPT,
+        "analyze" => ANALYZE_PROMPT,
+        "blueprint" => BLUEPRINT_PROMPT,
+        "plan" => PLAN_PROMPT,
+        _ => SECTION_PROMPT,
+    };
+    let render = |context_block: &str| {
+        let mut user_content = format!(
+            "Question:\n{question}\n\nActive document title:\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}",
+            title, context_block, if catalog_block.is_empty() {"None. Do not request additional documents."} else {&catalog_block});
+        for block in &extra_blocks {
+            if !block.trim().is_empty() {
+                user_content.push_str("\n\n");
+                user_content.push_str(block);
+            }
+        }
+        user_content.push_str(&brief);
+        if let Some(text) = guidance {
+            user_content.push_str("\n\nAuthor-approved writing guidance:\n");
+            user_content.push_str(text);
+        }
+        user_content
+    };
+    let mut messages = vec![AssistantModelMessage {
+        role: "system".into(),
+        content: system_prompt.trim().to_owned(),
+    }];
+    let options = if phase == "section" {
+        broad_rewrite_options(model_profile)
+    } else {
+        ChatCompletionOptions::rewrite_planning()
+    };
+    super::budget::fit_rendered(
+        context_plan,
+        &mut messages,
+        context_candidates,
+        options.output_class,
+        options.max_tokens,
+        render,
+    );
+    messages
 }
 
 /// Implements the parse decomposed response operation for Assistant rewrite decomposition.
@@ -902,11 +909,11 @@ fn sections_catalog_block(sections: &[DocumentSection]) -> String {
         .iter()
         .map(|section| {
             format!(
-                "- {} | {} | chars {}..{} | {} words | source cue: {}",
+                "- {} | {} | UTF-16 {}..{} | {} words | source cue: {}",
                 section.id,
                 section.title,
-                section.range_start,
-                section.range_end,
+                section.utf16_start,
+                section.utf16_end,
                 count_words(&section.text),
                 section
                     .text
@@ -933,11 +940,11 @@ fn target_section_block(
     let index = sections.iter().position(|s| s.id == section.id).expect("validated target");
     let (before, after) = read_only_overlap(sections, index, 96);
     let mut block = format!(
-        "Read-only neighbors (never rewrite):\nBefore: {before}\nAfter: {after}\n\nTarget section id:\n{}\n\nTarget section title:\n{}\n\nTarget section active-document char range:\n{}..{}\n\nRewrite reason:\n{}\n\nTarget section exact text:\n{}",
+        "Read-only neighbors (never rewrite):\nBefore: {before}\nAfter: {after}\n\nTarget section id:\n{}\n\nTarget section title:\n{}\n\nTarget section active-document UTF-16 range:\n{}..{}\n\nRewrite reason:\n{}\n\nTarget section exact text:\n{}",
         section.id,
         section.title,
-        section.range_start,
-        section.range_end,
+        section.utf16_start,
+        section.utf16_end,
         plan.reason,
         section.text,
     );
@@ -1111,195 +1118,10 @@ fn plan_from_section(section: &DocumentSection, reason: &str) -> AssistantRewrit
     AssistantRewriteSectionPlan {
         section_id: section.id.clone(),
         title: section.title.clone(),
-        range_start: section.range_start,
-        range_end: section.range_end,
+        range_start: section.utf16_start,
+        range_end: section.utf16_end,
         reason: reason.to_string(),
     }
-}
-
-/// Implements the response contract errors operation for Assistant rewrite decomposition.
-fn response_contract_errors(
-    response: &StructuredResponse,
-    recovered_plain_text: bool,
-) -> Vec<String> {
-    if recovered_plain_text {
-        return Vec::new();
-    }
-
-    let mut errors = Vec::new();
-    if response.workflow != WORKFLOW {
-        errors.push(format!(
-            "Expected workflow `{WORKFLOW}` for a section rewrite, got `{}`.",
-            response.workflow
-        ));
-    }
-    if !response.errors.is_empty() {
-        errors.extend(response.errors.clone());
-    }
-    errors
-}
-
-/// Implements the canonicalize section stage actions operation for Assistant rewrite
-/// decomposition.
-fn canonicalize_section_stage_actions(section: &DocumentSection, actions: &mut [Value]) {
-    for action in actions {
-        if action_type(action) != "stage_manuscript_text" {
-            continue;
-        }
-        if replacement_text_from_section_action(action).is_none() {
-            continue;
-        }
-        if let Some(object) = action.as_object_mut() {
-            object.insert("original_text".to_string(), Value::String(section.text.clone()));
-            object.insert("review_mode".to_string(), Value::String("replace".to_string()));
-        }
-    }
-}
-
-/// Implements the replacement text from section action operation for Assistant rewrite
-/// decomposition.
-fn replacement_text_from_section_action(action: &Value) -> Option<String> {
-    string_field(
-        action,
-        &["replacement_text", "replacementText", "new_text", "newText", "revised_text"],
-    )
-}
-
-/// Implements the validate section actions operation for Assistant rewrite decomposition.
-fn validate_section_actions(
-    document: &ProjectDocumentContent,
-    section: &DocumentSection,
-    actions: &[Value],
-    accepted_ranges: &[(usize, usize)],
-) -> Vec<String> {
-    let mut errors = Vec::new();
-    if actions.len() != 1 {
-        errors.push(format!(
-            "Expected exactly one staged edit for {}, got {}.",
-            section.id,
-            actions.len()
-        ));
-        return errors;
-    }
-
-    let mut response = StructuredResponse {
-        workflow: WORKFLOW.to_string(),
-        status: "success".to_string(),
-        user_visible_text: "Validating section edit.".to_string(),
-        proposed_actions: actions.to_vec(),
-        metadata: json!({}),
-        warnings: Vec::new(),
-        errors: Vec::new(),
-    };
-    let Some(staged) = staged_edit_from_response(document, &mut response, false) else {
-        return response.errors;
-    };
-    let Some(hunk) = staged.hunks.first() else {
-        return vec!["Section edit did not produce a hunk.".to_string()];
-    };
-    if hunk.range_start < section.range_start || hunk.range_end > section.range_end {
-        errors.push(format!("Section edit for {} changed text outside its section.", section.id));
-    }
-    let section_text_matches = hunk.original_text == section.text
-        || (hunk.range_start == section.range_start
-            && hunk.original_text.trim_end() == section.text.trim_end());
-    if !section_text_matches {
-        errors.push(format!(
-            "Section edit for {} must replace the complete target section.",
-            section.id
-        ));
-    }
-    if hunk.replacement_text.trim().is_empty() {
-        errors.push(format!("Section edit for {} returned blank replacement text.", section.id));
-    }
-    if accepted_ranges.iter().any(|(start, end)| hunk.range_start < *end && *start < hunk.range_end)
-    {
-        errors.push(format!("Section edit for {} overlaps another accepted section.", section.id));
-    }
-    errors
-}
-
-/// Implements the fallback section action from plain text operation for Assistant rewrite
-/// decomposition.
-fn fallback_section_action_from_plain_text(
-    raw: &str,
-    response: &StructuredResponse,
-    section: &DocumentSection,
-    warnings: &mut Vec<String>,
-) -> Option<Value> {
-    let candidate = plain_section_replacement_candidate(raw)
-        .or_else(|| plain_section_replacement_candidate(&response.user_visible_text))?;
-    if !candidate_looks_like_rewritten_section(&candidate, section) {
-        return None;
-    }
-    warnings.push(format!(
-        "Recovered prose-only response as a bounded replacement for {}.",
-        section.id
-    ));
-    Some(json!({
-        "action_type": "stage_manuscript_text",
-        "original_text": section.text,
-        "replacement_text": candidate,
-        "review_mode": "replace",
-    }))
-}
-
-/// Implements the plain section replacement candidate operation for Assistant rewrite
-/// decomposition.
-fn plain_section_replacement_candidate(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('{')
-        || trimmed.starts_with('[')
-        || trimmed.contains("\"proposed_actions\"")
-        || trimmed.contains("\"stage_manuscript_text\"")
-        || trimmed.contains("\"workflow\"")
-        || trimmed.contains("Could not parse broad rewrite phase response")
-    {
-        return None;
-    }
-
-    let unfenced = strip_markdown_fence(trimmed).trim().to_string();
-    if unfenced.starts_with('{')
-        || unfenced.starts_with('[')
-        || unfenced.contains("\"proposed_actions\"")
-        || unfenced.contains("\"stage_manuscript_text\"")
-        || unfenced.contains("\"workflow\"")
-        || unfenced.contains("Could not parse broad rewrite phase response")
-    {
-        return None;
-    }
-    (!unfenced.is_empty()).then_some(unfenced)
-}
-
-/// Implements the strip markdown fence operation for Assistant rewrite decomposition.
-fn strip_markdown_fence(value: &str) -> String {
-    let trimmed = value.trim();
-    if !trimmed.starts_with("```") {
-        return trimmed.to_string();
-    }
-    let mut lines = trimmed.lines();
-    lines.next();
-    let mut body = lines.collect::<Vec<_>>().join("\n");
-    if let Some(stripped) = body.strip_suffix("```") {
-        body = stripped.trim_end().to_string();
-    }
-    body
-}
-
-/// Implements the candidate looks like rewritten section operation for Assistant rewrite
-/// decomposition.
-fn candidate_looks_like_rewritten_section(candidate: &str, section: &DocumentSection) -> bool {
-    if candidate == section.text || candidate.split_whitespace().count() < 3 {
-        return false;
-    }
-    let section_title = section.title.trim();
-    if section_title.eq_ignore_ascii_case("Document") {
-        return true;
-    }
-    candidate.contains(section_title)
-        || candidate.starts_with('#')
-        || !section.text.trim_start().starts_with('#')
 }
 
 /// Implements the action type operation for Assistant rewrite decomposition.
@@ -1368,8 +1190,8 @@ fn section_trace_from_section(
     AssistantRewriteSectionTrace {
         section_id: section.id.clone(),
         title: section.title.clone(),
-        range_start: section.range_start,
-        range_end: section.range_end,
+        range_start: section.utf16_start,
+        range_end: section.utf16_end,
         status: status.to_string(),
         attempts,
         summary: summary.to_string(),

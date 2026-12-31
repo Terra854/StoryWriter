@@ -136,6 +136,9 @@ export function ContinuityAuditView({
         </div>
 
         {error && <div className="world-entry-error">{error}</div>}
+        {result && !unavailable && (loading || error) && (
+          <p role="status">Showing findings from the previous audit.</p>
+        )}
         {!loading &&
           !result &&
           !error &&

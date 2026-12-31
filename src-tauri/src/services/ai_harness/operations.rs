@@ -16,6 +16,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod server_slot;
+pub(crate) use server_slot::reserve_server;
+
 /// Use the preview clock's epoch so first-disclosure expiry survives slow preflight.
 struct PreviewClock;
 impl Clock for PreviewClock {
@@ -222,6 +225,8 @@ impl Registry {
 struct State {
     sequence: u64,
     disclosed: bool,
+    /// One ordinal covers all deltas from a single admitted provider exchange.
+    attempt_ordinal: u32,
     running: bool,
     keep_until: Option<u64>,
     sink: Option<Box<dyn Fn(OperationEvent) + Send + Sync>>,
@@ -257,6 +262,7 @@ impl Operation {
         }
         let ordinal = self.admission.admit(now)?;
         state.disclosed = true;
+        state.attempt_ordinal = ordinal;
         Ok(ordinal)
     }
 
@@ -294,8 +300,12 @@ impl Operation {
     }
 
     /// Serialize local event delivery with terminal publication to fence late deltas.
-    fn send(&self, state: &mut State, kind: &str, phase: &str, payload: Value) {
+    fn send(&self, state: &mut State, kind: &str, phase: &str, mut payload: Value) {
         if let Some(sink) = &state.sink {
+            // Do not trust model-provided labels to delimit retries or sections.
+            if let Some(fields) = payload.as_object_mut() {
+                fields.insert("attempt_ordinal".into(), json!(state.attempt_ordinal));
+            }
             state.sequence += 1;
             sink(OperationEvent {
                 operation_id: self.owner.operation_id,
@@ -391,6 +401,31 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Barrier,
     };
+
+    /// Distinguish a repaired response from the rejected provisional text of its predecessor.
+    #[test]
+    fn each_admitted_attempt_has_its_own_non_spoofable_delta_ordinal() {
+        let registry = Registry::new(Arc::new(MonotonicClock::default()));
+        let owner = OperationOwner {
+            operation_id: Uuid::new_v4(),
+            window: "main".into(),
+            session_id: "session".into(),
+            target_id: "chapter".into(),
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let received = events.clone();
+        let run = registry
+            .register(owner, 300_000, 1, move |event| {
+                received.lock().unwrap().push(event.payload["attempt_ordinal"].clone());
+            })
+            .unwrap();
+        run.admit().unwrap();
+        run.delta("first");
+        run.publish("progress", "prepare", json!({"attempt_ordinal":88}));
+        run.admit().unwrap();
+        run.delta("second");
+        assert_eq!(*events.lock().unwrap(), vec![json!(0), json!(1), json!(1), json!(2)]);
+    }
 
     /// Stop after the preview is consumed, including the final handoff after all local
     /// checks pass. The same registry lock must fence both points against window teardown.

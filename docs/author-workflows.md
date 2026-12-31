@@ -152,6 +152,18 @@ Each preview starts with **Current document only**. Choose **Current story**, **
 
 A pin requires a complete source within scope. Resolve a missing, excluded, blank or oversized pin before sending. For optional sources, the app can use a shorter relevant passage. Model follow-ups stay within the approved evidence. Previous messages are available only in whole-project research without exclusions. Approving a request does not accept its edits.
 
+**Allow full-document follow-ups** starts off. With this option enabled the model can request any full document in the displayed catalog during this operation, including open edits, without a second prompt. Check the list and leave this off if the excerpts are enough. Failed, stopped and incomplete questions stay out of future chat context. A retry is a separate request.
+
+**AI idle** means a profile is selected. It does not check the connection. Check the profile in Settings to test it. Work for the same server waits in order in this project window. Switch chapters to see background requests and use **Return** or **Stop** on the appropriate title. A queued request can expire and require approval again. Stopping prevents this app from using a late reply. The server may continue processing it.
+
+### Draft in steps
+
+1. Place the cursor in a chapter and choose **Assistant → Draft in steps**. Write directions or copy a saved beat from this story. Edit the copy freely. Your plan stays unchanged.
+2. Choose **Add step** for each part. **Review step 1 at cursor** opens the continuation brief for that step alone. Check the cursor, word limit, scene intent and context. Review the request before sending.
+3. Review the insertion separately. Accept, correct or reject it. Reopen **Draft in steps** and mark the step done when ready. You can reopen a completed step. Nothing sends the next request automatically.
+
+The directions and progress belong to this chapter in the current project session. Save lasting plans in the planning workspace before closing the project. Switching tabs keeps pending review decisions with their original draft. If the underlying text or evidence has changed, refresh the review before accepting.
+
 ### Get feedback on a passage
 
 Select text and choose **Ask**. Write your question separately. The preview starts with the exact passage. Choose the scene or chapter only if you want to share more. Other documents and chat history stay out of passage questions. Remove unrelated required pins first. If the draft changes or you switch tabs, select the text again or leave Ask mode.
@@ -175,6 +187,8 @@ Choose **Review story craft**. Review the chapter or current story, optionally t
 Open a passage to judge whether a repetition is deliberate. Mark an intentional refrain or a resolved thread to set it aside. **Ask about this passage** prepares a question about a verified excerpt. You can edit the question and inspect the scope before anything is sent.
 
 ## Continuity
+
+The previous findings stay visible while a new audit is waiting. Cancelling or failing a rerun preserves those findings. Check draft and evidence freshness, and inspect missing sections in a partial result.
 
 Continuity audits inspect the active manuscript against requested worldbuilding context. Findings should be actionable and grouped by severity.
 

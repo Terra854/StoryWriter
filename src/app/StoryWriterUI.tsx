@@ -58,6 +58,7 @@ import { buildDerivedContextPanelModel } from '../features/context/context-panel
 import { AssistantChatView } from '../features/ai/assistant-chat';
 import { AiOperationSession, AiOperationStopped, AiPreviewCancelled } from '../features/ai/ai-operation';
 import { AiOperationReview } from '../features/ai/context-selection-transparency';
+import { OperationControls } from '../features/ai/operation-controls';
 import { assistantAskSelectionExtension } from '../features/ai/assistant-ask-selection.extension';
 import {
   askSelectionCurrent,
@@ -72,6 +73,8 @@ import {
 } from '../features/ai/assistant-chat.store';
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
 import { WritingBrief } from '../features/ai/writing-brief';
+import { WritingSequence } from '../features/ai/writing-sequence';
+import { useWritingDrafts } from '../features/ai/writing-drafts';
 import { WritingGuidePicker } from '../features/ai/writing-guides';
 import { PlanningContext } from '../features/planning/context';
 import { PlanningWorkspace } from '../features/planning';
@@ -87,6 +90,7 @@ import { bindCursorInsertion } from '../features/ai/inline-suggestion-review.sto
 import { inlineSuggestionReviewExtension } from '../features/ai/inline-suggestion-review.extension';
 import { ReplacementReview } from '../features/ai/replacement-review';
 import { joinedReview } from '../features/ai/replacement-joins';
+import { bindReviewOrigin, ReviewProgress } from '../features/ai/inline-suggestion-review.progress';
 import { insertionCursor } from '../features/ai/inline-suggestion-review.cursor';
 import {
   reviewInlineAcceptance,
@@ -2486,7 +2490,8 @@ function StatusBar({
   sceneCount,
   line,
   col,
-  aiConnected,
+  aiProfile,
+  aiWorking,
   dirty,
   saving,
   continuityIssueCount = 0,
@@ -2509,9 +2514,11 @@ function StatusBar({
       <div className="item project-label" title={projectName}>
         <Icon name="branch" size={12} /> <span>{projectOpen ? projectName : 'No project'}</span>
       </div>
-      <div className="item">
-        <span className={'dot-status' + (aiConnected ? ' live' : '')} />{' '}
-        {aiConnected ? 'AI ready' : 'AI offline'}
+      <div className="item" title={aiProfile
+        ? aiProfile.name + ' · ' + aiProfile.model_name + ' · Last check: ' + (aiProfile.compatibility_status || 'untested')
+        : 'Choose a model profile in Settings'}>
+        <span className={'dot-status' + (aiWorking ? ' live' : '')} />{' '}
+        {aiWorking ? 'AI active' : aiProfile ? 'AI idle' : 'No AI profile'}
       </div>
       <div className="item">
         <Icon name="shield" size={12} />{' '}
@@ -5900,7 +5907,8 @@ export function StoryWriterWorkspace({
   const [statusVisible, setStatusVisible] = useState(true);
   const [cursorPosition, setCursorPosition] = useState({ line: 1, column: 1 });
   const [editorSelection, setEditorSelection] = useState(null);
-  const [inlineSuggestion, setInlineSuggestion] = useState(null);
+  const [reviewProgress] = useState(() => new ReviewProgress());
+  const [visibleSuggestion, setInlineSuggestion] = useState(null);
   const inlineSuggestionStageTokenRef = useRef(0);
   const issueDecisions = useRef(new Set());
   const [entityPeek, setEntityPeek] = useState({
@@ -5930,7 +5938,9 @@ export function StoryWriterWorkspace({
   });
   const [continuityAuditResultsByDocument, setContinuityAuditResultsByDocument] = useState({});
   const [continuityAuditErrorsByDocument, setContinuityAuditErrorsByDocument] = useState({});
-  const [continuityAuditLoadingKey, setContinuityAuditLoadingKey] = useState(null);
+  // Multiple chapters may have requests pending. A late completion cannot release a newer run.
+  const auditOwners = useRef(new Map());
+  const [pendingAudits, setPendingAudits] = useState({});
   const [selectedContinuityIssueId, setSelectedContinuityIssueId] = useState(null);
   const [outlineStory,setOutlineStory]=useState(null);
   const [editorScrollTarget, setEditorScrollTarget] = useState(null);
@@ -5942,13 +5952,15 @@ export function StoryWriterWorkspace({
     if(!dailyBackup.current?.busy && dailyBackup.current?.status && !dailyBackup.current.status.error) resolveNotice('backup');
   },[dailyBackup.current,resolveNotice]);
 
-  const clearInlineSuggestion = () => {
+  const clearInlineSuggestion = (outcome = null) => {
     inlineSuggestionStageTokenRef.current += 1;
+    if (outcome && inlineSuggestion) reviewProgress.finish(inlineSuggestion, outcome);
+    if (reviewTargetId) reviewProgress.hide(reviewTargetId);
     setInlineSuggestion(null);
   };
 
   const stageInlineSuggestion = (suggestion, message, icon, source = documentContentRef.current) => {
-    if (!reviewTargetId || reviewTargetId !== reviewTargetRef.current) return;
+    if (!reviewTargetId || reviewTargetId !== reviewTargetRef.current) return false;
     const insert = suggestion.workflow === 'continue';
     const cursor = insert ? insertionCursor(activeManuscriptEditorView(), source) : null;
     const generation = writingGeneration.current;
@@ -5956,10 +5968,13 @@ export function StoryWriterWorkspace({
     if (!bound) {
       toast(insert ? 'The cursor or draft changed. Request a new continuation.' :
         'The draft changed. Review the source before trying again.', 'info');
-      return;
+      return false;
     }
     const token = inlineSuggestionStageTokenRef.current + 1;
     inlineSuggestionStageTokenRef.current = token;
+    // A tab switch can precede the next frame. Record partial decisions and manual
+    // corrections immediately. A continuation still needs the actual caret below.
+    reviewProgress.remember(bound);
     setInlineSuggestion(null);
 
     // Always let CodeMirror receive an empty diff state before mounting the
@@ -5969,6 +5984,7 @@ export function StoryWriterWorkspace({
       if (inlineSuggestionStageTokenRef.current !== token || reviewTargetId !== reviewTargetRef.current) return;
       if (insert && (documentContentRef.current !== source || generation !== writingGeneration.current ||
           insertionCursor(activeManuscriptEditorView(), source) !== cursor)) {
+        reviewProgress.hide(reviewTargetId);
         toast('The cursor or draft changed. Request a new continuation.', 'info');
         return;
       }
@@ -5992,6 +6008,7 @@ export function StoryWriterWorkspace({
     } else {
       setTimeout(applySuggestion, 0);
     }
+    return true;
   };
 
   const syncWorkspaceAppearance = React.useCallback(
@@ -6019,7 +6036,6 @@ export function StoryWriterWorkspace({
   useEffect(() => {
     setCursorPosition({ line: 1, column: 1 });
     setEditorSelection(null);
-    clearInlineSuggestion();
     setEditorExternalValueRevision(0);
     setAssistantDraftQuestion({ text: '', revision: 0 });
     setWritingTarget(null);
@@ -6033,8 +6049,9 @@ export function StoryWriterWorkspace({
   useEffect(() => {
     setContinuityAuditResultsByDocument({});
     setContinuityAuditErrorsByDocument({});
-    setContinuityAuditLoadingKey(null);
-  }, [workspace?.project_id]);
+    auditOwners.current.clear();
+    setPendingAudits({});
+  }, [workspace?.project_id, editorHistoryScopeKey]);
 
   useEffect(() => {
     const values = loadSettingsValues();
@@ -6321,7 +6338,7 @@ export function StoryWriterWorkspace({
       ? continuityAuditErrorsByDocument[activeContinuityDocumentKey] || null
       : null;
   const continuityAuditLoading =
-    !!activeContinuityDocumentKey && continuityAuditLoadingKey === activeContinuityDocumentKey;
+    !!activeContinuityDocumentKey && !!pendingAudits[activeContinuityDocumentKey];
   const allContinuityIssues = useMemo(() => continuityIssuesFromResponse(continuityAuditResult), [continuityAuditResult]);
   const { staleIssueIds, check: checkIssueEvidence } = useAuditFreshness(
     editorHistoryScopeKey, continuityAuditResult, loadedSearchDocuments, memoryMetadata,
@@ -6423,8 +6440,26 @@ export function StoryWriterWorkspace({
   const reviewTargetId = activeProjectDocumentKey
     ? JSON.stringify([aiSession.id, activeProjectDocumentKey, undoScope(undoProject, activeOpenDocumentTab)])
     : null;
+  const writingDrafts = useWritingDrafts(
+    workspace, aiSession.id,
+    activeDocumentIsManuscript ? activeDocument.story_id : undefined,
+    activeDocumentIsManuscript ? activeDocument.document_id : undefined,
+  );
   const reviewTargetRef = useRef(reviewTargetId);
   reviewTargetRef.current = reviewTargetId;
+  // Restore a preview, never its authorization. Acceptance still checks source versions,
+  // the live cursor, evidence and the exact joins displayed before leaving this tab.
+  const inlineSuggestion = visibleSuggestion?.targetId === reviewTargetId ? visibleSuggestion : null;
+  React.useLayoutEffect(() => {
+    inlineSuggestionStageTokenRef.current += 1;
+    setInlineSuggestion(reviewProgress.active(reviewTargetId));
+  }, [reviewProgress, reviewTargetId]);
+  React.useEffect(() => {
+    const live = new Set(openDocumentTabs.map(tab =>
+      JSON.stringify([aiSession.id, tab.id, undoScope(undoProject, tab)])));
+    if (reviewTargetId) live.add(reviewTargetId);
+    reviewProgress.retain(live);
+  }, [reviewProgress, aiSession, undoProject, openDocumentTabs, reviewTargetId]);
   // Editorial file access is opt-in. Keep a single version across imports and task edits.
   const editorialOpen = sidebarVisible && activity === 'editorial';
   const proposalOpen = taskProposal && taskProposal.owner === reviewTargetId &&
@@ -6558,12 +6593,14 @@ export function StoryWriterWorkspace({
         id: `${idBase}_user`,
         role: 'user',
         text: selectionAiTaskLabel(workflow),
+        requiresAttachment: true,
         created_at: createdAt,
       };
       const assistantMessage = {
         id: `${idBase}_assistant`,
         role: 'assistant',
         text: selectionAiAssistantSummary(workflow, response, suggestion),
+        requiresAttachment: true,
         evidence: responseEvidence(response?.parsed_response?.metadata?.evidence),
         created_at: createdAt,
       };
@@ -6586,7 +6623,7 @@ export function StoryWriterWorkspace({
     [updateAssistantSessionForKey],
   );
   const appendSelectionAiAssistantFailure = React.useCallback(
-    (sessionKey, workflow, error) => {
+    (sessionKey, workflow, error, target) => {
       if (!sessionKey) return;
       const createdAt = new Date().toISOString();
       const idBase = `selection_${workflow}_${Date.now()}`;
@@ -6594,11 +6631,15 @@ export function StoryWriterWorkspace({
         id: `${idBase}_user`,
         role: 'user',
         text: selectionAiTaskLabel(workflow),
+        requiresAttachment: true,
         created_at: createdAt,
       };
       const assistantMessage = assistantErrorMessage(error, {
         kind: 'selection_edit',
         workflow,
+        // A retry carries only a local pointer. Never copy private briefs into conversation history.
+        reopenWritingBrief: !!target,
+        writingStepId: target?.stepId,
         label: selectionAiTaskLabel(workflow),
       });
 
@@ -6629,10 +6670,13 @@ export function StoryWriterWorkspace({
   const stopAssistantRequestForKey = React.useCallback(
     (sessionKey) => {
       if (!sessionKey) return;
-      // Revoke the specific window-owned operation, then report what Rust acknowledged.
+      // A queued request has never reached the server. Only a dispatched request needs
+      // the remote-processing caveat after native Stop is acknowledged.
+      const waiting = aiSession.progressSnapshot().get(sessionKey)?.waiting;
       void aiSession.stop(sessionKey).then((outcome) => {
         if (sessionKey !== activeAssistantConversationKeyRef.current) return;
-        if (outcome === 'cancelled') toast('Stopped locally. Remote processing may continue.', 'info');
+        if (waiting) toast('Removed the waiting request. Nothing was sent.', 'info');
+        else if (outcome === 'cancelled') toast('Stopped locally. Remote processing may continue.', 'info');
         else if (outcome !== 'already_terminal') toast('Ignored later results. Local Stop could not be confirmed.', 'info');
       });
       const pending = assistantPendingRequestsRef.current[sessionKey];
@@ -7427,7 +7471,7 @@ export function StoryWriterWorkspace({
   // must never be used as offsets in a raw CRLF manuscript.
   const writingGeneration = useRef(null);
   writingGeneration.current = activeOpenDocumentTab?.generation;
-  const captureWritingTarget = (continuing) => {
+  const captureWritingTarget = (continuing, stepId = undefined) => {
     if (!activeDocumentIsManuscript || !reviewTargetId) {
       toast('Open a manuscript chapter to use writing tools.', 'info');
       return;
@@ -7442,10 +7486,18 @@ export function StoryWriterWorkspace({
       toast('Select text for a custom revision.', 'info');
       return;
     }
+    const draft = writingDrafts.draft(continuing, stepId);
+    if (stepId && (!draft || !draft.brief.trim() || inlineSuggestion || activeOperation)) {
+      toast('Finish the current review and choose an unfinished step with directions.', 'info');
+      return false;
+    }
     setWritingTarget({
       owner: reviewTargetId, generation: writingGeneration.current, source, continuing,
+      stepId, draft,
+      stepNumber: stepId ? writingDrafts.value.steps.findIndex(step => step.id === stepId) + 1 : undefined,
       range: continuing ? {start: offset, end: offset, text: ''} : activeSelectionRange,
     });
+    return true;
   };
   const selectionEditInput = (workflow, range, directions) => {
     if (!activeDocument || !range) return null;
@@ -7573,11 +7625,12 @@ export function StoryWriterWorkspace({
         ? bindCursorInsertion(response.suggestion, target.source, range.start, reviewTargetId, target.generation)
         : suggestionFromResponse(response, range, workflow);
       if (!proposal) throw new Error('Could not verify this continuation at the reviewed cursor.');
-      const suggestion = {
+      const suggestion = bindReviewOrigin({
         ...proposal,
         targetId: reviewTargetId,
         editEvidence: bindEditEvidence(response.parsed_response.metadata, aiSession.interpretationSnapshot().get(sessionKey)),
-      };
+      }, input.loadedDocument.content);
+      if (target && !target.stepId) writingDrafts.finish(target.continuing, target.submittedDraft);
       resolveNotice('writing:'+sessionKey);
       appendSelectionAiAssistantResult(sessionKey, workflow, response, suggestion);
       stageInlineSuggestion(suggestion, suggestion.title, 'sparkles');
@@ -7588,7 +7641,7 @@ export function StoryWriterWorkspace({
         return;
       }
       setSelectionAiState({ action: null, error: String(error), startedAtMs: null });
-      appendSelectionAiAssistantFailure(sessionKey, workflow, error);
+      appendSelectionAiAssistantFailure(sessionKey, workflow, error, target);
       toast('Writing request failed. Check the assistant for details before retrying.', 'x', 'writing:'+sessionKey);
     }
   };
@@ -7602,9 +7655,9 @@ export function StoryWriterWorkspace({
     return true;
   };
   const reviseInlineSuggestion = (hunkId, text) => {
-    if (!inlineSuggestion) return;
+    if (!inlineSuggestion) return false;
     const revised = reviseInlineProposal(inlineSuggestion, hunkId, text);
-    if (revised) stageInlineSuggestion(revised, 'Review the revised proposal before accepting.', 'info');
+    return !!revised && stageInlineSuggestion(revised, 'Review the revised proposal before accepting.', 'info');
   };
 
   const acceptInlineSuggestion = async (suggestionId, hunkId, acknowledged) => {
@@ -7692,7 +7745,7 @@ export function StoryWriterWorkspace({
       activeManuscriptEditorView()?.focus();
       return;
     }
-    clearInlineSuggestion();
+    clearInlineSuggestion('accepted');
     activeManuscriptEditorView()?.focus();
     toast(
       inlineSuggestion.workflow === 'revision_history' ? 'Accepted revision diff' : 'Accepted edit',
@@ -7716,7 +7769,7 @@ export function StoryWriterWorkspace({
       activeManuscriptEditorView()?.focus();
       return;
     }
-    clearInlineSuggestion();
+    clearInlineSuggestion('rejected');
     activeManuscriptEditorView()?.focus();
     toast('Rejected staged edit', 'info');
   };
@@ -7732,10 +7785,13 @@ export function StoryWriterWorkspace({
       }
     }
 
-    const resolvedSuggestion = resolveInlineSuggestionReview(
-      documentContentRef.current || '',
-      suggestion,
-    );
+    // An older message may outlive a decision, a manual correction or the initiating tab.
+    const current = reviewProgress.reopen(suggestion, reviewTargetRef.current);
+    if (!current) {
+      toast('This review is complete or belongs to an earlier draft.', 'info');
+      return;
+    }
+    const resolvedSuggestion = resolveInlineSuggestionReview(documentContentRef.current || '', current);
     if (!resolvedSuggestion) {
       toast(
         "Staged diff can't be previewed because the document text changed. Ask the assistant to regenerate it.",
@@ -7743,7 +7799,11 @@ export function StoryWriterWorkspace({
       );
       return;
     }
-    stageInlineSuggestion(resolvedSuggestion, 'Assistant changes ready', 'sparkles');
+    const moved = resolvedSuggestion.hunks.some((hunk, index) =>
+      hunk.rangeStart !== current.hunks[index]?.rangeStart);
+    stageInlineSuggestion(resolvedSuggestion, moved
+      ? 'The passage moved. Review the new location before accepting.'
+      : 'Assistant changes ready', moved ? 'info' : 'sparkles');
   };
 
   const continuitySuggestionFromIssue = (issue) => {
@@ -7875,15 +7935,14 @@ export function StoryWriterWorkspace({
     }
 
     const auditKey = activeContinuityDocumentKey;
-    if (!auditKey) return;
+    if (!auditKey || auditOwners.current.has(auditKey)) return;
 
-    clearInlineSuggestion();
-    setContinuityAuditLoadingKey(auditKey);
-    setContinuityAuditResultsByDocument((current) => {
-      const next = { ...current };
-      delete next[auditKey];
-      return next;
-    });
+    // Keep the author's previous findings and staged edit intact through preview and cancellation.
+    const owner = Symbol();
+    auditOwners.current.set(auditKey, owner);
+    const ownsAudit = () => auditOwners.current.get(auditKey) === owner &&
+      assistantProjectPathRef.current === editorHistoryScopeKey;
+    setPendingAudits((current) => ({ ...current, [auditKey]: true }));
     setContinuityAuditErrorsByDocument((current) => {
       const next = { ...current };
       delete next[auditKey];
@@ -7895,7 +7954,15 @@ export function StoryWriterWorkspace({
         aiOperation: aiApproval(),
         contextDocuments: pinnedDocumentContextDocuments,
       });
-      if (response && assistantProjectPathRef.current === editorHistoryScopeKey) {
+      if (response && ownsAudit()) {
+        const status = response.parsed_response?.status;
+        if (status !== 'success' && status !== 'partial' && (savedAudit || status !== 'not_run')) {
+          setContinuityAuditErrorsByDocument((current) => ({
+            ...current,
+            [auditKey]: 'The new audit did not complete. Check the model profile and try again.',
+          }));
+          return;
+        }
         setContinuityAuditResultsByDocument((current) => ({
           ...current,
           [auditKey]: {
@@ -7923,14 +7990,21 @@ export function StoryWriterWorkspace({
         );
       }
     } catch (error) {
-      if (error instanceof AiPreviewCancelled || error instanceof AiOperationStopped) return;
+      if (!ownsAudit() || error instanceof AiPreviewCancelled || error instanceof AiOperationStopped) return;
       setContinuityAuditErrorsByDocument((current) => ({
         ...current,
         [auditKey]: String(error),
       }));
       toast('Continuity audit failed. Open Continuity to review and retry.', 'x', 'audit:'+auditKey);
     } finally {
-      setContinuityAuditLoadingKey((current) => (current === auditKey ? null : current));
+      if (auditOwners.current.get(auditKey) === owner) {
+        auditOwners.current.delete(auditKey);
+        setPendingAudits((current) => {
+          const next = { ...current };
+          delete next[auditKey];
+          return next;
+        });
+      }
     }
   };
 
@@ -8857,6 +8931,7 @@ export function StoryWriterWorkspace({
                   <>
                     <div className="writing-tools">
                       <button type="button" onClick={() => captureWritingTarget(true)}>Continue from cursor</button>
+                      <button type="button" onClick={() => writingDrafts.show(true)}>Draft in steps</button>
                       <button type="button" onClick={() => changeActivity('craft')}>Review story craft</button>
                     </div>
                     <WritingGuidePicker key={reviewTargetId} workspace={workspace} tabs={openDocumentTabs}
@@ -8881,9 +8956,9 @@ export function StoryWriterWorkspace({
                 draftQuestion={assistantDraftQuestion.text}
                 draftQuestionRevision={assistantDraftQuestion.revision}
                 focusComposerRevision={assistantComposerFocusRevision}
-                stagedEditsByMessageKey={
-                  assistantSessionForActiveDocument.stagedEditsByMessageKey || {}
-                }
+                stagedEditsByMessageKey={reviewProgress.messages(
+                  assistantSessionForActiveDocument.stagedEditsByMessageKey || {}, reviewTargetId,
+                )}
                 modelProfiles={modelProfiles}
                 selectedModelProfileId={
                   assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId
@@ -8897,8 +8972,9 @@ export function StoryWriterWorkspace({
                 onStopRequest={() => stopAssistantRequestForKey(activeAssistantConversationKey)}
                 onRetryOperation={(retry) => {
                   if (retry?.kind === 'selection_edit' && retry.workflow) {
-                    if (retry.workflow === 'continue') captureWritingTarget(true);
-                    else void runSelectionEdit(retry.workflow);
+                    if (retry.reopenWritingBrief || retry.workflow === 'continue') {
+                      captureWritingTarget(retry.workflow === 'continue', retry.writingStepId);
+                    } else void runSelectionEdit(retry.workflow);
                   }
                 }}
                 onStagedEditProposal={stageAssistantChatEdit}
@@ -8956,14 +9032,14 @@ export function StoryWriterWorkspace({
                     if (response?.staged_edit) {
                       return {
                         ...response,
-                        staged_edit: {
+                        staged_edit: bindReviewOrigin({
                           ...response.staged_edit,
                           targetId: reviewTargetId,
                           editEvidence: bindEditEvidence(
                             response.parsed_response?.metadata,
                             aiSession.interpretationSnapshot().get(sessionKey),
                           ),
-                        },
+                        }, assistantInput.loadedDocument.content),
                       };
                     }
                     return response;
@@ -9026,6 +9102,23 @@ export function StoryWriterWorkspace({
           ))}
       </div>
 
+      <OperationControls
+        progress={nativeProgress}
+        tabs={openDocumentTabs}
+        visibleConversation={contextVisible && rightPanelMode === 'assistant' ? activeAssistantConversationKey : null}
+        onStop={(key, id) => {
+          if (aiSession.progressSnapshot().get(key)?.operationId === id) stopAssistantRequestForKey(key);
+        }}
+        onReturn={(tabId, workflow) => {
+          openFile(tabId);
+          if (workflow === 'continuity') {
+            setActivity('continuity');
+            leaveFocusModeForWorkspacePanel();
+            setSidebarVisible(true);
+            closeContextPanelForLeftPanel();
+          } else revealAssistantPanel();
+        }}
+      />
       {statusVisible && (
         <StatusBar
           activeFile={activeDocument ? activeDocumentTitle : null}
@@ -9033,7 +9126,9 @@ export function StoryWriterWorkspace({
           sceneCount={activeDocument?.scene_count || 0}
           line={cursorPosition.line}
           col={cursorPosition.column}
-          aiConnected={aiConfigured}
+          aiProfile={modelProfiles.find((profile) => profile.id ===
+            (assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId))}
+          aiWorking={nativeProgress.size > 0}
           dirty={documentDirty}
           saving={savingDocument}
           continuityIssueCount={continuityIssueCount}
@@ -9229,29 +9324,42 @@ export function StoryWriterWorkspace({
             return true;
           }} />
       )}
+      {writingDrafts.open && workspace && activeDocumentIsManuscript && (
+        <WritingSequence
+          key={reviewTargetId}
+          workspace={workspace}
+          storyId={activeDocument.story_id}
+          title={activeDocumentTitle || activeDocument.title}
+          value={writingDrafts.value}
+          update={writingDrafts.update}
+          blocked={inlineSuggestion ? 'Accept or reject the staged edit before reviewing another step.'
+            : activeOperation ? 'Finish or stop the current request before reviewing another step.' : undefined}
+          onClose={() => writingDrafts.show(false)}
+          onReview={(id) => {
+            if (!captureWritingTarget(true, id)) return false;
+            writingDrafts.show(false);
+            return true;
+          }}
+        />
+      )}
       {writingTarget && workspace && writingTarget.owner === reviewTargetId && (
         <WritingBrief selected={writingTarget.range.text} location={activeDocumentTitle || activeDocument?.title}
+          initialDraft={writingTarget.draft}
+          stepNumber={writingTarget.stepNumber}
+          cursorPosition={writingTarget.range.start}
+          onDraft={(draft) => writingDrafts.edit(writingTarget.continuing, writingTarget.stepId, draft)}
           guides={(value, change) => (
             <WritingGuidePicker workspace={workspace} tabs={openDocumentTabs}
               selection={value ?? null} onChange={(choice) => change(choice ?? undefined)} />
           )}
           onCancel={() => setWritingTarget(null)}
-          onReview={(directions) => {
+          onReview={(directions, submittedDraft) => {
             setWritingTarget(null);
-            void runSelectionEdit(directions.workflow, writingTarget, directions);
+            void runSelectionEdit(directions.workflow, { ...writingTarget, submittedDraft }, directions);
           }}
         />
       )}
       <AiOperationReview session={aiSession} viewpoints={workspace?.world_entries} onOpenCitation={openCitation} />
-      {activeOperation && (!contextVisible || rightPanelMode !== 'assistant') && (
-        <div className="ai-operation-stop">
-          <span role="status">{activeOperation.phase}</span>
-          {activeOperation.warning && <span role="alert">{activeOperation.warning}</span>}
-          <button type="button" className="btn-danger" onClick={() => stopAssistantRequestForKey(activeAssistantConversationKey)}>
-            Stop
-          </button>
-        </div>
-      )}
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}

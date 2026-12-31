@@ -147,6 +147,9 @@ pub async fn run_selection_edit(
         }
         let mut parsed_response = interpretation.response;
         let requested_documents = checked_context_requests(&parsed_response.proposed_actions)?;
+        if parsed_response.status == "needs_context" && requested_documents.is_empty() {
+            return Err("invalid_context_request".into());
+        }
         let (retrieval_step, added_count) = apply_requested_context_documents(
             pass_index + 1,
             requested_documents,
@@ -290,6 +293,11 @@ fn build_prepared_request(
         .collect::<Vec<_>>()
         .join("\n");
     let constraints = workflow_constraints(workflow, selection);
+    let retrieval = if document_catalog.is_empty() {
+        "No additional documents are available. Do not request context."
+    } else {
+        "If needed, request only listed documents in a separate pass without edits."
+    };
     // Keep examples out of the retrieval query and the edit target. Their bytes
     // remain mandatory when fitting the final rendered request or any repair.
     let instruction = match super::disclosure::writing_guidance() {
@@ -298,7 +306,7 @@ fn build_prepared_request(
     };
     let render = |context_block: &str| {
         format!(
-        "Instruction:\n{instruction}\n\nWorkflow constraints:\n{constraints}\n\nSelected range:\n{}..{}\n\nSelected text:\n{}\n\nActive document:\n# {}\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}\n\nReturn a stage_manuscript_text action with replacement_text for exactly the selected range. Request extra project documents first if needed.",
+        "Instruction:\n{instruction}\n\nWorkflow constraints:\n{constraints}\n\nSelected range:\n{}..{}\n\nSelected text:\n{}\n\nActive document:\n# {}\n{}\n\nContext candidates:\n{}\n\nAvailable project documents:\n{}\n\nReturn a stage_manuscript_text action with replacement_text for exactly the selected range. {retrieval}",
         selection.start,
         selection.end,
         selection.text,

@@ -9,6 +9,14 @@ pub mod editorial_feedback;
 pub mod editorial_metrics;
 /// Capture, inspect and verify a saved manuscript milestone.
 pub mod milestones;
+/// Guard private planning records across windows.
+pub mod planning;
+/// Summarize saved scene owners for navigation.
+pub mod storyboard;
+/// Inspect author-approved relationships and dated facts.
+pub mod planning_insights;
+/// Approve advice on one explicit reader disclosure.
+pub mod reader_advice;
 /// Groups ai backend code under the Mod module.
 pub mod ai;
 /// Author approval and diagnostic capture commands.

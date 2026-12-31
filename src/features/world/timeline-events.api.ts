@@ -8,14 +8,16 @@ import type {
   TimelineEventDraft,
   TimelineEventRecord,
   TimelineEventsResult,
+  TimelineOwner,
+  TimelineRemovalImpact,
 } from './timeline-events.types';
 
 /**
  * Performs the list Timeline Events operation used by the Timeline events workflow.
  */
-export function listTimelineEvents(projectPath: string): Promise<TimelineEventsResult> {
+export function listTimelineEvents(owner: TimelineOwner): Promise<TimelineEventsResult> {
   return invokeCommand<TimelineEventsResult>('list_timeline_events', {
-    request: { project_path: projectPath },
+    request: owner,
   });
 }
 
@@ -23,12 +25,12 @@ export function listTimelineEvents(projectPath: string): Promise<TimelineEventsR
  * Performs the create Timeline Event operation used by the Timeline events workflow.
  */
 export function createTimelineEvent(
-  projectPath: string,
+  owner: TimelineOwner,
   event: TimelineEventDraft,
 ): Promise<TimelineEventsResult> {
   return invokeCommand<TimelineEventsResult>('create_timeline_event', {
     request: {
-      project_path: projectPath,
+      ...owner,
       title: event.title,
       description: event.description,
       date_mode: event.date_mode,
@@ -44,22 +46,32 @@ export function createTimelineEvent(
  * Performs the update Timeline Event operation used by the Timeline events workflow.
  */
 export function updateTimelineEvent(
-  projectPath: string,
+  owner: TimelineOwner,
   event: TimelineEventRecord,
+  reviewedEvent: TimelineEventRecord,
 ): Promise<TimelineEventsResult> {
   return invokeCommand<TimelineEventsResult>('update_timeline_event', {
-    request: { project_path: projectPath, event },
+    request: { ...owner, event, reviewed_event: reviewedEvent },
   });
 }
 
-/**
- * Performs the delete Timeline Event operation used by the Timeline events workflow.
- */
+/** Examine persisted dependencies without approving the deletion. */
+export function previewTimelineEventRemoval(
+  owner: TimelineOwner,
+  reviewedEvent: TimelineEventRecord,
+): Promise<TimelineRemovalImpact> {
+  return invokeCommand<TimelineRemovalImpact>('preview_timeline_event_removal', {
+    request: { ...owner, reviewed_event: reviewedEvent },
+  });
+}
+
+/** Confirm the exact reference set shown to the author, even when no uses were found. */
 export function deleteTimelineEvent(
-  projectPath: string,
-  eventId: string,
+  owner: TimelineOwner,
+  reviewedEvent: TimelineEventRecord,
+  impactVersion: string,
 ): Promise<TimelineEventsResult> {
   return invokeCommand<TimelineEventsResult>('delete_timeline_event', {
-    request: { project_path: projectPath, event_id: eventId },
+    request: { ...owner, reviewed_event: reviewedEvent, impact_version: impactVersion },
   });
 }

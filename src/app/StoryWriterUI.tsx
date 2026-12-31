@@ -66,6 +66,7 @@ import {
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
 import { WritingBrief } from '../features/ai/writing-brief';
 import { WritingGuidePicker } from '../features/ai/writing-guides';
+import { PlanningWorkspace } from '../features/planning';
 import { EditorialPanel } from '../features/review/editorial-panel';
 import { useReviewLibrary } from '../features/review/library';
 import { reviewTarget } from '../features/review/review-target';
@@ -527,6 +528,7 @@ function ActivityBar({ active, onChange, warningCount, onOpenSettings, panelOpen
     },
     { id: 'timeline', icon: 'timeline', label: 'Timeline' },
     { id: 'history', icon: 'history', label: 'Revisions' },
+    { id: 'planning', icon: 'book', label: 'Narrative planning' },
     { id: 'editorial', icon: 'feather', label: 'Editorial workspace' },
   ];
   return (
@@ -4215,6 +4217,7 @@ const MENUS = [
       { label: 'Ask AI to propose entry edits…', icon: 'wand', action: 'proposeWorldEntryEdit' },
       { label: 'Delete selected world entry…', icon: 'x', action: 'deleteWorldEntry' },
       { label: 'Delete active story…', icon: 'x', action: 'deleteStory' },
+      { label: 'Narrative planning…', icon: 'book', action: 'openPlanning' },
       { label: 'Editorial workspace', icon: 'feather', action: 'openEditorial' },
       { label: 'Manuscript milestones…', icon: 'history', action: 'openMilestones' },
       { label: 'Restore deleted work…', icon: 'history', action: 'restoreDeletedWork' },
@@ -4876,6 +4879,8 @@ function TimelineMode({
   onCreateEvent = null,
   onUpdateEvent = null,
   onDeleteEvent = null,
+  onPreviewEventRemoval = null,
+  onRefreshEvents = null,
   focusAnchor = null,
 }) {
   const cal = calendar;
@@ -4900,6 +4905,8 @@ function TimelineMode({
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
+  const [removal, setRemoval] = useState(null);
+  const [notice, setNotice] = useState(null);
   const years = useMemo(() => {
     const all = [
       ...timelineEvents.map((event) => event.year).filter(Number.isFinite),
@@ -4922,7 +4929,11 @@ function TimelineMode({
       tags: '',
     });
   const editEvent = (event) => {
+    if (saving || removal) return;
+    setNotice(null);
     setDraft({
+      // A workspace refresh must never grant an old draft a newer precondition.
+      original: event.source,
       id: event.id,
       title: event.title,
       description: event.description || '',
@@ -4963,7 +4974,7 @@ function TimelineMode({
     setError(null);
     try {
       if (draft.id) {
-        const original = timelineEvents.find((event) => event.id === draft.id)?.source;
+        const original = draft.original;
         if (!original || !onUpdateEvent) return;
         await onUpdateEvent({
           ...original,
@@ -4974,26 +4985,60 @@ function TimelineMode({
           year: normalized.year,
           time_order: normalized.time_order,
           tags: normalized.tags,
-        });
+        }, original);
       } else if (onCreateEvent) {
         await onCreateEvent(normalized);
       }
       resetDraft();
+      setNotice(null);
     } catch (saveError) {
       setError(String(saveError));
     } finally {
       setSaving(false);
     }
   };
-  const removeEvent = async (event) => {
-    if (!onDeleteEvent) return;
+  // Keep review and confirmation separate, even when there are no current dependents.
+  const reviewRemoval = async (event) => {
+    if (saving || !onPreviewEventRemoval) return;
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const impact = await onPreviewEventRemoval(event.source);
+      if (impact) setRemoval({ event: event.source, impact });
+    } catch (reviewError) {
+      setError(String(reviewError));
+    } finally {
+      setSaving(false);
+    }
+  };
+  const confirmRemoval = async () => {
+    if (saving || !onDeleteEvent || !removal || removal.impact.blockers.length) return;
     setSaving(true);
     setError(null);
     try {
-      await onDeleteEvent(event.id);
-      if (draft.id === event.id) resetDraft();
+      await onDeleteEvent(removal.event, removal.impact.impact_version);
+      if (draft.id === removal.event.id) resetDraft();
     } catch (deleteError) {
       setError(String(deleteError));
+    } finally {
+      // A failed review token cannot be retried silently after references change.
+      setRemoval(null);
+      setSaving(false);
+    }
+  };
+  const refreshEvents = async () => {
+    if (saving || !onRefreshEvents) return;
+    setSaving(true);
+    setError(null);
+    setRemoval(null);
+    try {
+      await onRefreshEvents();
+      setNotice(draft.id
+        ? 'Timeline refreshed. Your draft is unchanged. Select an event to replace it with the latest saved version.'
+        : 'Timeline refreshed.');
+    } catch (refreshError) {
+      setError(String(refreshError));
     } finally {
       setSaving(false);
     }
@@ -5009,11 +5054,42 @@ function TimelineMode({
       </div>
 
       <TimelineDiagnostics events={events} />
+      {removal && (
+        <section className="tl-editor" role="group" aria-label="Review event removal">
+          <strong>Delete “{removal.event.title}”?</strong>
+          <p>
+            {removal.event.year == null ? removal.event.date_mode : fmtYear(removal.event.year, cal)}
+            {removal.event.time_order != null && ` · order ${removal.event.time_order}`}
+          </p>
+          {removal.event.description && <p>{removal.event.description}</p>}
+          {draft.id === removal.event.id && <p>This will also discard your open event draft.</p>}
+          {removal.impact.references.length ? (
+            <>
+              <p>These dates will become unresolved until you repair their links.</p>
+              <ul>
+                {removal.impact.references.map((label, index) => <li key={index}>{label}</li>)}
+              </ul>
+            </>
+          ) : !removal.impact.blockers.length && <p>No story or scene links were found.</p>}
+          {removal.impact.blockers.map((reason, index) => <p key={index}>{reason}</p>)}
+          <div className="tl-editor-actions">
+            <button type="button" className="btn-ghost" autoFocus disabled={saving} onClick={() => setRemoval(null)}>
+              Cancel
+            </button>
+            {!removal.impact.blockers.length && (
+              <button type="button" className="btn-primary" disabled={saving} onClick={confirmRemoval}>
+                Confirm deletion
+              </button>
+            )}
+          </div>
+        </section>
+      )}
       <div className="tl-editor">
         <div className="field">
           <label htmlFor="timeline-event-title">{draft.id ? 'Edit event' : 'New event'}</label>
           <input
             id="timeline-event-title"
+            disabled={saving || !!removal}
             value={draft.title}
             onChange={(event) => setDraft((current) => ({ ...current, title: event.target.value }))}
             placeholder="Event title"
@@ -5026,7 +5102,7 @@ function TimelineMode({
               id="timeline-event-year"
               type="number"
               value={draft.year ?? ''}
-              disabled={draft.dateMode === 'unknown'}
+              disabled={saving || !!removal || draft.dateMode === 'unknown'}
               onChange={(event) =>
                 setDraft((current) => ({
                   ...current,
@@ -5040,6 +5116,7 @@ function TimelineMode({
             <label htmlFor="timeline-event-mode">Date mode</label>
             <select
               id="timeline-event-mode"
+              disabled={saving || !!removal}
               value={draft.dateMode}
               onChange={(event) =>
                 setDraft((current) => ({ ...current, dateMode: event.target.value, timeOrder: null }))
@@ -5054,13 +5131,14 @@ function TimelineMode({
         </div>
         <TimeOrderField
           value={draft.timeOrder}
-          disabled={draft.dateMode !== 'exact' || draft.year == null}
+          disabled={saving || !!removal || draft.dateMode !== 'exact' || draft.year == null}
           onChange={(timeOrder) => setDraft((current) => ({ ...current, timeOrder }))}
         />
         <div className="field">
           <label htmlFor="timeline-event-description">Description</label>
           <textarea
             id="timeline-event-description"
+            disabled={saving || !!removal}
             rows="2"
             value={draft.description}
             onChange={(event) =>
@@ -5073,21 +5151,32 @@ function TimelineMode({
           <label htmlFor="timeline-event-tags">Tags</label>
           <input
             id="timeline-event-tags"
+            disabled={saving || !!removal}
             value={draft.tags}
             onChange={(event) => setDraft((current) => ({ ...current, tags: event.target.value }))}
             placeholder="war, founding, migration"
           />
         </div>
-        {error && <div className="field-error">{error}</div>}
+        {error && (
+          <div className="field-error" role="alert">
+            {error}
+            {onRefreshEvents && (
+              <button type="button" className="btn-ghost" disabled={saving} onClick={refreshEvents}>
+                Refresh timeline
+              </button>
+            )}
+          </div>
+        )}
+        {notice && <p role="status">{notice}</p>}
         <div className="tl-editor-actions">
           {draft.id && (
-            <button className="btn-ghost" disabled={saving} onClick={resetDraft}>
+            <button className="btn-ghost" disabled={saving || !!removal} onClick={resetDraft}>
               New event
             </button>
           )}
           <button
             className="btn-primary"
-            disabled={saving || !draft.title.trim()}
+            disabled={saving || !!removal || !draft.title.trim()}
             onClick={submitDraft}
           >
             {saving ? 'Saving...' : draft.id ? 'Save event' : 'Create event'}
@@ -5203,17 +5292,18 @@ function TimelineMode({
               {focusAnchor?.source.kind === 'timeline_event' && focusAnchor.source.document_id === event.id && (
                 <FocusedEvidence anchor={focusAnchor} />
               )}
-              <button type="button" onClick={() => editEvent(event)}>
+              <button type="button" disabled={saving || !!removal} onClick={() => editEvent(event)}>
                 <strong>{event.title}</strong>
                 <span>{event.year == null ? event.dateMode : fmtYear(event.year, cal) + event.orderLabel}</span>
               </button>
-              {onDeleteEvent && (
+              {onDeleteEvent && onPreviewEventRemoval && (
                 <button
                   type="button"
                   className="tree-row-delete"
                   aria-label={`Delete ${event.title}`}
                   title={`Delete ${event.title}`}
-                  onClick={() => removeEvent(event)}
+                  disabled={saving || !!removal}
+                  onClick={() => reviewRemoval(event)}
                 >
                   <Icon name="x" size={11} />
                 </button>
@@ -5642,6 +5732,8 @@ export function StoryWriterWorkspace({
   onCreateTimelineEvent = null,
   onUpdateTimelineEvent = null,
   onDeleteTimelineEvent = null,
+  onPreviewTimelineEventRemoval = null,
+  onRefreshTimelineEvents = null,
   onSaveWorldCategories = null,
   onCreateWorldEntry = null,
   onDeleteWorldEntry = null,
@@ -5739,6 +5831,7 @@ export function StoryWriterWorkspace({
   const [activity, setActivity] = useState('files');
   const [editorialView, setEditorialView] = useState('notebook');
   const [editorialFocus, setEditorialFocus] = useState(null);
+  const [planningOwner, setPlanningOwner] = useState(null);
   const [milestoneOwner, setMilestoneOwner] = useState(null);
   const [taskProposal, setTaskProposal] = useState(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -7923,7 +8016,13 @@ export function StoryWriterWorkspace({
     };
   }, [isRealProject, focusMode, sidebarVisible, contextVisible, contextRevealMode]);
 
+  const planningKey = workspace && JSON.stringify([workspace.project_id,workspace.root_path,workspace.resolved_root]);
   const changeActivity = (nextActivity) => {
+    if (nextActivity === 'planning') {
+      if (planningKey) setPlanningOwner(planningKey);
+      else toast('Open a project to plan a story.', 'info');
+      return;
+    }
     if (nextActivity === 'ai') {
       revealAssistantPanel();
       return;
@@ -8263,6 +8362,9 @@ export function StoryWriterWorkspace({
       case 'aiCustom':
         captureWritingTarget(false);
         break;
+      case 'openPlanning':
+        changeActivity('planning');
+        return;
       case 'openEditorial':
         openEditorial();
         break;
@@ -8642,6 +8744,8 @@ export function StoryWriterWorkspace({
                 onCreateEvent={onCreateTimelineEvent}
                 onUpdateEvent={onUpdateTimelineEvent}
                 onDeleteEvent={onDeleteTimelineEvent}
+                onPreviewEventRemoval={onPreviewTimelineEventRemoval}
+                onRefreshEvents={onRefreshTimelineEvents}
               focusAnchor={focusAnchor}
               />
             </aside>
@@ -9084,6 +9188,21 @@ export function StoryWriterWorkspace({
         <ProposalTask tab={activeOpenDocumentTab} suggestion={inlineSuggestion} library={reviewLibrary}
           onClose={()=>setTaskProposal(null)}
           onSaved={()=>{setTaskProposal(null);openEditorial('queue');toast('Saved a private review task.', 'check')}} />
+      )}
+      {planningOwner && planningOwner === planningKey && workspace && (
+        <PlanningWorkspace key={planningKey} workspace={workspace} initialStory={editorialStory}
+          tabs={openDocumentTabs} onPublish={onPublishSceneChange} onClose={()=>setPlanningOwner(null)}
+          onOpen={openCitation} onOpenEntry={openWorldEntry}
+          onJump={async (card,body,start,end)=>{
+            await onOpenDocument?.(card.story_id,card.chapter_id);
+            // Use a bounded exact excerpt at the verified scene start even for a very long chapter.
+            const limit=Math.min(end,start+180);
+            setEditorScrollTarget(current=>({position:start,revision:(current?.revision||0)+1,evidence:{
+              historyScopeKey:editorHistoryScopeKey,documentKey:projectDocumentKey(card.story_id,card.chapter_id),
+              quote:body.slice(start,limit),before:body.slice(Math.max(0,start-24),start),after:body.slice(limit,limit+24),
+              onStale:()=>toast('The scene changed. Refresh planning before navigating.', 'info')
+            }}));
+          }} />
       )}
       {milestoneOwner && milestoneOwner === reviewTargetId && workspace && activeOpenDocumentTab && (
         <ManuscriptMilestones workspace={workspace} activeTab={activeOpenDocumentTab} tabs={openDocumentTabs}

@@ -31,3 +31,17 @@ export interface TimelineEventsResult {
   events: TimelineEventRecord[];
   workspace: ProjectWorkspace;
 }
+
+/** Identity captured when the project opened. Never infer it from the current folder. */
+export interface TimelineOwner {
+  project_path: string;
+  project_id: string;
+  resolved_root: string;
+}
+
+/** Author-facing deletion consequences plus the version of the reviewed dependency set. */
+export interface TimelineRemovalImpact {
+  references: string[];
+  blockers: string[];
+  impact_version: string;
+}

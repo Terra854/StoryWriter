@@ -7,6 +7,10 @@ pub mod editorial;
 pub mod feedback;
 /// Named snapshots of a saved manuscript and their comparison.
 pub mod milestones;
+/// Journal private narrative planning records.
+pub mod planning;
+/// Project bounded, story-qualified scene cards for planning.
+pub mod storyboard;
 /// Groups ai backend code under the Mod module.
 pub mod ai;
 /// Groups ai harness backend code under the Mod module.

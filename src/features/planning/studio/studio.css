@@ -1,0 +1,112 @@
+/* A compact index and reading area share the existing planning dialog's scroll surface. */
+.plan-studio {
+  display: grid;
+  grid-template-columns: minmax(170px, 27%) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-md);
+  overflow-wrap: anywhere;
+}
+.plan-studio :is(aside, .studio-detail, label, fieldset, article, form, .studio-item) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 9px;
+  align-content: start;
+}
+.plan-studio aside {
+  max-height: 54vh;
+  overflow-y: auto;
+  padding: 3px;
+}
+.plan-studio .studio-tools {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(104px, 100%), 1fr));
+  gap: 6px;
+}
+.plan-studio .studio-item,
+.plan-studio label {
+  gap: 4px;
+}
+.plan-studio :is(h3, h4, p, fieldset, legend) {
+  margin: 0;
+}
+.plan-studio :is(legend, h4, h3, summary) {
+  color: var(--text-hi);
+  font-weight: 600;
+}
+.plan-studio :is(article, fieldset) {
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--chrome-1);
+}
+.plan-studio details > summary {
+  cursor: pointer;
+}
+.plan-studio details[open] > :is(p, summary) {
+  margin-bottom: 7px;
+}
+.plan-studio .studio-line,
+.plan-studio label.studio-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.plan-studio button:not(.primary),
+.plan-studio :is(input:not([type='checkbox']), textarea, select) {
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  min-width: 0;
+  background: var(--chrome-2);
+  color: var(--text-hi);
+  font: inherit;
+}
+.plan-studio :is(input:not([type='checkbox']), textarea, select) {
+  box-sizing: border-box;
+  width: 100%;
+}
+.plan-studio textarea {
+  resize: vertical;
+}
+.plan-studio button:not(:disabled) {
+  cursor: pointer;
+  white-space: normal;
+}
+.plan-studio button:disabled {
+  opacity: 0.6;
+}
+.plan-studio button[aria-pressed='true'],
+.plan-studio button:not(:disabled):hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.plan-studio :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.plan-studio .studio-text {
+  white-space: pre-wrap;
+  max-height: 22vh;
+  overflow: auto;
+}
+.plan-studio small {
+  font-size: 12px;
+  color: var(--text-mid);
+}
+.plan-studio :is([role='alert'], strong[role='status']) {
+  color: var(--warning, var(--text-hi));
+}
+@media (max-width: 720px) {
+  .plan-studio {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .plan-studio aside {
+    max-height: 26vh;
+  }
+}

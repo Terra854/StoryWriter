@@ -135,3 +135,19 @@ Stress-test artifacts belong under `harness/` and generated projects must be mar
 ## Interrupted editable exports
 
 The device keeps recovery receipts under `editable-export-recovery` in application data. They identify the temporary export directory by path and filesystem identity and describe expected files using digests. They contain no manuscript bodies. Keep this metadata private because paths can reveal project names. Receipts are separate from the project and from completed export manifests. Cleanup requires a fresh review and rejects unexpected files or changed content.
+
+## Private narrative plans
+
+The optional root file `planning.json` contains schema 1, the project ID and three collections under `data`. Reading an older project does not initialize the file. The project format remains 1.0.0. The legacy per-story `outline.json` files are independent and never converted by this feature.
+
+- `overviews` supplement the authoritative story logline with private planning notes.
+- `tracks` contain plots, arcs, threads and editable frameworks. An owning story and optional additional stories qualify references. Beats carry their own IDs, scene links, prerequisites and thematic links. Only prerequisites impose an order. Cyclic prerequisites and parent plots are rejected.
+- `series` contain an explicit ordered list of stories and reader disclosures. Each disclosure has a stable scene reference, separately authored release text and an optional entry-qualified fact reference. This file contains both future and already released information. Never distribute it as a reader-safe copy.
+
+A link records story, chapter, scene identity and a label for review. The chapter and label cannot independently establish identity. A unique scene can move within a story. Inspect and reassign a reader release after a chapter transfer. Unchanged broken references remain available for explicit repair. A missing or ambiguous reference cannot approve a new link. Existing scene plans and actual prose remain in the chapter pair.
+
+One exact version covers the complete private plan. Saving verifies the resolved project folder and identifier, validates changed sources and publishes through the project save journal. A damaged file blocks replacement. Preserve the original for repair. Backups include this readable file. Publication, ordinary editable exchange and saved manuscript milestones do not reproduce an entire plan. Older app versions may omit newer optional files from backups. Restore with a current release and verify the planning workspace.
+
+New timeline event IDs use a random UUID prefixed with `event_`. Existing IDs remain unchanged. Recreating a title cannot revive a deleted ID. Earlier projects may already contain misdirected references, which cannot be inferred from a matching title. Review those dates manually. Event edits compare the original snapshot. Deletions additionally compare affected references against the reviewed impact. Event writes use the save journal.
+
+Scene previews have bounded, process-local, single-use permission. Restarting or successfully changing the same story requires a new preview. New scene identities include fresh randomness, so an identical assignment after undo cannot inherit a previous link.

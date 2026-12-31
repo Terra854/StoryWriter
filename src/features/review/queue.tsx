@@ -7,6 +7,7 @@ import './queue.css';
 
 const names: Record<string, string> = {
   author: 'Author',
+  planning: 'Narrative planning',
   annotation: 'Annotation follow-up',
   craft: 'Craft',
   continuity: 'Continuity',

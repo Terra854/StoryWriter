@@ -75,6 +75,7 @@ export function getWorkingMenuCommandStatus(
 
   if (
     [
+      'openPlanning',
       'openEditorial',
       'openReviewQueue',
       'openReadiness',

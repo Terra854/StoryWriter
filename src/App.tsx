@@ -64,12 +64,16 @@ import { updateCalendarConfiguration } from './features/world/calendar-configura
 import {
   createTimelineEvent,
   deleteTimelineEvent,
+  listTimelineEvents,
+  previewTimelineEventRemoval,
   updateTimelineEvent,
 } from './features/world/timeline-events.api';
 import type { CalendarConfiguration } from './features/world/calendar-configuration.types';
 import type {
   TimelineEventDraft,
   TimelineEventRecord,
+  TimelineEventsResult,
+  TimelineOwner,
 } from './features/world/timeline-events.types';
 import {
   acceptWorldEntryEditProposal,
@@ -1456,55 +1460,63 @@ function App() {
     [project],
   );
 
+  // A pending timeline response may arrive after an editor save or project switch.
+  // Publish only its own slice, preserving the newer tabs and unrelated workspace data.
+  const timelineOwner = useMemo<TimelineOwner | null>(
+    () =>
+      project && workspace?.project_id === project.id && workspace.resolved_root
+        ? {
+            project_path: project.path,
+            project_id: project.id,
+            resolved_root: workspace.resolved_root,
+          }
+        : null,
+    [project, workspace?.project_id, workspace?.resolved_root],
+  );
+  const runTimelineChange = useCallback(
+    async (operation: (owner: TimelineOwner) => Promise<TimelineEventsResult>) => {
+      if (!timelineOwner || useAppStore.getState().project !== project) {
+        throw new Error('Reopen this project before changing its timeline.');
+      }
+      const result = await operation(timelineOwner);
+      if (useAppStore.getState().project !== project) return null;
+      setWorkspace((current) =>
+        current?.project_id === timelineOwner.project_id &&
+        current.resolved_root === timelineOwner.resolved_root
+          ? { ...current, timeline_events: result.events }
+          : current,
+      );
+      return result;
+    },
+    [project, timelineOwner],
+  );
   const createProjectTimelineEvent = useCallback(
-    async (event: TimelineEventDraft) => {
-      if (!project) return null;
-      try {
-        setLaunchError(null);
-        const result = await createTimelineEvent(project.path, event);
-        if (useAppStore.getState().project !== project) return null;
-        setWorkspace(result.workspace);
-        return result;
-      } catch (err: unknown) {
-        if (useAppStore.getState().project === project) setLaunchError(String(err));
-        throw err;
-      }
-    },
-    [project],
+    (event: TimelineEventDraft) => runTimelineChange((owner) => createTimelineEvent(owner, event)),
+    [runTimelineChange],
   );
-
   const updateProjectTimelineEvent = useCallback(
-    async (event: TimelineEventRecord) => {
-      if (!project) return null;
-      try {
-        setLaunchError(null);
-        const result = await updateTimelineEvent(project.path, event);
-        if (useAppStore.getState().project !== project) return null;
-        setWorkspace(result.workspace);
-        return result;
-      } catch (err: unknown) {
-        if (useAppStore.getState().project === project) setLaunchError(String(err));
-        throw err;
-      }
-    },
-    [project],
+    (event: TimelineEventRecord, reviewed: TimelineEventRecord) =>
+      runTimelineChange((owner) => updateTimelineEvent(owner, event, reviewed)),
+    [runTimelineChange],
   );
-
-  const deleteProjectTimelineEvent = useCallback(
-    async (eventId: string) => {
-      if (!project) return null;
-      try {
-        setLaunchError(null);
-        const result = await deleteTimelineEvent(project.path, eventId);
-        if (useAppStore.getState().project !== project) return null;
-        setWorkspace(result.workspace);
-        return result;
-      } catch (err: unknown) {
-        if (useAppStore.getState().project === project) setLaunchError(String(err));
-        throw err;
+  const previewProjectTimelineEventRemoval = useCallback(
+    async (reviewed: TimelineEventRecord) => {
+      if (!timelineOwner || useAppStore.getState().project !== project) {
+        throw new Error('Reopen this project before reviewing its timeline.');
       }
+      const impact = await previewTimelineEventRemoval(timelineOwner, reviewed);
+      return useAppStore.getState().project === project ? impact : null;
     },
-    [project],
+    [project, timelineOwner],
+  );
+  const deleteProjectTimelineEvent = useCallback(
+    (reviewed: TimelineEventRecord, impactVersion: string) =>
+      runTimelineChange((owner) => deleteTimelineEvent(owner, reviewed, impactVersion)),
+    [runTimelineChange],
+  );
+  const refreshProjectTimelineEvents = useCallback(
+    () => runTimelineChange(listTimelineEvents),
+    [runTimelineChange],
   );
 
   const createProjectChapter = useCallback(
@@ -2648,6 +2660,8 @@ function App() {
         onCreateTimelineEvent={createProjectTimelineEvent}
         onUpdateTimelineEvent={updateProjectTimelineEvent}
         onDeleteTimelineEvent={deleteProjectTimelineEvent}
+        onPreviewTimelineEventRemoval={previewProjectTimelineEventRemoval}
+        onRefreshTimelineEvents={refreshProjectTimelineEvents}
         onSaveWorldCategories={saveProjectWorldCategories}
         onCreateWorldEntry={createProjectWorldEntry}
         onDeleteWorldEntry={deleteProjectWorldEntry}

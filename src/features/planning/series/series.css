@@ -1,0 +1,105 @@
+/* Share the planning overlay's colors and keep controls usable in a narrow split workspace. */
+.series-panel,
+.series-panel section,
+.series-panel article,
+.series-panel form,
+.series-panel label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+}
+.series-panel {
+  color: var(--text-md);
+  line-height: 1.5;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.series-panel :is(h3, h4, strong) {
+  color: var(--text-hi);
+}
+.series-panel :is(h3, h4, p, ol, blockquote) {
+  margin: 0;
+}
+.series-panel h3 {
+  font-size: 16px;
+}
+.series-panel small {
+  color: var(--text-lo);
+}
+.series-panel ol {
+  padding-inline-start: 1.7em;
+}
+.series-panel li {
+  padding: 5px 0;
+}
+.series-panel .series-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.series-panel .series-row label {
+  flex: 1 1 190px;
+}
+.series-panel .series-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 10px;
+}
+.series-panel label {
+  min-width: 0;
+  gap: 4px;
+}
+.series-panel :is(input, select, textarea) {
+  min-width: 0;
+  width: 100%;
+  color: var(--text-hi);
+  background: var(--chrome-1);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  box-sizing: border-box;
+  padding: 7px;
+  font: inherit;
+}
+.series-panel textarea {
+  resize: vertical;
+}
+.series-panel .chip {
+  justify-self: start;
+  white-space: normal;
+  min-height: 28px;
+  font-size: 12px;
+}
+.series-panel :disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.series-panel article,
+.series-panel section {
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--border-soft);
+}
+.series-panel blockquote {
+  white-space: pre-wrap;
+  padding: 8px 12px;
+  border-left: 2px solid var(--accent-line);
+  background: var(--chrome-1);
+  max-height: 19em;
+  overflow: auto;
+}
+.series-panel [role='alert'] {
+  color: var(--text-hi);
+  padding: 4px 8px;
+  border-left: 2px solid var(--accent);
+}
+.series-panel .series-box {
+  padding: 12px;
+  background: var(--chrome-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.series-panel :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

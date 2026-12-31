@@ -1,0 +1,166 @@
+/* Source lists, summary values and the diagram share the planning dialog's theme and scroll area. */
+.planning-insights {
+  display: grid;
+  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--text-md);
+  container-type: inline-size;
+}
+.planning-insights section,
+.planning-insights .insight-scenes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.planning-insights section + section {
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+.planning-insights header,
+.planning-insights .insight-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  align-items: end;
+}
+.planning-insights header {
+  justify-content: space-between;
+  align-items: baseline;
+}
+.planning-insights :is(h3, h4, p, ol, blockquote) {
+  margin: 0;
+}
+.planning-insights :is(h3, h4, strong, summary) {
+  color: var(--text-hi);
+}
+.planning-insights summary {
+  cursor: pointer;
+}
+.planning-insights .insight-grid,
+.planning-insights .insight-stats {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.planning-insights .insight-stats {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-block: 1px solid var(--border);
+  padding-block: 12px;
+}
+.planning-insights .insight-stats > div {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+}
+.planning-insights .insight-stats strong {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.planning-insights :is(article, .insight-links li) {
+  margin-top: 8px;
+  border-top: 1px solid var(--border-soft);
+  padding: 10px 0 0;
+}
+.planning-insights article > * + * {
+  margin: 6px 0 0 6px;
+}
+.planning-insights :is(label, article) {
+  min-width: 0;
+}
+.planning-insights label {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  max-width: 310px;
+}
+.planning-insights :is(button, input, select) {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-hi);
+  background: var(--chrome-2);
+  padding: 6px 8px;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+.planning-insights button {
+  cursor: pointer;
+  text-align: left;
+}
+.planning-insights button:is([aria-pressed='true'], :hover:not(:disabled)) {
+  border-color: var(--accent);
+  background: var(--chrome-3);
+}
+.planning-insights button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.planning-insights .insight-scenes ol {
+  padding: 0;
+}
+.planning-insights .insight-scenes li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(50px, 1fr) minmax(90px, auto);
+  gap: 9px;
+  align-items: center;
+  margin-top: 5px;
+}
+.planning-insights .insight-bar {
+  background: var(--border-soft);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.planning-insights .insight-bar i {
+  height: 7px;
+  background: var(--accent);
+  display: block;
+}
+.planning-insights .insight-graph {
+  width: 100%;
+  max-width: 880px;
+  display: block;
+  margin: 8px auto;
+  color: var(--accent);
+}
+.planning-insights .insight-graph rect {
+  fill: var(--chrome-2);
+  stroke: var(--border);
+}
+.planning-insights .insight-graph text {
+  fill: var(--text-hi);
+  font:
+    13px system-ui,
+    sans-serif;
+}
+.planning-insights .insight-links {
+  padding-left: 24px;
+}
+.planning-insights :is(blockquote, .insight-warning) {
+  border-left: 2px solid var(--accent);
+  padding-left: 10px;
+  margin: 7px 0;
+}
+@container (max-width:700px) {
+  .planning-insights .insight-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .planning-insights .insight-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .planning-insights label {
+    flex-basis: 140px;
+  }
+}
+@container (max-width:460px) {
+  .planning-insights .insight-scenes li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .planning-insights .insight-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

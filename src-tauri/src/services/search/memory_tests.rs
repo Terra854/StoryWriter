@@ -510,7 +510,9 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
     let fact = serde_json::json!({"id":"fact-one","entry_id":entry.id, "predicate":"cargo","value":"moonstone","status":"accepted","valid_from":15,"valid_to":26,"source":"author","confidence":1.0});
     fs::write(&fact_path, fact.to_string()).unwrap();
     create_timeline_event(CreateTimelineEventRequest {
-        project_path: project.path.clone(),
+        owner: (&crate::services::project_store::project_lifecycle::read_workspace(&project.path)
+            .unwrap())
+            .into(),
         title: "Goldrush".into(),
         description: "Harbor voyage".into(),
         date_mode: "exact".into(),

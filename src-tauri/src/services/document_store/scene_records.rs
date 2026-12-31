@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 
 /// A record binds a plan to a verified scene. The index is usable only for the bound source.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Record {
+pub(crate) struct Record {
     pub id: String,
     pub index: Option<usize>,
     digest: String,
@@ -27,7 +27,7 @@ pub(super) struct Record {
 
 /// A supported extension can be rewritten while retaining fields from other tools.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Collection {
+pub(crate) struct Collection {
     schema: u32,
     source: String,
     pub records: Vec<Record>,
@@ -55,6 +55,22 @@ fn readable_plan(plan: &Value) -> bool {
 }
 
 impl Record {
+    /// Only intentionally unwritten records bind the empty passage. A detached former scene
+    /// retains the digest of nonempty prose even when the author clears its title or status.
+    pub(crate) fn is_unwritten(&self) -> bool {
+        self.index.is_none()
+            && self.digest == source_version("")
+            && self.prefix.is_empty()
+            && self.suffix.is_empty()
+    }
+
+    /// A repeated original passage cannot identify a detached scene unambiguously.
+    pub(crate) fn disputed(&self, current_counts: &BTreeMap<String, usize>) -> bool {
+        self.index.is_none()
+            && (self.occurrences.is_some_and(|n| n > 1)
+                || current_counts.get(&self.digest).is_some_and(|n| *n > 1))
+    }
+
     /// IDs are derived from the reviewed change and role so preview and apply agree.
     pub fn new(seed: &str, index: usize, plan: Value) -> Self {
         Self {

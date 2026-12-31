@@ -266,12 +266,12 @@ fn modified_quotation_blocks_acceptance_but_can_be_rejected() {
 fn dependent_event_prevents_deleting_its_parent() {
     use super::timeline_events::*;
     use crate::models::world_store_timeline_events::{
-        CreateTimelineEventRequest, DeleteTimelineEventRequest,
+        CreateTimelineEventRequest, DeleteTimelineEventRequest, PreviewTimelineEventRemovalRequest,
     };
     let (_tmp, request, _id) = fixture();
     let path = request.project_path;
     let mut create = CreateTimelineEventRequest {
-        project_path: path.clone(),
+        owner: (&project_lifecycle::read_workspace(&path).unwrap()).into(),
         title: "Origin".into(),
         description: String::new(),
         date_mode: "exact".into(),
@@ -280,15 +280,20 @@ fn dependent_event_prevents_deleting_its_parent() {
         relative_to_event_id: None,
         tags: vec![],
     };
-    let parent = create_timeline_event(create.clone()).unwrap().events[0].id.clone();
+    let parent = create_timeline_event(create.clone()).unwrap().events.remove(0);
     create.title = "Sequel".into();
     create.date_mode = "relative".into();
     create.year = None;
-    create.relative_to_event_id = Some(parent.clone());
+    create.relative_to_event_id = Some(parent.id.clone());
+    let review = PreviewTimelineEventRemovalRequest {
+        owner: create.owner.clone(),
+        reviewed_event: parent,
+    };
     create_timeline_event(create).unwrap();
+    let preview = preview_timeline_event_removal(review.clone()).unwrap();
     assert!(delete_timeline_event(DeleteTimelineEventRequest {
-        project_path: path.clone(),
-        event_id: parent
+        review,
+        impact_version: preview.impact_version,
     })
     .unwrap_err()
     .contains("missing"));
@@ -453,7 +458,7 @@ fn timeline_order_roundtrips_and_clears_without_changing_legacy_event_fields() {
     let (_tmp, request, _id) = fixture();
     let path = request.project_path;
     let create = CreateTimelineEventRequest {
-        project_path: path.clone(),
+        owner: (&project_lifecycle::read_workspace(&path).unwrap()).into(),
         title: "Signal".into(),
         description: String::new(),
         date_mode: "exact".into(),
@@ -480,8 +485,12 @@ fn timeline_order_roundtrips_and_clears_without_changing_legacy_event_fields() {
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     raw["extension"] = serde_json::json!("preserve");
     std::fs::write(&file, raw.to_string()).unwrap();
-    update_timeline_event(UpdateTimelineEventRequest { project_path: path.clone(), event })
-        .unwrap();
+    update_timeline_event(UpdateTimelineEventRequest {
+        owner: create.owner.clone(),
+        reviewed_event: read_timeline_events(&path).unwrap().remove(0),
+        event,
+    })
+    .unwrap();
     let saved = read_timeline_events(&path).unwrap().remove(0);
     assert_eq!(saved.time_order, None);
     assert!(!classify_event(&saved, Some(&policy)).eligible);

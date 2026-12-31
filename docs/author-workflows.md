@@ -232,3 +232,35 @@ A minimal feedback file looks like this. The quote, reviewer and date are option
 ```
 
 Keep backups private. They include the notebook and milestone copies. Manuscript exports omit those files, but anything typed into the chapter itself can be published, including bracketed reminders.
+
+## Plan a story
+
+Open **Narrative planning** from the book icon, Story menu or command palette. Choose the story at the top. The workspace reads saved scenes. Save a changed chapter before linking or moving it. **Refresh planning** reads external changes. If another writer has saved a different plan, keep a copy of your unsaved notes before refreshing.
+
+### Follow a promise across scenes
+
+1. In **Storyboard**, choose **Plan a scene** to record an idea before drafting. On an existing written scene without a stable identity, choose **Assign scene ID**, inspect the proposal and save. Use the story outline's **Details** to attach an unwritten plan to its matching scene.
+2. In **Story & arcs**, use **Story overview** for conflict, themes, stakes and possible endings. The logline comes from Story metadata. Choose **New thread**, describe the promise and add a beat for each setup, clue or payoff. Choose **Link scene** to connect one or more scenes. Save the thread.
+3. Create plots, subplots and character arcs the same way. An arc can reference a world entry. **Requires first** makes a prerequisite and disallows cycles. **Thematic link** records a connection without prescribing order. Several beats can refer to the same scene. Additional books can share a track.
+4. Mark work planned or observed and decide whether the thread is open, partial, resolved, deliberately open or abandoned. A similar word in another scene cannot make this decision. **Create revision task** saves an independent copy in the editorial notebook. It does not update automatically when the plan changes.
+5. For an optional structure, create a framework. Choose beats from Three-act, Journey, Seven-point or your own custom list. Edit the resulting copy freely. Removing the framework leaves prose intact. Remove incoming links before deleting a referenced beat.
+
+### Compare two orders
+
+**Storyboard** shows manuscript order alongside world time. Drag a grip or choose **Move** and a destination. Check both the prose and plan changes before saving. **Edit date** changes the scene's time without moving its text. Unknown dates and missing events remain visible. An offset from an exact event inherits its within-year order unless you set an override.
+
+Use **Scene history** to review an undo while the affected chapters still match. A move preserves the scene identity. Merging keeps the first identity. If evidence becomes ambiguous, inspect the original in the outline and deliberately unlink and relink the appropriate beat. Undoing an assignment and assigning it again can give the scene a different identity.
+
+Deleting a timeline event shows affected references. An ID-based reference stays unresolved after deletion, even if you create another event with the same title. Repair legacy title-based story anchors and dependent events first. If a newer edit conflicts with your draft, refresh the timeline and compare before retrying.
+
+### Check coverage and relationships
+
+**Insights** measures saved scene lengths, POV, participation, gaps and plot coverage. Missing tags are unknown. A name in the prose alone never counts as a participant. Check the omissions before interpreting totals. **Load relationships** shows directed links with source facts. Leave the year blank for author research, or choose an inclusive cutoff, optional order and viewpoint. An arrow does not imply the inverse relationship.
+
+### Check what readers know
+
+In **Series & readers**, create a series and arrange books in reading order. A prequel may be read last. Add a release at an identified written scene and type exactly what a reader may learn. A linked fact helps check eligibility. Its private wording is never copied automatically. Review the series before saving. Verify release points again after rearranging books or scenes.
+
+In **Reader view**, choose a book, chapter and scene. Search covers only explicitly released words through that position. The ordinary editor and project search still provide author access. This view is a planning aid for the author and does not create a redacted edition or a separate user account.
+
+**Review advice** previews one release, its instructions and the active model destination. Only **Approve and send** contacts the model. The request excludes the active manuscript, world notes, pins and chat history. A response cannot edit the project. Check what you typed into the release itself for spoilers. Return to author view and repair unavailable sources before retrying a blocked check.

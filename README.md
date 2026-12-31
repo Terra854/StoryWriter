@@ -22,6 +22,8 @@ See [current workflow limits](docs/functional-limitations.md) before choosing a 
 
 - Local project folders using standard Markdown, JSON, and JSONL files.
 - Story, chapter, manuscript, and worldbuilding document workflows.
+- [Narrative planning](docs/author-workflows.md#plan-a-story) with storyboards, plots, character arcs, promise tracking, relationship history and reader disclosures.
+- [Editorial review](docs/author-workflows.md#review-a-manuscript) with private tasks, manuscript milestones, reader comments and publication checks.
 - Formatted Markdown editing with source-mode escape hatch.
 - Multiple document tabs, dirty-state tracking, save prompts, and restore
   behavior.

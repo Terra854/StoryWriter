@@ -6,7 +6,13 @@ import {
   normalizeTimelineEventDraft,
   eventToDraft,
 } from './timeline-events.store';
-import { createTimelineEvent, updateTimelineEvent } from './timeline-events.api';
+import {
+  createTimelineEvent,
+  deleteTimelineEvent,
+  listTimelineEvents,
+  previewTimelineEventRemoval,
+  updateTimelineEvent,
+} from './timeline-events.api';
 import { normalizeWorldEntryDraft } from './edit-world-entries.store';
 import { splitWorldFactsForYear } from './time-aware-world-state.store';
 import { validOrder } from './chronology';
@@ -47,15 +53,30 @@ it('passes order zero to creation and clears order on uncertain event dates', as
     updated_at: '',
   };
   const draft = normalizeTimelineEventDraft(eventToDraft(event));
-  await createTimelineEvent('p', draft);
+  const owner = { project_path: '/p', resolved_root: '/p', project_id: 'p' };
+  await createTimelineEvent(owner, draft);
   expect(invokeCommand).toHaveBeenLastCalledWith('create_timeline_event', {
     request: expect.objectContaining({ year: 5, time_order: 0 }),
   });
   const uncertain = normalizeTimelineEventDraft({ ...draft, date_mode: 'approximate' });
   expect(uncertain.time_order).toBeNull();
-  await updateTimelineEvent('p', { ...event, time_order: null });
+  await updateTimelineEvent(owner, { ...event, time_order: null }, event);
   expect(invokeCommand).toHaveBeenLastCalledWith('update_timeline_event', {
-    request: expect.objectContaining({ event: expect.objectContaining({ time_order: null }) }),
+    request: {
+      ...owner,
+      reviewed_event: event,
+      event: expect.objectContaining({ time_order: null }),
+    },
+  });
+  await listTimelineEvents(owner);
+  expect(invokeCommand).toHaveBeenLastCalledWith('list_timeline_events', { request: owner });
+  await previewTimelineEventRemoval(owner, event);
+  expect(invokeCommand).toHaveBeenLastCalledWith('preview_timeline_event_removal', {
+    request: { ...owner, reviewed_event: event },
+  });
+  await deleteTimelineEvent(owner, event, 'reviewed-reference-version');
+  expect(invokeCommand).toHaveBeenLastCalledWith('delete_timeline_event', {
+    request: { ...owner, reviewed_event: event, impact_version: 'reviewed-reference-version' },
   });
 });
 it('preserves timing when notes change and distinguishes disjoint intervals from disputes', () => {

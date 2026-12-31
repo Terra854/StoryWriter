@@ -487,6 +487,13 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     keywords: 'keyboard screen reader labels dialogs',
   },
   {
+    id: 'story.planning',
+    group: 'Project',
+    title: 'Narrative Planning',
+    action: 'openPlanning',
+    keywords: 'plots arcs beats threads storyboard timeline relationships analytics series readers',
+  },
+  {
     id: 'editorial.notebook',
     group: 'Project',
     title: 'Editorial Workspace',

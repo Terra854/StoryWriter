@@ -93,6 +93,11 @@ pub struct Ticket {
     issued: u64,
 }
 impl Ticket {
+    /// Revalidation must never extend the permission granted at preview time.
+    pub(crate) fn expires_ms(&self) -> u64 {
+        self.issued.saturating_add(PREVIEW_MS)
+    }
+
     /// Recomputing the binding also detects profile edits and changed disk sources.
     pub fn validate(&self, digest: &str) -> Result<(), String> {
         if self.digest != digest {
@@ -762,7 +767,7 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
     if view.summary["blockers"].as_array().is_some_and(|items| !items.is_empty()) {
         return Err("scope_changed".into());
     }
-    let expires_ms = ticket.issued.saturating_add(PREVIEW_MS);
+    let expires_ms = ticket.expires_ms();
     if now_ms() >= expires_ms {
         return Err("preview_expired".into());
     }

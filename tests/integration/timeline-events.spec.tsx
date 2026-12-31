@@ -101,14 +101,11 @@ it('shows timeline events in chronological order', () => {
   ]);
 });
 
-/**
- * Covers the behavior where the app renders real timeline lanes without placeholder character tracks.
- */
-it('renders real timeline lanes and saves the authored order of an exact event', async () => {
-  const update = vi.fn().mockResolvedValue(undefined);
-  renderApp(
+/** Re-rendering simulates a new timeline snapshot while an edit or review stays open. */
+function workspace(handlers: Record<string, unknown>, year = 10) {
+  return (
     <StoryWriterWorkspace
-      onUpdateTimelineEvent={update}
+      {...handlers}
       project={{ id: 'project-1', name: 'Timeline Project', path: '/tmp/timeline-project' }}
       workspace={{
         project_id: 'project-1',
@@ -132,7 +129,7 @@ it('renders real timeline lanes and saves the authored order of an exact event',
             title: 'Founding',
             description: 'The city is founded.',
             date_mode: 'exact',
-            year: 10,
+            year,
             tags: [],
             created_at: '',
             updated_at: '',
@@ -179,9 +176,13 @@ it('renders real timeline lanes and saves the authored order of an exact event',
       }}
       documentTitle="Chapter 1"
       documentContent=""
-    />,
+    />
   );
+}
 
+it('renders real timeline lanes and saves the authored order of an exact event', async () => {
+  const update = vi.fn().mockResolvedValue(undefined);
+  renderApp(workspace({ onUpdateTimelineEvent: update }));
   fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
 
   expect(screen.getByText('World timeline')).toBeInTheDocument();
@@ -201,6 +202,63 @@ it('renders real timeline lanes and saves the authored order of an exact event',
   fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
   expect(update).toHaveBeenCalledWith(
     expect.objectContaining({ id: 'event-founding', year: 10, time_order: 0 }),
+    expect.objectContaining({ id: 'event-founding', year: 10, title: 'Founding' }),
+  );
+  await screen.findByRole('button', { name: 'Create event' });
+});
+
+it('retains the exact reader snapshot and provides refresh without discarding a stale draft', async () => {
+  const update = vi.fn().mockRejectedValue(new Error('save_conflict: event changed'));
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const handlers = { onUpdateTimelineEvent: update, onRefreshTimelineEvents: refresh };
+  const view = renderApp(workspace(handlers));
+  fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
+  fireEvent.doubleClick(screen.getByRole('button', { name: /Founding, YR 10/ }));
+  fireEvent.change(screen.getByLabelText('Edit event'), { target: { value: 'Draft' } });
+  view.rerender(workspace(handlers, 850));
+  fireEvent.click(screen.getByRole('button', { name: 'Save event' }));
+  expect(update).toHaveBeenCalledWith(
+    expect.objectContaining({ title: 'Draft', year: 10 }),
+    expect.objectContaining({ title: 'Founding', year: 10 }),
+  );
+  fireEvent.click(await screen.findByRole('button', { name: 'Refresh timeline' }));
+  await screen.findByText(/Your draft is unchanged/);
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(screen.getByLabelText('Edit event')).toHaveValue('Draft');
+  expect(screen.getByLabelText('Year')).toHaveValue(10);
+});
+
+it('shows affected links, supports cancel and blocks unrepairable removal until re-reviewed', async () => {
+  const preview = vi
+    .fn()
+    .mockResolvedValueOnce({
+      references: ['Story anchor · Novel'],
+      blockers: [],
+      impact_version: 'old',
+    })
+    .mockResolvedValueOnce({
+      references: [],
+      blockers: ['Reassign Sequel first'],
+      impact_version: 'blocked',
+    })
+    .mockResolvedValueOnce({ references: [], blockers: [], impact_version: 'current' });
+  const remove = vi.fn().mockResolvedValue(undefined);
+  renderApp(workspace({ onPreviewTimelineEventRemoval: preview, onDeleteTimelineEvent: remove }));
+  fireEvent.click(screen.getByRole('button', { name: 'Timeline' }));
+  const review = () => fireEvent.click(screen.getByRole('button', { name: 'Delete Founding' }));
+  review();
+  await screen.findByText('Story anchor · Novel');
+  expect(remove).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  review();
+  await screen.findByText('Reassign Sequel first');
+  expect(screen.queryByRole('button', { name: 'Confirm deletion' })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  review();
+  fireEvent.click(await screen.findByRole('button', { name: 'Confirm deletion' }));
+  expect(remove).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: 'event-founding', year: 10 }),
+    'current',
   );
   await screen.findByRole('button', { name: 'Create event' });
 });

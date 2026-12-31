@@ -151,7 +151,7 @@ fn allowed(path: &str, directory: bool) -> bool {
         };
     }
     match parts.as_slice() {
-        [MANIFEST | "calendar.json"]
+        [MANIFEST | "calendar.json" | "planning.json"]
         | ["world", "categories.json" | "retired-entry-ids.json"]
         | ["timeline", "events.jsonl"]
         | ["ai", "continuity-issue-states.json" | "writing-guides.json"]

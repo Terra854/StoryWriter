@@ -13,7 +13,7 @@ fn timeline_event_service_sorts_events_and_requires_year_for_exact_dates() {
         project_lifecycle::create_project(parent.path(), "Timeline Service").expect("create");
 
     let invalid = create_timeline_event(CreateTimelineEventRequest {
-        project_path: project.path.clone(),
+        owner: (&project_lifecycle::read_workspace(&project.path).unwrap()).into(),
         title: "Undated".to_string(),
         description: String::new(),
         date_mode: "exact".to_string(),
@@ -25,7 +25,7 @@ fn timeline_event_service_sorts_events_and_requires_year_for_exact_dates() {
     assert!(invalid.expect_err("must fail").contains("require a year"));
 
     create_timeline_event(CreateTimelineEventRequest {
-        project_path: project.path.clone(),
+        owner: (&project_lifecycle::read_workspace(&project.path).unwrap()).into(),
         title: "Later".to_string(),
         description: String::new(),
         date_mode: "exact".to_string(),
@@ -36,7 +36,7 @@ fn timeline_event_service_sorts_events_and_requires_year_for_exact_dates() {
     })
     .expect("later");
     create_timeline_event(CreateTimelineEventRequest {
-        project_path: project.path.clone(),
+        owner: (&project_lifecycle::read_workspace(&project.path).unwrap()).into(),
         title: "Earlier".to_string(),
         description: String::new(),
         date_mode: "exact".to_string(),

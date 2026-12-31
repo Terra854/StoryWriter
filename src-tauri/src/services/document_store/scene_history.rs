@@ -10,7 +10,34 @@ use crate::services::project_store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashSet, VecDeque},
+    fs,
+    path::Path,
+    sync::Mutex,
+};
+
+/// A fresh native nonce gives every new scene a distinct identity even if undo restores
+/// byte-identical input. Store only opaque digests, never a project path or author text.
+struct Ticket {
+    digest: String,
+    nonce: String,
+    owner: String,
+}
+
+/// Approval is process-local and single-use. Dropping an old preview only requires a fresh
+/// review. No registry entry grants permission to skip normal owner and version checks.
+static TICKETS: Mutex<VecDeque<Ticket>> = Mutex::new(VecDeque::new());
+const REVIEW_AGAIN: &str = "This scene preview expired or changed. Review it again.";
+
+/// Take the candidate before rebuilding the edit. A failed or replayed approval cannot be
+/// revived by reverting the underlying files to an earlier state.
+fn take_nonce(token: &str, owner: &str) -> Result<String, String> {
+    let mut tickets = TICKETS.lock().map_err(|_| REVIEW_AGAIN)?;
+    let pos =
+        tickets.iter().position(|t| t.digest == token && t.owner == owner).ok_or(REVIEW_AGAIN)?;
+    Ok(tickets.remove(pos).ok_or(REVIEW_AGAIN)?.nonce)
+}
 
 /// A history row stores exact before-images. An inverse is itself another reviewed operation.
 #[derive(Serialize, Deserialize)]
@@ -340,6 +367,11 @@ fn review_locked(
     approval: Option<(SaveTransaction<'_>, &str)>,
 ) -> Result<Value, String> {
     let story = request["story"].as_str().ok_or("Missing story.")?;
+    let owner = disk_version(&[Some(&resolved.to_string_lossy()), Some(project), Some(story)]);
+    let nonce = match &approval {
+        Some((_, token)) => take_nonce(token, &owner)?,
+        None => uuid::Uuid::new_v4().to_string(),
+    };
     super::scenes::verify_story(root, project, story)?;
     let action = &request["action"];
     let kind = action["kind"].as_str().ok_or("Choose an operation.")?;
@@ -348,6 +380,21 @@ fn review_locked(
         .filter(|v| (1..=2).contains(&v.len()))
         .ok_or("Review the affected chapters.")?;
     let workspace = read_workspace(root)?;
+    // A scene date can be derived from an event the author saw before opening this preview.
+    // Compare that original event now. The review token then covers the entire context on apply.
+    if let Some(expected) = action.get("expectedEvent") {
+        let event: crate::models::timeline::TimelineEvent =
+            serde_json::from_value(expected.clone()).map_err(|_| "Invalid reviewed event.")?;
+        let mut rows = workspace.timeline_events.iter().filter(|e| e.id == event.id);
+        if kind != "plan"
+            || event.project_id != project
+            || action["plan"]["event"] != event.id
+            || rows.next() != Some(&event)
+            || rows.next().is_some()
+        {
+            return Err("The timeline event changed. Refresh before reviewing the date.".into());
+        }
+    }
     if project != workspace.project_id
         || !workspace.stories.iter().any(|s| s.id == story && s.project_id == project)
     {
@@ -383,7 +430,7 @@ fn review_locked(
     }
     let mut after = before.clone();
     let intent = request.to_string();
-    let seed = disk_version(&[Some(&intent)]);
+    let seed = disk_version(&[Some(&intent), Some(&nonce)]);
     match kind {
         "separate" if after.len() == 1 => separate(&mut after[0], &ids, &seed)?,
         "recover_plan" if after.len() == 1 => {
@@ -438,18 +485,27 @@ fn review_locked(
     let context = serde_json::to_string(&(&workspace.timeline_events, &workspace.world_entries))
         .map_err(|e| e.to_string())?;
     let token = disk_version(&[
+        Some(&nonce),
         Some(&resolved.to_string_lossy()),
         Some(&intent),
         Some(&serde_json::to_string(&changes).unwrap()),
         Some(&context),
     ]);
     let Some((mut tx, accepted)) = approval else {
+        let mut tickets = TICKETS.lock().map_err(|_| REVIEW_AGAIN)?;
+        if tickets.len() >= 256 {
+            tickets.pop_front();
+        }
+        tickets.push_back(Ticket { digest: token.clone(), nonce, owner });
         return Ok(json!({"token":token,"changes":changes}));
     };
     if accepted != token {
         return Err("The preview changed. Review it again.".into());
     }
     publish(root, &mut tx, project, story, kind, &before, &after)?;
+    // Invalidate sibling previews before releasing the project lock. Otherwise undo could
+    // inadvertently make a second, unused preview from the previous generation valid again.
+    TICKETS.lock().map_err(|_| REVIEW_AGAIN)?.retain(|t| t.owner != owner);
     tx.commit()?;
     let documents = after
         .iter()

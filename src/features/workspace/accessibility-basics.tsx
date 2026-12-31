@@ -1,35 +1,17 @@
-/**
- * Renders the Accessibility basics interface for the workspace feature. Components here
- * translate props and store state into author-facing controls.
- */
-import type { AccessibilityBasicsReport } from './accessibility-basics.types';
+/** Local guidance for assessing real keyboard, screen reader and display behavior. */
+import { accessibilityGuidance } from './accessibility-basics.store';
 
-/**
- * Describes the Accessibility Basics View Props shape used by the Accessibility basics
- * workflow.
- */
-interface AccessibilityBasicsViewProps {
-  report: AccessibilityBasicsReport;
-}
-
-/**
- * Renders or coordinates Accessibility Basics View for the Accessibility basics UI flow.
- */
-export function AccessibilityBasicsView({ report }: AccessibilityBasicsViewProps) {
+/** Give the author a manual checklist without claiming any test has run. */
+export function AccessibilityBasicsView() {
   return (
     <section className="accessibility-basics" aria-label="Accessibility basics">
-      <header>
-        <strong>Accessibility basics</strong>
-        <span>
-          {report.passCount} pass · {report.warningCount} warnings · {report.failCount} failures
-        </span>
-      </header>
+      <p>
+        Use these manual checks with your keyboard, screen reader or magnifier. This guide does not
+        run an accessibility scan.
+      </p>
       <ul>
-        {report.checks.map((check) => (
-          <li key={check.id} data-status={check.status}>
-            <span>{check.label}</span>
-            {check.recovery && <em>{check.recovery}</em>}
-          </li>
+        {accessibilityGuidance.map((item) => (
+          <li key={item.workflow}>{item.label}</li>
         ))}
       </ul>
     </section>

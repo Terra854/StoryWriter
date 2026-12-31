@@ -391,6 +391,14 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     keywords: 'markdown divider section break',
   },
   {
+    id: 'search.findChapter',
+    group: 'Search',
+    title: 'Find In Chapter',
+    action: 'find',
+    shortcut: shortcutLabel('find'),
+    keywords: 'search current manuscript text',
+  },
+  {
     id: 'search.findProject',
     group: 'Search',
     title: 'Find In Project',
@@ -478,6 +486,13 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     action: 'openSettings',
     shortcut: shortcutLabel('settings'),
     keywords: 'preferences',
+  },
+  {
+    id: 'help.start',
+    group: 'Help',
+    title: 'Getting started',
+    action: 'help:docs',
+    keywords: 'offline guide draft backup planning review',
   },
   {
     id: 'workspace.accessibilityBasics',

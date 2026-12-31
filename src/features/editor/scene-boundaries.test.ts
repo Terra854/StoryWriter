@@ -8,6 +8,42 @@ import {
 import { calculateManuscriptMetrics } from './word-and-scene-counts.store';
 import { editorOffset, sceneRanges, sourceOffset } from './scene-boundaries';
 
+/** A pure LF, pure CR or mixed document must advance both delimiter cursors correctly.
+ * Check visible line numbers and raw UTF-16 spans separately, including unterminated EOF. */
+it('keeps exact landmark positions across adjacent and mixed newline sequences', () => {
+  for (const a of ['\r', '\n', '\r\n']) {
+    for (const b of ['\r', '\n', '\r\n']) {
+      const lines = [
+        '😀 prose',
+        '   ',
+        '\t# Dawn',
+        '***',
+        '   cHaPtEr IV',
+        'scENE 7: Dusk',
+        'tail',
+      ];
+      const positions: number[] = [];
+      let source = '';
+      for (const [i, line] of lines.entries()) {
+        positions.push(source.length);
+        source += line;
+        if (i < lines.length - 1) source += i % 2 ? b : a;
+      }
+      const outline = buildOutlineNavigationModel({ content: source });
+      expect(outline.scenes).toEqual([
+        { start: 0, end: positions[2] + lines[2].length },
+        { start: positions[4], end: source.length },
+      ]);
+      expect(outline.items.map((item) => [item.line, item.position, item.title])).toEqual([
+        [3, positions[2] + 1, 'Dawn'],
+        [4, positions[3], 'Scene break 1'],
+        [5, positions[4] + 3, 'Chapter IV'],
+        [6, positions[5], 'Scene 7 Dusk'],
+      ]);
+    }
+  }
+});
+
 /** Publication uses these same ordinal positions when the author chooses individual scenes. */
 it('skips private opening mappings after comments but retains a first scene containing a clock time', () => {
   for (const text of [

@@ -24,7 +24,8 @@ import {
   searchCommandPaletteItems,
 } from '../features/workspace/command-palette.store';
 import { findKeyboardShortcutMatch } from '../features/workspace/keyboard-shortcuts.store';
-import { createFeedbackToast } from '../features/workspace/toasts-and-feedback.store';
+import { useWorkspaceFeedback } from '../features/workspace/use-workspace-feedback';
+import { FeedbackTray } from '../features/workspace/feedback-tray';
 import { EditManuscriptTextView } from '../features/editor/edit-manuscript-text';
 import { FormattedMarkdownToolbar } from '../features/editor/formatted-markdown-toolbar';
 import { runMarkdownFormattingCommand } from '../features/editor/formatted-markdown-editing.commands';
@@ -38,7 +39,8 @@ import {
   buildOutlineNavigationModel,
   outlineNavigationFeedback,
 } from '../features/editor/outline-navigation.store';
-import { buildFocusModeState, focusModeFeedback } from '../features/editor/focus-mode.store';
+import { useWorkspacePanels } from '../features/editor/use-workspace-panels';
+import { buildFocusModeState } from '../features/editor/focus-mode.store';
 import {
   reconcileResponsiveWorkspacePanels,
   responsivePanelModeFromWindow,
@@ -66,6 +68,7 @@ import {
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
 import { WritingBrief } from '../features/ai/writing-brief';
 import { WritingGuidePicker } from '../features/ai/writing-guides';
+import { PlanningContext } from '../features/planning/context';
 import { PlanningWorkspace } from '../features/planning';
 import { EditorialPanel } from '../features/review/editorial-panel';
 import { useReviewLibrary } from '../features/review/library';
@@ -109,6 +112,9 @@ import { ScenePolicyFields } from '../features/search/scene-policy';
 import { TimeOrderField } from '../features/world/time-order-field';
 import { validOrder } from '../features/world/chronology';
 import { responseEvidence } from '../features/search/story-memory.types';
+import { EditorPositionScope } from '../shared/components/editor-position';
+import { useActivity } from '../features/workspace/activity';
+import { ChapterFind } from '../features/search/chapter-find';
 import { ProjectSearchPanel } from '../features/search/project-search';
 import {
   defaultSelectionInstruction,
@@ -160,10 +166,8 @@ import { useDailyBackup } from '../features/workspace/daily-backup';
 import { buildDestructiveActionConfirmation } from '../features/workspace/confirm-destructive-actions.store';
 import { formatRecoverableError } from '../features/workspace/error-recovery.store';
 import { workspaceEmptyState } from '../features/workspace/empty-states.store';
-import {
-  buildAccessibilityBasicsReport,
-  coreAccessibilityChecks,
-} from '../features/workspace/accessibility-basics.store';
+import { AuthorGuide } from '../features/workspace/author-guide';
+import { composingKey, routeModalKey, useDialogFocus } from '../features/workspace/shortcut-boundary';
 import {
   DEFAULT_CALENDAR_CONFIGURATION,
   calendarPreviewLabel,
@@ -741,29 +745,23 @@ function StoryFolder({
 function TreeSection({ title, count, children, defaultOpen = true, accent, action }) {
   const [open, setOpen] = useState(defaultOpen);
   const toggleOpen = () => setOpen((o) => !o);
-  const toggleFromKeyboard = (event) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      toggleOpen();
-    }
-  };
 
   return (
     <div className="tree-section">
       <div
         className={'tree-section-head' + (open ? '' : ' collapsed')}
-        role="button"
-        tabIndex={0}
-        aria-expanded={open}
-        onClick={toggleOpen}
-        onKeyDown={toggleFromKeyboard}
       >
-        <span className="chev">
-          <Icon name="chevron" size={12} />
-        </span>
-        {accent && <span className="cat-swatch" style={{ background: accent }} />}
-        <span>{title}</span>
-        <span className="count">{count}</span>
+        <button type="button" className="tree-disclosure"
+          aria-expanded={open}
+          onClick={toggleOpen}
+        >
+          <span className="chev">
+            <Icon name="chevron" size={12} />
+          </span>
+          {accent && <span className="cat-swatch" style={{ background: accent }} />}
+          <span>{title}</span>
+          <span className="count">{count}</span>
+        </button>
         {action && (
           <button
             className="section-action"
@@ -823,7 +821,18 @@ function EntryRow({
       title={tip}
     >
       <Icon name={category?.icon || 'scroll'} size={14} />
-      <span className="filename">{entry.name}</span>
+      <button
+        type="button"
+        className="filename entry-open"
+        aria-label={`Open ${entry.name}`}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={(event) => {
+          event.stopPropagation();
+          onActivate(entry.id);
+        }}
+      >
+        {entry.name}
+      </button>
       {!exists && <span className="time-chip future-chip">soon</span>}
       {exists && !alive && <span className="time-chip dead-chip">gone</span>}
       {entry.pinned && exists && (
@@ -871,31 +880,25 @@ function WorldCategoryGroup({
   const label = category.plural || category.name;
   const createLabel = `New ${category.name.toLowerCase()}`;
   const toggleOpen = () => setOpen((value) => !value);
-  const toggleFromKeyboard = (event) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      toggleOpen();
-    }
-  };
 
   return (
     <div className="world-category-group" style={{ '--category-accent': category.accent }}>
       <div
         className={'world-category-head' + (open ? '' : ' collapsed')}
-        role="button"
-        tabIndex={0}
-        aria-expanded={open}
-        onClick={toggleOpen}
-        onKeyDown={toggleFromKeyboard}
       >
-        <span className="chev">
-          <Icon name="chevron" size={12} />
-        </span>
-        <span className="world-category-icon">
-          <Icon name={category.icon || 'scroll'} size={13} />
-        </span>
-        <span className="world-category-name">{label}</span>
-        <span className="world-category-count">{items.length}</span>
+        <button type="button" className="tree-disclosure"
+          aria-expanded={open}
+          onClick={toggleOpen}
+        >
+          <span className="chev">
+            <Icon name="chevron" size={12} />
+          </span>
+          <span className="world-category-icon">
+            <Icon name={category.icon || 'scroll'} size={13} />
+          </span>
+          <span className="world-category-name">{label}</span>
+          <span className="world-category-count">{items.length}</span>
+        </button>
         <button
           className="world-category-action"
           type="button"
@@ -1210,12 +1213,6 @@ function ProjectSidebar({
     setExpandedStories((previous) => ({ ...previous, [storyId]: previous[storyId] === false }));
   };
 
-  const toggleStoryFromKeyboard = (event, storyId) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      toggleStory(storyId);
-    }
-  };
   const openNewChapterForStory = (storyId) => {
     if (!storyId) return;
     setExpandedStories((previous) => ({ ...previous, [storyId]: true }));
@@ -1333,22 +1330,22 @@ function ProjectSidebar({
                 className={
                   'story-head' + (story.id === workspace?.active_story_id ? ' active' : '')
                 }
-                role="button"
-                tabIndex={0}
-                aria-expanded={expandedStories[story.id] !== false}
-                onClick={() => toggleStory(story.id)}
-                onKeyDown={(event) => toggleStoryFromKeyboard(event, story.id)}
               >
-                <span className={'chev' + (expandedStories[story.id] === false ? ' rot' : '')}>
-                  <Icon name="chevron" size={11} />
-                </span>
-                <Icon name="book" size={13} />
-                <div className="story-main">
-                  <div className="story-title">{story.name}</div>
-                  <div className="story-sub">
-                    {story.kind} · {story.status}
-                  </div>
-                </div>
+                <button type="button" className="tree-disclosure"
+                  aria-expanded={expandedStories[story.id] !== false}
+                  onClick={() => toggleStory(story.id)}
+                >
+                  <span className={'chev' + (expandedStories[story.id] === false ? ' rot' : '')}>
+                    <Icon name="chevron" size={11} />
+                  </span>
+                  <Icon name="book" size={13} />
+                  <span className="story-main">
+                    <span className="story-title">{story.name}</span>
+                    <span className="story-sub">
+                      {story.kind} · {story.status}
+                    </span>
+                  </span>
+                </button>
                 <span className="story-row-actions">
                   {onEditStory && (
                     <button
@@ -1635,22 +1632,27 @@ function Tabs({ tabs, activeId, onActivate, onClose }) {
           <div
             key={t.id}
             className={'tab' + (t.id === activeId ? ' active' : '')}
-            onClick={() => onActivate(t.id)}
             title={tabTitle}
-            aria-label={tabTitle}
           >
-            <Icon name={t.icon || 'doc'} size={13} />
-            <span className="label">{t.name}</span>
-            {t.modified ? <span className="dot-modified" aria-hidden="true" /> : null}
-            <span
+            <button
+              type="button"
+              className="tab-activate"
+              aria-label={tabTitle}
+              aria-pressed={t.id === activeId}
+              onClick={() => onActivate(t.id)}
+            >
+              <Icon name={t.icon || 'doc'} size={13} />
+              <span className="label">{t.name}</span>
+              {t.modified ? <span className="dot-modified" aria-hidden="true" /> : null}
+            </button>
+            <button
+              type="button"
               className="close"
-              onClick={(e) => {
-                e.stopPropagation();
-                onClose(t.id);
-              }}
+              aria-label={`Close ${t.name}`}
+              onClick={() => onClose(t.id)}
             >
               <Icon name="x" size={12} />
-            </span>
+            </button>
           </div>
         );
       })}
@@ -2472,7 +2474,6 @@ function StatusBar({
   projectName = 'No project',
   projectOpen = false,
   theme,
-  onToggleTheme,
   onOpenPalette,
 }) {
   const indicator = buildUnsavedChangeIndicator({
@@ -2485,8 +2486,8 @@ function StatusBar({
 
   return (
     <footer className="statusbar">
-      <div className="item" onClick={onToggleTheme}>
-        <Icon name="branch" size={12} /> {projectOpen ? projectName : 'No project'}
+      <div className="item project-label" title={projectName}>
+        <Icon name="branch" size={12} /> <span>{projectOpen ? projectName : 'No project'}</span>
       </div>
       <div className="item">
         <span className={'dot-status' + (aiConnected ? ' live' : '')} />{' '}
@@ -2513,9 +2514,9 @@ function StatusBar({
         Ln {line}, Col {col}
       </div>
       <div className="item">Markdown</div>
-      <div className="item" onClick={onOpenPalette}>
+      <button type="button" className="item" onClick={onOpenPalette} aria-label="Open command palette">
         <Icon name="command" size={12} /> {shortcutLabel('commandPalette')}
-      </div>
+      </button>
     </footer>
   );
 }
@@ -2526,16 +2527,22 @@ function StatusBar({
 function CommandPalette({ open, onClose, items = [], onAction = () => {}, onDisabled = () => {} }) {
   const [q, setQ] = useState('');
   const [idx, setIdx] = useState(0);
-  const inputRef = useRef();
+  const inputRef = useDialogFocus(open);
   const filtered = useMemo(() => searchCommandPaletteItems(items, q), [items, q]);
   const listId = 'command-palette-results';
   const activeItem = filtered[idx] || filtered[0];
   const activeOptionId = activeItem ? `command-palette-option-${activeItem.id}` : undefined;
 
   useEffect(() => {
-    if (open && inputRef.current) inputRef.current.focus();
     if (!open) setQ('');
   }, [open]);
+
+  // aria-activedescendant leaves focus in the textbox. Move the result viewport too.
+  React.useLayoutEffect(() => {
+    if (open && activeOptionId) {
+      document.getElementById(activeOptionId)?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [open, activeOptionId, q]);
 
   useEffect(() => {
     setIdx(0);
@@ -2585,7 +2592,9 @@ function CommandPalette({ open, onClose, items = [], onAction = () => {}, onDisa
             aria-expanded="true"
             aria-activedescendant={activeOptionId}
             onKeyDown={(e) => {
+              if (composingKey(e.nativeEvent)) return;
               if (e.key === 'Escape') {
+                e.stopPropagation();
                 e.preventDefault();
                 onClose();
               } else if (e.key === 'Enter' && activeItem) {
@@ -4272,7 +4281,7 @@ const MENUS = [
     id: 'help',
     label: 'Help',
     items: [
-      { label: 'StoryWriter docs', icon: 'book', action: 'help:docs' },
+      { label: 'Getting started', icon: 'book', action: 'help:docs' },
       {
         label: 'Keyboard shortcuts',
         shortcut: shortcutLabel('helpShortcuts'),
@@ -4524,7 +4533,7 @@ const HOME_MENUS = [
     id: 'help',
     label: 'Help',
     items: [
-      { label: 'StoryWriter docs', icon: 'book', action: 'help:docs' },
+      { label: 'Getting started', icon: 'book', action: 'help:docs' },
       {
         label: 'Keyboard shortcuts',
         shortcut: shortcutLabel('helpShortcuts'),
@@ -5828,13 +5837,20 @@ export function StoryWriterWorkspace({
     ],
   );
 
-  const [activity, setActivity] = useState('files');
+  const [activity, setActivity] = useActivity(workspace);
+  const [searchMemory] = useState(() => ({}));
+  const [searchRequest, setSearchRequest] = useState(0);
+  const [chapterFind, setChapterFind] = useState(null);
+  useEffect(() => { setChapterFind(null); }, [activeProjectDocumentKey]);
   const [editorialView, setEditorialView] = useState('notebook');
   const [editorialFocus, setEditorialFocus] = useState(null);
   const [planningOwner, setPlanningOwner] = useState(null);
+  // The project-generation key retires these navigation hints on close or replacement.
+  const [planningTarget, setPlanningTarget] = useState(null);
   const [milestoneOwner, setMilestoneOwner] = useState(null);
   const [taskProposal, setTaskProposal] = useState(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [guidePage, setGuidePage] = useState(null);
   const [newStoryOpen, setNewStoryOpen] = useState(false);
   const [storyMetadataStoryId, setStoryMetadataStoryId] = useState(null);
   const storyMetadataStory = storyMetadataStoryId
@@ -5859,10 +5875,12 @@ export function StoryWriterWorkspace({
   };
   const [showDiff, setShowDiff] = useState(true);
   const [showWarn, setShowWarn] = useState(true);
-  const [sidebarVisible, setSidebarVisible] = useState(true);
-  const [contextVisible, setContextVisible] = useState(true);
-  const [contextRevealMode, setContextRevealMode] = useState(false);
-  const [rightPanelMode, setRightPanelMode] = useState('context');
+  const [focusMode, setFocusMode] = useState(false);
+  const {
+    sidebarVisible, contextVisible, contextRevealMode, rightPanelMode,
+    setSidebarVisible, setContextVisible, setContextRevealMode, setRightPanelMode,
+    responsivePanelMode, applyResponsivePanelState, resetPanelIntent, intent: panelIntent,
+  } = useWorkspacePanels(workspace, isRealProject, focusMode);
   const [assistantSessionsByDocument, setAssistantSessionsByDocument] = useState({});
   const assistantRequestSequenceRef = useRef(0);
   const assistantPendingRequestsRef = useRef({});
@@ -5906,23 +5924,13 @@ export function StoryWriterWorkspace({
   const [selectedContinuityIssueId, setSelectedContinuityIssueId] = useState(null);
   const [outlineStory,setOutlineStory]=useState(null);
   const [editorScrollTarget, setEditorScrollTarget] = useState(null);
-  const [focusMode, setFocusMode] = useState(false);
-  const focusModeLayoutRef = useRef(null);
-  const [responsivePanelMode, setResponsivePanelMode] = useState(() =>
-    responsivePanelModeFromWindow(),
-  );
-  const [toasts, setToasts] = useState([]);
-  const toast = React.useCallback((message, icon = 'info') => {
-    const feedback = createFeedbackToast({
-      message,
-      icon,
-      tone: icon === 'check' ? 'success' : icon === 'x' ? 'error' : 'info',
-    });
-    setToasts((t) => [...t, feedback]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== feedback.id)), feedback.ttlMs);
-  }, []);
+  const { items: notices, notify: toast, dismiss: dismissNotice, resolve: resolveNotice } = useWorkspaceFeedback();
+  const backupNotice = React.useCallback((message, icon) => toast(message,icon,'backup'),[toast]);
 
-  const dailyBackup = useDailyBackup(workspace?.root_path, workspace?.project_id, toast);
+  const dailyBackup = useDailyBackup(workspace?.root_path, workspace?.project_id, backupNotice);
+  useEffect(()=>{
+    if(!dailyBackup.current?.busy && dailyBackup.current?.status && !dailyBackup.current.status.error) resolveNotice('backup');
+  },[dailyBackup.current,resolveNotice]);
 
   const clearInlineSuggestion = () => {
     inlineSuggestionStageTokenRef.current += 1;
@@ -6687,7 +6695,7 @@ export function StoryWriterWorkspace({
       try {
         const result = await onSaveDocument();
         if (result === false) return;
-        toast('Saved ' + activeDocumentTitle, 'check');
+        toast('Saved ' + activeDocumentTitle, 'check', 'save:'+activeProjectDocumentKey);
       } catch (error) {
         toast(
           formatRecoverableError({
@@ -6695,7 +6703,7 @@ export function StoryWriterWorkspace({
             fallbackMessage: 'Could not save the current document.',
             fallbackRecovery: ['Check that the project folder is still available and try again.'],
           }),
-          'info',
+          'x', 'save:'+activeProjectDocumentKey,
         );
       }
       return;
@@ -6797,7 +6805,7 @@ export function StoryWriterWorkspace({
             fallbackMessage: 'Could not create the story.',
             fallbackRecovery: ['Check project write permissions and try again.'],
           }),
-          'info',
+          'x',
         );
         return;
       }
@@ -6824,7 +6832,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not update the story metadata.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     }
   };
@@ -6856,7 +6864,7 @@ export function StoryWriterWorkspace({
             fallbackMessage: 'Could not create the chapter.',
             fallbackRecovery: ['Check project write permissions and try again.'],
           }),
-          'info',
+          'x',
         );
         return;
       }
@@ -6893,7 +6901,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not rename the chapter.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     }
   };
@@ -6920,7 +6928,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not reorder chapters.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     }
   };
@@ -6948,7 +6956,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not reorder chapters.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     }
   };
@@ -6966,7 +6974,7 @@ export function StoryWriterWorkspace({
             'Check that entries are still assigned to valid categories and try again.',
           ],
         }),
-        'info',
+        'x',
       );
       throw error;
     }
@@ -6998,7 +7006,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not create the world entry.',
           fallbackRecovery: ['Check project write permissions and try again.'],
         }),
-        'info',
+        'x',
       );
       throw error;
     }
@@ -7075,7 +7083,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not update the context pin.',
           fallbackRecovery: ['Try refreshing the project and updating the pin again.'],
         }),
-        'info',
+        'x',
       );
     }
   };
@@ -7127,7 +7135,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not delete the story.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     } finally {
       setDeletingStory(false);
@@ -7171,7 +7179,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not delete the world entry.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     } finally {
       setDeletingWorldEntry(false);
@@ -7226,7 +7234,7 @@ export function StoryWriterWorkspace({
           fallbackMessage: 'Could not delete the document.',
           fallbackRecovery: ['Refresh the project and try again.'],
         }),
-        'info',
+        'x',
       );
     } finally {
       setDeletingDocument(false);
@@ -7235,21 +7243,14 @@ export function StoryWriterWorkspace({
 
   const currentResponsivePanelMode = () => responsivePanelModeFromWindow();
 
-  const applyResponsivePanelState = (state) => {
-    setResponsivePanelMode(state.mode);
-    setSidebarVisible(state.sidebarVisible);
-    setContextVisible(state.contextVisible);
-    setContextRevealMode(state.contextRevealMode);
-  };
-
   const responsivePanelStateFor = (overrides = {}) =>
     reconcileResponsiveWorkspacePanels({
       mode: overrides.mode || currentResponsivePanelMode(),
       projectOpen: isRealProject,
       focusMode: overrides.focusMode ?? focusMode,
-      sidebarVisible: overrides.sidebarVisible ?? sidebarVisible,
-      contextVisible: overrides.contextVisible ?? contextVisible,
-      contextRevealMode: overrides.contextRevealMode ?? contextRevealMode,
+      sidebarVisible: overrides.sidebarVisible ?? panelIntent.sidebarVisible,
+      contextVisible: overrides.contextVisible ?? panelIntent.contextVisible,
+      contextRevealMode: overrides.contextRevealMode ?? panelIntent.contextRevealMode,
       preferredPanel: overrides.preferredPanel,
     });
 
@@ -7272,26 +7273,14 @@ export function StoryWriterWorkspace({
       return;
     }
 
-    if (!focusMode) {
-      focusModeLayoutRef.current = currentFocusLayoutSnapshot();
-    }
+    // CodeMirror retains its selection while chrome controls have the DOM focus.
     setFocusMode(true);
-    setSidebarVisible(state.sidebarVisible);
-    setContextVisible(state.contextVisible);
-    setContextRevealMode(state.contextRevealMode);
-    toast(focusModeFeedback(state), 'feather');
+    activeManuscriptEditorView()?.focus();
   };
 
   const exitFocusMode = ({ restoreLayout = true } = {}) => {
-    const snapshot = focusModeLayoutRef.current;
     setFocusMode(false);
-    if (restoreLayout && snapshot) {
-      setSidebarVisible(snapshot.sidebarVisible);
-      setContextVisible(snapshot.contextVisible);
-      setContextRevealMode(snapshot.contextRevealMode);
-      setRightPanelMode(snapshot.rightPanelMode);
-    }
-    focusModeLayoutRef.current = null;
+    if (restoreLayout) activeManuscriptEditorView()?.focus();
   };
 
   const leaveFocusModeForWorkspacePanel = () => {
@@ -7558,6 +7547,7 @@ export function StoryWriterWorkspace({
         targetId: reviewTargetId,
         editEvidence: bindEditEvidence(response.parsed_response.metadata, aiSession.interpretationSnapshot().get(sessionKey)),
       };
+      resolveNotice('writing:'+sessionKey);
       appendSelectionAiAssistantResult(sessionKey, workflow, response, suggestion);
       stageInlineSuggestion(suggestion, suggestion.title, 'sparkles');
       setSelectionAiState({ action: null, error: null, startedAtMs: null });
@@ -7568,7 +7558,7 @@ export function StoryWriterWorkspace({
       }
       setSelectionAiState({ action: null, error: String(error), startedAtMs: null });
       appendSelectionAiAssistantFailure(sessionKey, workflow, error);
-      toast(String(error), 'info');
+      toast('Writing request failed. Check the assistant for details before retrying.', 'x', 'writing:'+sessionKey);
     }
   };
 
@@ -7697,7 +7687,7 @@ export function StoryWriterWorkspace({
     }
     clearInlineSuggestion();
     activeManuscriptEditorView()?.focus();
-    toast('Rejected staged edit', 'x');
+    toast('Rejected staged edit', 'info');
   };
 
   const stageAssistantChatEdit = (suggestion, sourceDocument = null) => {
@@ -7884,6 +7874,7 @@ export function StoryWriterWorkspace({
             interpretation: aiSession.interpretationSnapshot().get(activeAssistantConversationKey),
           },
         }));
+        resolveNotice('audit:'+auditKey);
         const issueTotal = continuityAuditIssueCounts(response.issues || []).total;
         if (response.parsed_response?.status === 'not_run') {
           toast('Continuity audit did not run.', 'info');
@@ -7906,7 +7897,7 @@ export function StoryWriterWorkspace({
         ...current,
         [auditKey]: String(error),
       }));
-      toast(String(error), 'info');
+      toast('Continuity audit failed. Open Continuity to review and retry.', 'x', 'audit:'+auditKey);
     } finally {
       setContinuityAuditLoadingKey((current) => (current === auditKey ? null : current));
     }
@@ -7952,9 +7943,9 @@ export function StoryWriterWorkspace({
           : status === 'ignored'
             ? 'ignored'
             : status;
-      toast(`Continuity issue ${label}.`, status === 'resolved' ? 'check' : 'shield');
+      toast(`Continuity issue ${label}.`, status === 'resolved' ? 'check' : 'shield', 'decision:'+pendingKey);
     } catch (error) {
-      toast(String(error), 'info');
+      toast('Could not update the issue. Refresh Continuity and review its status.', 'x', 'decision:'+pendingKey);
     } finally {
       issueDecisions.current.delete(pendingKey);
     }
@@ -7997,26 +7988,12 @@ export function StoryWriterWorkspace({
     }
   }, [activeDocumentIsManuscript, documentContent, activeDocument?.content, toast]);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-
-    const reconcileCurrentPanels = () => {
-      const nextState = responsivePanelStateFor({
-        mode: currentResponsivePanelMode(),
-        preferredPanel: contextRevealMode ? 'context' : 'sidebar',
-      });
-      applyResponsivePanelState(nextState);
-    };
-
-    reconcileCurrentPanels();
-    window.addEventListener('resize', reconcileCurrentPanels);
-
-    return () => {
-      window.removeEventListener('resize', reconcileCurrentPanels);
-    };
-  }, [isRealProject, focusMode, sidebarVisible, contextVisible, contextRevealMode]);
-
   const planningKey = workspace && JSON.stringify([workspace.project_id,workspace.root_path,workspace.resolved_root]);
+  const openPlanningTarget = target => {
+    if (!planningKey || target.owner !== planningKey) return;
+    setPlanningTarget(target);
+    setPlanningOwner(planningKey);
+  };
   const changeActivity = (nextActivity) => {
     if (nextActivity === 'planning') {
       if (planningKey) setPlanningOwner(planningKey);
@@ -8079,15 +8056,9 @@ export function StoryWriterWorkspace({
     }
 
     if (focusMode) exitFocusMode({ restoreLayout: false });
-    setRightPanelMode('context');
-    applyResponsivePanelState(nextState);
+    resetPanelIntent();
     toast('Workspace panels reset', 'check');
   };
-
-  const accessibilityReport = useMemo(
-    () => buildAccessibilityBasicsReport(coreAccessibilityChecks()),
-    [],
-  );
 
   const handleAction = (a) => {
     const [key, ...rest] = a.split(':');
@@ -8309,9 +8280,9 @@ export function StoryWriterWorkspace({
         if (onSaveAllDocuments) {
           onSaveAllDocuments()
             .then((result) => {
-              if (result !== false) toast('Saved all open documents', 'check');
+              if (result !== false) toast('Saved all open documents', 'check', 'save-all');
             })
-            .catch((error) => toast(String(error), 'info'));
+            .catch(() => toast('Save all failed. Check the document save states before retrying.', 'x', 'save-all'));
         } else {
           toast('Saved ' + tabs.filter((t) => t.modified).length + ' files', 'check');
           setTabs((ts) => ts.map((t) => ({ ...t, modified: false })));
@@ -8441,21 +8412,29 @@ export function StoryWriterWorkspace({
         setSidebarVisible(true);
         closeContextPanelForLeftPanel();
         break;
-      case 'find':
+      case 'find': {
+        const view = activeManuscriptEditorView();
+        if (!view || !activeDocumentIsManuscript) {
+          toast('Open a manuscript chapter to find text.', 'info');
+          break;
+        }
+        setChapterFind(previous => ({view, owner:activeProjectDocumentKey, request:(previous?.request ?? 0)+1}));
+        break;
+      }
       case 'findProject':
+        setChapterFind(null);
+        setSearchRequest(previous => previous + 1);
         leaveFocusModeForWorkspacePanel();
         setActivity('search');
         setSidebarVisible(true);
         closeContextPanelForLeftPanel();
         break;
       case 'showAccessibilityBasics':
-        toast(
-          `Accessibility basics: ${accessibilityReport.passCount} pass · ${accessibilityReport.warningCount} warnings · ${accessibilityReport.failCount} failures`,
-          accessibilityReport.ready ? 'check' : 'info',
-        );
+        setGuidePage('accessibility');
         break;
       case 'help':
         if (arg === 'shortcuts') openSettings('shortcuts');
+        else if (arg === 'docs') setGuidePage('start');
         else if (arg === 'about') toast(APP_ABOUT_LABEL, 'info');
         break;
       case 'quit':
@@ -8472,30 +8451,7 @@ export function StoryWriterWorkspace({
 
   useEffect(() => {
     const onKey = (event) => {
-      const dialog = event.target?.closest?.('dialog.publishing-dialog');
-      if (dialog) {
-        // Native dialogs make the workspace inert, but Chromium still tabs to browser chrome
-        // at the edges. Wrap visible controls without opening a workspace shortcut underneath.
-        if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-          const controls = Array.from(dialog.querySelectorAll(
-            'button, input, textarea, select, summary, a[href], [tabindex]',
-          )).filter((node) => node.tabIndex >= 0 && !node.matches(':disabled') && node.getClientRects().length);
-          const first = controls[0];
-          const last = controls.at(-1);
-          if (!first || (event.shiftKey ? event.target === first : event.target === last)) {
-            event.preventDefault();
-            (event.shiftKey ? last : first)?.focus();
-          }
-        }
-        return;
-      }
-      if (event.target?.closest?.('dialog.project-backup')) return;
-      if (event.key === 'Escape') {
-        setPaletteOpen(false);
-        return;
-      }
-
-      if (event.defaultPrevented) return;
+      if (routeModalKey(event)) return;
 
       const match = findKeyboardShortcutMatch(event, {
         context: commandContext,
@@ -8569,9 +8525,7 @@ export function StoryWriterWorkspace({
             aria-pressed={focusMode}
           >
             <Icon name="feather" size={14} />
-          </button>
-          <button className="icon-btn" title="Split editor">
-            <Icon name="split" size={14} />
+            {focusMode && <span>Exit focus</span>}
           </button>
           <button
             className={
@@ -8637,6 +8591,7 @@ export function StoryWriterWorkspace({
             selection={reviewTarget(activeOpenDocumentTab, activeSelectionRange)}
             view={editorialView} focusItemId={editorialFocus}
             onOpen={openCitation} onOpenDocument={onOpenDocument}
+            onOpenPlan={openPlanningTarget}
             onView={view=>openEditorial(view)} onOpenItem={id=>openEditorial('notebook',id)}
             onClose={()=>setActivity('files')} onMilestones={openMilestones} />
         )}
@@ -8687,6 +8642,9 @@ export function StoryWriterWorkspace({
           activity === 'search' &&
           (isRealProject ? (
             <ProjectSearchPanel
+              memory={searchMemory}
+              focusRequest={searchRequest}
+              onReturn={() => activeManuscriptEditorView()?.focus()}
               scene={sceneSuggestion}
               projectPath={project?.path || workspace?.root_path || ''}
               loadedDocuments={loadedSearchDocuments}
@@ -8777,6 +8735,13 @@ export function StoryWriterWorkspace({
               <RevisionsMode />
             </aside>
           ))}
+        {chapterFind?.owner && chapterFind.owner === activeProjectDocumentKey && (
+          <ChapterFind view={chapterFind.view} request={chapterFind.request} onClose={() => {
+            setChapterFind(null);
+            activeManuscriptEditorView()?.focus();
+          }} />
+        )}
+        <EditorPositionScope workspace={workspace} tab={activeOpenDocumentTab}>
         <Editor
           sceneLabel={sceneLabel}
           viewpoint={sceneSuggestion?.viewpoint}
@@ -8827,6 +8792,7 @@ export function StoryWriterWorkspace({
           focusMode={focusMode}
           responsivePanelMode={responsivePanelMode}
         />
+        </EditorPositionScope>
         {entityPeek.open && (
           <EntityPeekCard
             card={entityPeek.card}
@@ -8986,6 +8952,11 @@ export function StoryWriterWorkspace({
               />
             ) : (
               <ProjectWorldContextPanel
+                authorPlans={workspace && !planningOwner && activeDocumentIsManuscript && activeOpenDocumentTab && (
+                  <PlanningContext workspace={workspace} tab={activeOpenDocumentTab}
+                    position={cursorPosition.selectionStart ?? 0} onOpenPlan={openPlanningTarget}
+                    onOpenTask={id => openEditorial('notebook',id)} />
+                )}
                 entry={contextWorldEntry}
                 category={contextWorldEntryCategory}
                 details={contextWorldEntry ? activeWorldEntryDetails : null}
@@ -9039,20 +9010,13 @@ export function StoryWriterWorkspace({
           continuityAuditRan={!!continuityAuditResult}
           projectName={projectName}
           projectOpen={isRealProject}
-          onToggleTheme={() => {}}
           onOpenPalette={() => setPaletteOpen(true)}
         />
       )}
 
-      <div className="toast-stack">
-        {toasts.map((t) => (
-          <div key={t.id} className="toast" role="status" data-tone={t.tone}>
-            {t.icon && <Icon name={t.icon} size={13} />}
-            <span>{t.message}</span>
-          </div>
-        ))}
-      </div>
+      <FeedbackTray items={notices} dismiss={dismissNotice} />
 
+      <AuthorGuide page={guidePage} onClose={() => setGuidePage(null)} />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
@@ -9191,6 +9155,7 @@ export function StoryWriterWorkspace({
       )}
       {planningOwner && planningOwner === planningKey && workspace && (
         <PlanningWorkspace key={planningKey} workspace={workspace} initialStory={editorialStory}
+          initialTarget={planningTarget?.owner===planningKey ? planningTarget : null} onRemember={setPlanningTarget}
           tabs={openDocumentTabs} onPublish={onPublishSceneChange} onClose={()=>setPlanningOwner(null)}
           onOpen={openCitation} onOpenEntry={openWorldEntry}
           onJump={async (card,body,start,end)=>{
@@ -9363,6 +9328,7 @@ function EmptyProjectMode({ title, message, icon = 'info' }) {
  * Renders or coordinates Project World Context Panel for the Story Writer UI UI flow.
  */
 function ProjectWorldContextPanel({
+  authorPlans,
   entry,
   category,
   details = null,
@@ -9430,6 +9396,7 @@ function ProjectWorldContextPanel({
         onSelectContinuityIssue,
       }}
     >
+      {authorPlans}
       {focusAnchor && ['world_entry', 'manuscript'].includes(focusAnchor.source.kind) &&
         !['body', 'title'].includes(focusAnchor.field) && <FocusedEvidence anchor={focusAnchor} />}
       {activeTab?.kind === 'worldEntry' && (
@@ -9531,13 +9498,10 @@ export function StoryWriterHome({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsGroup, setSettingsGroup] = useState(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [guidePage, setGuidePage] = useState(null);
   const [homeFeedback, setHomeFeedback] = useState(null);
   const [restoreProjectOpen, setRestoreProjectOpen] = useState(false);
   const aiConfigured = hasUsableModelProfile(modelProfiles, activeModelProfileId);
-  const homeAccessibilityReport = useMemo(
-    () => buildAccessibilityBasicsReport(coreAccessibilityChecks()),
-    [],
-  );
   const homeCommandContext = useMemo(
     () => ({
       projectOpen: false,
@@ -9570,13 +9534,7 @@ export function StoryWriterHome({
 
   useEffect(() => {
     const onKey = (event) => {
-      if (event.target?.closest?.('dialog.project-backup')) return;
-      if (event.key === 'Escape') {
-        setPaletteOpen(false);
-        return;
-      }
-
-      if (event.defaultPrevented) return;
+      if (routeModalKey(event)) return;
 
       const match = findKeyboardShortcutMatch(event, {
         context: homeCommandContext,
@@ -9615,11 +9573,11 @@ export function StoryWriterHome({
     } else if (key === 'openPalette') setPaletteOpen(true);
     else if (key === 'openSettings') openSettings();
     else if (key === 'openModelProfiles') openSettings('ai');
-    else if (key === 'showAccessibilityBasics') {
-      setHomeFeedback(
-        `Accessibility basics: ${homeAccessibilityReport.passCount} pass · ${homeAccessibilityReport.warningCount} warnings · ${homeAccessibilityReport.failCount} failures`,
-      );
-    } else if (key === 'theme' && (arg === 'light' || arg === 'dark' || arg === 'system')) {
+    else if (key === 'showAccessibilityBasics') setGuidePage('accessibility');
+    else if (key === 'help' && arg === 'shortcuts') openSettings('shortcuts');
+    else if (key === 'help' && arg === 'docs') setGuidePage('start');
+    else if (key === 'help' && arg === 'about') setHomeFeedback(APP_ABOUT_LABEL);
+    else if (key === 'theme' && (arg === 'light' || arg === 'dark' || arg === 'system')) {
       updateStoredSettingsValues({ 'appearance.theme': arg });
     }
   };
@@ -9658,6 +9616,7 @@ export function StoryWriterHome({
           {homeFeedback}
         </div>
       )}
+      <AuthorGuide page={guidePage} onClose={() => setGuidePage(null)} />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

@@ -347,6 +347,33 @@ pub(super) fn edit_plan(
 ) -> Result<(), String> {
     let mut raw = metadata(chapter)?;
     let mut collection = Collection::read(&raw, &chapter.body)?;
+    if let Some(id) = action["repair"].as_str() {
+        // Unlike a deliberate reassignment from Outline, undo repair is evidence-only. A
+        // matching caption, a partial quotation or an occupied slot cannot establish identity.
+        let invalid =
+            "No unique, unassigned original passage. Check the story outline before reassigning.";
+        let record = collection.records.iter().find(|r| r.id == id).ok_or(invalid)?;
+        if record.index.is_some()
+            || record.is_unwritten()
+            || record.occurrences != Some(1)
+            || collection.records.iter().filter(|r| r.digest == record.digest).count() != 1
+        {
+            return Err(invalid.into());
+        }
+        let mut candidates = ranges(&chapter.body)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, span)| source_version(&chapter.body[span.clone()]) == record.digest);
+        let (index, _) = candidates.next().ok_or(invalid)?;
+        if candidates.next().is_some() || collection.records.iter().any(|r| r.index == Some(index))
+        {
+            return Err(invalid.into());
+        }
+        collection.records.iter_mut().find(|r| r.id == id).ok_or(invalid)?.index = Some(index);
+        collection.store(&mut raw, &chapter.body)?;
+        chapter.raw = super::structural::pretty(&raw)?;
+        return Ok(());
+    }
     if action["unwritten"] == true {
         let title = action["title"]
             .as_str()

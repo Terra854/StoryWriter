@@ -74,6 +74,28 @@ const preview: FeedbackPreview = {
   warnings: ['Only visible text.'],
 };
 
+/** An activity swap keeps unfinished choices only for the same saved source. */
+it('retains feedback drafts on remount without reusing a stale import selection', async () => {
+  const { DraftSession, DraftSessionContext } = await import('../workspace/private-drafts');
+  const session = new DraftSession();
+  const show = (target: typeof tab) => <DraftSessionContext value={session}>
+    <FeedbackPanel workspace={workspace} library={library} tab={target} />
+  </DraftSessionContext>;
+  const ui = render(show(tab));
+  fireEvent.change(screen.getByLabelText('Reviewer if missing'), { target: { value: 'Private reviewer' } });
+  fireEvent.click(screen.getByText('Choose feedback file'));
+  fireEvent.click(await screen.findByLabelText('Add note 1 from Lin'));
+  ui.rerender(<div />);
+  ui.rerender(show({ ...tab, storyId: 'other' }));
+  expect(screen.queryByDisplayValue('Private reviewer')).toBeNull();
+  ui.rerender(show(tab));
+  expect(screen.getByLabelText('Add note 1 from Lin')).toBeChecked();
+  ui.rerender(show({ ...tab, diskVersion: 'new' }));
+  expect(screen.getByLabelText('Reviewer if missing')).toHaveValue('Private reviewer');
+  expect(screen.queryByText('Add selected notes')).toBeNull();
+  expect(mocks.save).not.toHaveBeenCalled();
+});
+
 beforeEach(() => {
   mocks.open.mockReset().mockResolvedValue('folder/reader.docx');
   mocks.invoke.mockReset().mockResolvedValue(preview);

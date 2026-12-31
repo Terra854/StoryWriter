@@ -62,8 +62,8 @@ function applyTweaks(t) {
   if (lum > 0.55) {
     r.setProperty('--text-hi', '#1a1a1a');
     r.setProperty('--text-md', '#3d3d3d');
-    r.setProperty('--text-lo', '#6a6a6a');
-    r.setProperty('--text-mute', '#8a8a8a');
+    r.setProperty('--text-lo', '#4e4e53');
+    r.setProperty('--text-mute', '#565660');
     r.setProperty('--border', shade(c1, -10));
     r.setProperty('--border-soft', shade(c1, -5));
     r.setProperty('--chrome-3', shade(c2, -3));
@@ -76,8 +76,8 @@ function applyTweaks(t) {
   } else {
     r.setProperty('--text-hi', '#e8eaf0');
     r.setProperty('--text-md', '#b6bccb');
-    r.setProperty('--text-lo', '#6e7689');
-    r.setProperty('--text-mute', '#4a5061');
+    r.setProperty('--text-lo', '#a9b3c7');
+    r.setProperty('--text-mute', '#9da7bb');
     document.documentElement.classList.remove('light-chrome');
   }
   // Density
@@ -107,7 +107,10 @@ function applyTweaks(t) {
   else if (t.proseFont === 'sans') r.setProperty('--prose-font', "'Inter',system-ui,sans-serif");
   else if (t.proseFont === 'mono')
     r.setProperty('--prose-font', "'JetBrains Mono',ui-monospace,monospace");
-  r.setProperty('font-size', ((t.uiScale || 100) / 100) * 13 + 'px');
+  // Scale workspace chrome only. Manuscript typography has its own editor preferences.
+  const scale = Number.isFinite(t.uiScale) ? Math.min(130, Math.max(85, t.uiScale)) / 100 : 1;
+  r.setProperty('--ui-scale', String(scale));
+  r.setProperty('font-size', 13 * scale + 'px');
 }
 
 /**

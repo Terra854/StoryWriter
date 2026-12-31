@@ -83,6 +83,18 @@ Expand **Scene history** in the outline to review and reverse an entire operatio
 
 With the cursor in a saved scene, open search to use its year, or inspect the evidence controls in the AI request preview. A mixed chapter may include unknown dates or viewpoints. Choose a cutoff deliberately when reviewing several scenes. A single cutoff affects the entire request. Author research keeps the broader scope available. In scene mode, **Strict scene filtering** starts on. It withholds free-form world notes and supporting chapters with unsaved changes, uncertain dates, later scenes or an unmatched viewpoint. Each scene must qualify for the whole chapter to appear. With a within-year cutoff, eligible excerpts of a mixed saved chapter can still appear separately. A whole-chapter pin still requires every scene to qualify. Check facts without knowledge restrictions yourself. A date alone cannot establish what a character knows. Broader research and switching the filter off can reveal later events. Inspect all permitted sources before sending. For a large catalog, use the filter and page buttons under **Additional sources**, **Included** or **Excluded**. Filtering only changes the list you see. Changing a selection, pin or exclusion prepares a fresh preview for review.
 
+## Working across panels
+
+Use **Find in chapter** (Ctrl+F on Windows) for literal text in the open manuscript. Enter visits the next match, Shift+Enter the previous one. Escape returns focus to the editor. **Find in project** (Ctrl+Shift+F) searches across the project. Returning to Search in the same project session restores the question and filters and checks the sources again. These questions are not saved with the project.
+
+Use **Help → Getting started** or **Keyboard shortcuts** on Home or in the workspace. The command palette (Ctrl+K) follows the keyboard selection. Focus mode hides the side panels while keeping save and exit available. Temporary narrow layouts leave your wide layout choices intact. The app can reopen a saved chapter at its previous position on this device. A changed file or another copy can open at the start.
+
+Open **Context → Scene planning** to inspect the saved scene, related beats and editorial tasks. Save the chapter before relying on its links. These notes are for the author and do not join an AI request. Open a source plan from a linked task, or reopen planning after visiting a scene to return to its source.
+
+Save a planning form using its own Save button. Editing a chapter and drafting a private task are independent actions. Switching away from an unfinished notebook entry retains it during the current session. If a close prompt appears, choose **Keep editing** to return and save the form. A later cancelled document prompt also keeps unfinished forms. A crash can still lose unsaved private forms.
+
+An edit followed by an intervening save can detach a scene even after Undo restores the wording. In **Storyboard**, use **Review original match** on the detached record. Check the proposed scene, then **Save scene change** to reconnect its plan and references without changing the manuscript. Repeated, missing or already assigned passages require manual review in the story outline.
+
 ## Find evidence
 
 Press **Ctrl+Shift+F** on Windows or Linux, or **⌘⇧F** on macOS. Type a phrase to find every occurrence, including repeated matches within a chapter. Use the story, category, status and content filters to narrow results. The story name distinguishes identically titled chapters. **Next page** and **Previous page** move through matches. An incomplete search lists sources the app could not read.

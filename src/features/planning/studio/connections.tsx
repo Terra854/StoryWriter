@@ -9,11 +9,13 @@ export function SceneLinks({
   catalog,
   props,
   change,
+  trackId,
 }: {
   beat: Beat;
   catalog: Catalog;
   props: PlanningProps;
   change?: (scenes: SceneLink[]) => void;
+  trackId?: string;
 }) {
   return (
     <>
@@ -37,7 +39,7 @@ export function SceneLinks({
                   <button
                     type="button"
                     aria-label={`Open ${label}`}
-                    onClick={() => props.onOpenScene(card)}
+                    onClick={() => props.onOpenScene(card, { trackId, beatId: beat.id })}
                   >
                     Open
                   </button>

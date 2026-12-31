@@ -1,5 +1,5 @@
 /** Private story intent, plot lines, character changes and explicit promise tracking. */
-import { useEffect, useMemo, useState } from 'react';
+import { type ComponentRef, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ownedSceneReferences } from '../../editor/scene-time';
 import type { PlanningProps, Track } from '../types';
 import { SceneLinks } from './connections';
@@ -15,7 +15,8 @@ import {
 } from './model';
 import './studio.css';
 
-/** A navigation handoff can select a track, but never revive another project's draft. */
+/** Scope drafts to a project and book. Losing a validated focus hint during an edit
+ * must never unmount the author's form. Explicit navigation is guarded by the shell. */
 export function Studio(props: PlanningProps) {
   return (
     <StoryStudio
@@ -23,7 +24,6 @@ export function Studio(props: PlanningProps) {
         props.workspace.project_id,
         props.workspace.resolved_root,
         props.storyId,
-        props.focusId,
       ])}
       {...props}
     />
@@ -42,7 +42,11 @@ function TrackDetails({
   catalog: Catalog;
   follow: (id: string) => void;
 }) {
-  const [page, setPage] = useState(0);
+  const selectedBeat = props.position?.trackId === track.id ? props.position.beatId : undefined;
+  const [page, setPage] = useState(() => Math.max(0, Math.floor(track.beats.findIndex(b=>b.id===selectedBeat) / 25)));
+  const destination = useRef<HTMLElement>(null);
+  // Restore focus once, never after ordinary rerenders or while editing another field.
+  useLayoutEffect(() => { destination.current?.focus(); }, [selectedBeat]);
   const tracks = props.data.tracks;
   const parent = tracks.find((t) => t.id === track.parent_id);
   const entry = ownedSceneReferences(
@@ -101,7 +105,8 @@ function TrackDetails({
         </p>
       )}
       {active.map((beat, index) => (
-        <article key={beat.id}>
+        <article key={beat.id} tabIndex={beat.id === selectedBeat ? -1 : undefined}
+          ref={beat.id === selectedBeat ? destination : undefined}>
           <h4>
             {start + index + 1}. {beat.title}
           </h4>
@@ -113,7 +118,7 @@ function TrackDetails({
           {!beat.scenes.length ? (
             <p>No scenes linked.</p>
           ) : (
-            <SceneLinks {...{ beat, props, catalog }} />
+            <SceneLinks {...{ beat, props, catalog }} trackId={track.id} />
           )}
           {(['requires', 'related'] as const).map((kind) =>
             beat[kind].map((id) => {
@@ -167,11 +172,16 @@ function StoryStudio(props: PlanningProps) {
     (s) => s.id === storyId && s.project_id === workspace.project_id,
   );
   const [id, select] = useState(props.focusId ?? '');
+  const heading = useRef<ComponentRef<'h3'>>(null);
+  // A whole-track task has no beat. Its heading is the keyboard destination.
+  useLayoutEffect(() => {
+    if (props.focusId && !props.position?.beatId) heading.current?.focus();
+  }, [props.focusId, props.position?.beatId]);
   const [draft, edit] = useState<Track | 'overview' | null>(null);
   const editing = draft !== null;
   const { onEditing } = props;
-  // Keep the shell's close and navigation guard active while unsaved changes are visible.
-  useEffect(() => {
+  // Register before paint so a native close cannot race the first visible edit.
+  useLayoutEffect(() => {
     if (!editing) return;
     onEditing?.(true);
     return () => onEditing?.(false);
@@ -322,7 +332,9 @@ function StoryStudio(props: PlanningProps) {
           />
         ) : (
           <>
-            <h3>{current?.title ?? 'Story overview'}</h3>
+            <h3 ref={current ? heading : undefined} tabIndex={current ? -1 : undefined}>
+              {current?.title ?? 'Story overview'}
+            </h3>
             <div className="studio-line">
               <button
                 type="button"

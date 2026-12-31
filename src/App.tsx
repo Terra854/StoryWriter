@@ -55,6 +55,8 @@ import type {
 } from './features/editor/rename-and-reorder-chapters.types';
 import { saveManuscriptText } from './features/editor/edit-manuscript-text.api';
 import { DirtyDocumentCloseDialog } from './features/editor/multiple-document-tabs';
+import { DraftSession, DraftSessionContext } from './features/workspace/private-drafts';
+import { PrivateDraftDialog } from './features/workspace/leave-dialog';
 import { saveWorldCategories } from './features/world/create-world-categories.api';
 import type { WorldCategoryDraft } from './features/world/create-world-categories.types';
 import { createWorldEntry } from './features/world/create-world-entries.api';
@@ -462,6 +464,15 @@ function App() {
   const transitionEpoch = useRef(0);
   const pendingOpen = useRef(false);
   const [workspaceGeneration, setWorkspaceGeneration] = useState(0);
+  // Keep a session alive until the replacement succeeds, including reopening the same path.
+  const [draftSession, setDraftSession] = useState(() => new DraftSession());
+  const draftDecision = useRef(0);
+  const [privateClose, setPrivateClose] = useState<{
+    intent: DirtyCloseIntent;
+    revision: number;
+    labels: string[];
+    saving: boolean;
+  } | null>(null);
   const batchBusy = useRef(false);
   // A synchronous guard also covers calls between a close decision and the next React render.
   const closeBusy = useRef(false);
@@ -1206,7 +1217,7 @@ function App() {
       timers.current?.sync(
         tab.id,
         tab.generation,
-        dirtyCloseFlow || finishingClose ? 'manual' : mode,
+        dirtyCloseFlow || privateClose || finishingClose ? 'manual' : mode,
         tab.content.length,
       );
     }
@@ -1215,7 +1226,7 @@ function App() {
       if (!dirty.has(id)) saveFailures.current.delete(id);
     for (const id of reviewGeneration.current.keys())
       if (!dirty.has(id)) reviewGeneration.current.delete(id);
-  }, [openDocumentTabs, mode, project, dirtyCloseFlow, finishingClose]);
+  }, [openDocumentTabs, mode, project, dirtyCloseFlow, privateClose, finishingClose]);
   useEffect(() => {
     if (!activeDocumentTabId) return;
     const blur = () => timers.current?.blur(activeDocumentTabId);
@@ -2291,6 +2302,7 @@ function App() {
       const current = () =>
         epoch === transitionEpoch.current && useAppStore.getState().project === project;
       const unresolved = () =>
+        (intent !== 'tab' && (draftSession.saving || draftDecision.current !== draftSession.revision)) ||
         latestTabs.current.some(
           (tab) =>
             (intent !== 'tab' || tab.id === closingId) &&
@@ -2360,6 +2372,7 @@ function App() {
           },
         );
         setWorkspaceGeneration((generation) => generation + 1);
+        setDraftSession(new DraftSession());
         setActiveDocumentTabId(active?.id ?? null);
         setActiveDocument(active ? documentContentFromTab(active) : null);
         setDocumentTitle(active?.title ?? '');
@@ -2398,6 +2411,7 @@ function App() {
       applyClosedDocumentTab,
       checkpointTab,
       clearCheckpoint,
+      draftSession,
       loadAppModelProfiles,
       loadRecentProjects,
       persistWorkspaceOpenTabs,
@@ -2409,7 +2423,10 @@ function App() {
   );
 
   const beginDirtyCloseFlow = useCallback(
-    (intent: DirtyCloseIntent, closingId?: string) => {
+    (intent: DirtyCloseIntent, closingId?: string, reviewed?: number) => {
+      // Do not consume a draft just because its first prompt was approved. Cancellation
+      // or a later failure must leave the original forms and their exact fields intact.
+      if (privateClose && reviewed === undefined) return;
       // Ordinary reads are supersedable. Never interrupt a creation, save, cleanup or quit.
       const supersede =
         pendingOpen.current &&
@@ -2419,6 +2436,15 @@ function App() {
       if (batchBusy.current || (closeBusy.current && !supersede) || dirtyCloseFlow) {
         setLaunchError('Finish the current save or close request first.');
         return;
+      }
+      if (intent !== 'tab') {
+        const labels = draftSession.labels();
+        const { revision, saving } = draftSession;
+        if (saving || (labels.length && reviewed !== revision)) {
+          setPrivateClose({ intent, revision, labels, saving });
+          return;
+        }
+        draftDecision.current = revision;
       }
       transitionEpoch.current++;
       if (supersede) {
@@ -2445,7 +2471,7 @@ function App() {
       }
       setDirtyCloseFlow({ intent, tabIds, index: 0 });
     },
-    [completeDirtyCloseIntent, dirtyCloseFlow, project],
+    [completeDirtyCloseIntent, dirtyCloseFlow, draftSession, privateClose, project],
   );
 
   const requestCloseProject = useCallback(
@@ -2628,6 +2654,7 @@ function App() {
 
   return (
     <AppShell>
+      <DraftSessionContext value={draftSession}>
       <WorkspaceView
         key={workspaceGeneration}
         project={project}
@@ -2645,7 +2672,7 @@ function App() {
         onDocumentChange={updateDocumentContent}
         onEditorHistoryDepthChange={updateEditorHistoryDepth}
         onSaveDocument={saveActiveDocument}
-        closePending={Boolean(dirtyCloseFlow) || finishingClose}
+        closePending={Boolean(dirtyCloseFlow || privateClose) || finishingClose}
         recoveryStatus={recoveryStatus}
         onSaveAllDocuments={saveAllOpenDocuments}
         onCreateStory={createProjectStory}
@@ -2702,8 +2729,20 @@ function App() {
         onCloseProject={requestCloseProject}
         onQuit={requestQuitApplication}
       />
+      </DraftSessionContext>
+      {privateClose && (
+        <PrivateDraftDialog
+          labels={privateClose.labels}
+          saving={privateClose.saving}
+          onCancel={() => setPrivateClose(null)}
+          onDiscard={() => {
+            setPrivateClose(null);
+            beginDirtyCloseFlow(privateClose.intent, undefined, privateClose.revision);
+          }}
+        />
+      )}
       {rescueDialog}
-      {!dirtyCloseFlow && !rescueDialog && recoveryDialog}
+      {!dirtyCloseFlow && !privateClose && !rescueDialog && recoveryDialog}
       {dirtyCloseFlow && dirtyCloseCurrentTab && (
         <DirtyDocumentCloseDialog
           title={dirtyCloseCurrentTab.title}

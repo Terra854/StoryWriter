@@ -5,6 +5,7 @@
 import { useEffect, useState } from 'react';
 
 import { buildDestructiveActionConfirmation } from '../workspace/confirm-destructive-actions.store';
+import { composingKey, useDialogFocus } from '../workspace/shortcut-boundary';
 
 import {
   modelCapabilitySummary,
@@ -86,6 +87,8 @@ export function ModelConnectionProfilesView({
   const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
   const [pendingDeleteProfile, setPendingDeleteProfile] = useState<ModelProfile | null>(null);
   const formOpen = formMode !== null;
+  const nameRef = useDialogFocus<globalThis.HTMLInputElement>(formOpen);
+  const cancelRef = useDialogFocus<HTMLButtonElement>(!!pendingDeleteProfile);
   const edited = profiles.find((profile) => profile.id === draft.id);
   const pendingMigration = edited?.credential_storage === 'migration_pending';
   const changedTarget =
@@ -296,6 +299,12 @@ export function ModelConnectionProfilesView({
             role="dialog"
             aria-modal="true"
             aria-labelledby="model-profile-editor-title"
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || composingKey(event.nativeEvent)) return;
+              event.stopPropagation();
+              event.preventDefault();
+              if (!saving) closeProfileForm();
+            }}
           >
             <header className="modal-head">
               <div>
@@ -332,6 +341,7 @@ export function ModelConnectionProfilesView({
                   <label>
                     <span>Profile name</span>
                     <input
+                      ref={nameRef}
                       aria-label="Profile name"
                       value={draft.name}
                       onChange={(event) => updateDraft({ name: event.target.value })}
@@ -561,6 +571,12 @@ export function ModelConnectionProfilesView({
             role="dialog"
             aria-modal="true"
             aria-labelledby="model-profile-delete-title"
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape' || composingKey(event.nativeEvent)) return;
+              event.stopPropagation();
+              event.preventDefault();
+              if (!deletingProfileId) setPendingDeleteProfile(null);
+            }}
           >
             <header className="modal-head">
               <div>
@@ -570,6 +586,7 @@ export function ModelConnectionProfilesView({
               <button
                 type="button"
                 className="modal-x"
+                ref={cancelRef}
                 onClick={() => setPendingDeleteProfile(null)}
                 title="Cancel delete"
                 disabled={deletingProfileId === pendingDeleteProfile.id}

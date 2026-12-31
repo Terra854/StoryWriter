@@ -3,6 +3,7 @@
  * translate props and store state into author-facing controls.
  */
 import type { OpenDocumentTab } from './multiple-document-tabs.types';
+import { LeaveDialog } from '../workspace/leave-dialog';
 
 /**
  * Describes the Multiple Document Tabs View Props shape used by the Multiple document tabs
@@ -83,14 +84,7 @@ export function DirtyDocumentCloseDialog({
   onSaveAndClose,
 }: DirtyDocumentCloseDialogProps) {
   return (
-    <div className="modal-backdrop">
-      <div
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="close-document-tab-title"
-        style={{ width: 'min(440px, 92vw)' }}
-      >
+    <LeaveDialog titleId="close-document-tab-title" onCancel={saving ? undefined : onCancel}>
         <div className="modal-head">
           <h2 id="close-document-tab-title">{heading}</h2>
           <span className="sub">{title}</span>
@@ -110,7 +104,6 @@ export function DirtyDocumentCloseDialog({
             {saving ? 'Saving...' : saveLabel}
           </button>
         </div>
-      </div>
-    </div>
+    </LeaveDialog>
   );
 }

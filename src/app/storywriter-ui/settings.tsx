@@ -7,6 +7,7 @@
 import * as React from 'react';
 import { shortcutLabel } from '../../shared/platformShortcuts';
 import { keyboardShortcutDefinitions } from '../../features/workspace/keyboard-shortcuts.store';
+import { composingKey, useDialogFocus } from '../../features/workspace/shortcut-boundary';
 import { ModelConnectionProfilesView } from '../../features/ai/model-connection-profiles';
 import { APP_VERSION_LABEL } from '../sourceConfig';
 import { settingsStore } from '../../features/settings/settings-management.store';
@@ -396,8 +397,12 @@ function SettingsModal({
   modelProfilesConfig = undefined,
 }) {
   const [activeGroup, setActiveGroup] = useState(initialGroup || 'general');
+  const searchRef = useDialogFocus(open);
   React.useEffect(() => {
-    if (open && initialGroup) setActiveGroup(initialGroup);
+    if (open && initialGroup) {
+      setQuery('');
+      setActiveGroup(initialGroup);
+    }
   }, [open, initialGroup]);
   const [query, setQuery] = useState('');
   const {
@@ -504,7 +509,12 @@ function SettingsModal({
         aria-modal="true"
         aria-labelledby="settings-title"
         onKeyDown={(event) => {
-          if (event.key === 'Escape') onClose();
+          if (event.key !== 'Escape' || composingKey(event.nativeEvent) || event.defaultPrevented) return;
+          // A model profile editor or confirmation is a separate modal inside Settings.
+          if (event.target.closest('[aria-modal="true"]') !== event.currentTarget) return;
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
         }}
         style={{ width: 'min(1080px, 96vw)', height: 'min(720px, 92vh)' }}
       >
@@ -527,6 +537,7 @@ function SettingsModal({
           <div className="modal-head-search">
             <Icon name="search" size={12} />
             <input
+              ref={searchRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search settings…"

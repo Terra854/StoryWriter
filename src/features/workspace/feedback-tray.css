@@ -1,0 +1,18 @@
+/* Reader and approval dialogs own the top layer. Background failures wait for dismissal. */
+.toast-stack .workspace-failure {
+  border-color: var(--accent);
+  max-width: min(36rem, 90vw);
+  width: max-content;
+  pointer-events: auto;
+}
+.workspace-failure [role='alert'] {
+  max-height: 20vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.workspace-failure button {
+  flex: none;
+}
+body:has([aria-modal='true'], dialog[open]) .toast-stack .workspace-failure {
+  display: none;
+}

@@ -1,0 +1,48 @@
+/* Author-only context is deliberately compact and readable beside the live editor. */
+.author-scene-context {
+  margin: 8px 12px;
+  color: var(--text-md);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.author-scene-context summary {
+  cursor: pointer;
+  color: var(--text-hi);
+  font-weight: 600;
+}
+.author-scene-context > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding-block: 8px;
+}
+.author-scene-context p {
+  margin: 0;
+}
+.author-scene-context .planning-synopsis {
+  white-space: pre-wrap;
+  max-height: 10em;
+  overflow: auto;
+}
+.author-scene-context button {
+  padding: 5px 8px;
+  font: inherit;
+  text-align: left;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--chrome-2);
+  color: var(--text-hi);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.author-scene-context button small {
+  display: block;
+  color: var(--text-md);
+}
+.author-scene-context :is(summary, button):focus-visible {
+  outline: 2px solid var(--accent);
+}
+.author-scene-context button:hover {
+  border-color: var(--accent);
+}

@@ -4,6 +4,7 @@ import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ContinuityIssueState } from '../continuity/continuity-audit.types';
 import type { EvidenceAnchor, SourceDependency } from '../search/story-memory.types';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
+import { useDraftSession } from '../workspace/private-drafts';
 
 /** One local observation, reader comment or independently managed revision task. */
 export interface ReviewItem {
@@ -88,6 +89,8 @@ export interface ReviewLibrary {
   error: string | null;
   refresh: () => void;
   save: (change: ReviewChange) => Promise<boolean>;
+  /** Retire the exact submitted draft even if its panel unmounted before native acknowledgement. */
+  saveDraft?: (change: ReviewChange, committed: () => void) => Promise<boolean>;
 }
 
 /** Let native storage allocate identities and timestamps only after successful validation. */
@@ -143,6 +146,7 @@ export function useReviewLibrary(
   workspace: ProjectWorkspace | null | undefined,
   enabled = true,
 ): ReviewLibrary {
+  const session = useDraftSession();
   const path = workspace?.root_path;
   const resolved = workspace?.resolved_root;
   const project = workspace?.project_id;
@@ -192,7 +196,7 @@ export function useReviewLibrary(
     };
   }, [owner, publish, refresh]);
   const save = useCallback(
-    async (change: ReviewChange) => {
+    async (change: ReviewChange, committed?: () => void) => {
       if (
         !owner ||
         snapshot.owner !== owner ||
@@ -202,12 +206,16 @@ export function useReviewLibrary(
       )
         return false;
       const request = { ...snapshot, busy: true, error: null };
+      const finish = session.beginWrite();
       publish(request);
       try {
         const data = await invokeCommand<ReviewData>('update_editorial', {
           request: { owner, version: snapshot.data.version, change },
         });
         checkSnapshot(data);
+        // The project-local receipt only clears this version's parked form. Never publish
+        // the old library snapshot into a different activity or project.
+        committed?.();
         if (latest.current !== request) return false;
         publish({ owner, data, busy: false, error: null });
         return true;
@@ -222,10 +230,12 @@ export function useReviewLibrary(
           publish({ ...snapshot, busy: false, error });
         }
         return false;
+      } finally {
+        finish();
       }
     },
-    [owner, snapshot, publish],
+    [owner, snapshot, publish, session],
   );
   const current = snapshot.owner === owner ? snapshot : { data: null, busy: !!owner, error: null };
-  return { data: current.data, busy: current.busy, error: current.error, refresh, save };
+  return { data: current.data, busy: current.busy, error: current.error, refresh, save, saveDraft: save };
 }

@@ -141,6 +141,10 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
+  if (key === 'find' && context.projectOpen && !(context.activeManuscript ?? context.activeDocument)) {
+    return { enabled: false, disabledReason: 'Open a manuscript chapter to find text.' };
+  }
+
   if ((key === 'find' || key === 'findProject') && !context.projectOpen) {
     return {
       enabled: false,
@@ -356,10 +360,10 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if (key === 'help' && action !== 'help:shortcuts' && action !== 'help:about') {
+  if (key === 'help' && !['help:shortcuts', 'help:about', 'help:docs'].includes(action)) {
     return {
       enabled: false,
-      disabledReason: 'Bundled help pages are not packaged yet.',
+      disabledReason: 'This resource is unavailable in the offline guide.',
     };
   }
 

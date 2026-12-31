@@ -5,12 +5,13 @@ import type { Page } from '@playwright/test';
 export async function installReviewBridge(
   page: Page,
   scenario: 'single' | 'partial' | 'repeat' | 'blank' | 'echo' = 'single',
+  appearance?: {scale: number; theme: string; projectName: string},
 ) {
-  await page.addInitScript((scenario) => {
+  await page.addInitScript(({scenario, appearance}) => {
     const project = {
       id: 'project',
       project_id: 'project',
-      name: 'Review project',
+      name: appearance?.projectName ?? 'Review project',
       path: '/offline/project',
       root_path: '/offline/project',
     };
@@ -43,12 +44,18 @@ export async function installReviewBridge(
       project_id: 'project',
       project_name: project.name,
       root_path: project.path,
+      ...(appearance ? {resolved_root: project.path} : {}),
       active_story_id: 'story',
       active_document_id: 'chapter',
       stories: [story],
       documents: [{ ...draft, id: 'chapter', kind: 'chapter', display_order: 0, status: 'draft' }],
-      world_entries: [],
-      world_categories: [],
+      // Render a category with its own disclosure, entry, and adjacent actions in the layout suite.
+      world_entries: appearance ? [{
+        id:'place', category_id: 'places', name:'Dock', status:'draft', pinned:false, summary:'',
+      }] : [],
+      world_categories: appearance ? [{
+        id:'places', name:'Place', plural_name:'Places', default_open:true, icon_key:'scroll',
+      }] : [],
       open_tabs: [],
       tabs_initialized: false,
     };
@@ -111,7 +118,14 @@ export async function installReviewBridge(
                   ai_endpoint_url: '',
                   active_theme: 'dark',
                   last_project_path: null,
-                  values: { 'general.autosave': 'manual', 'privacy.localOnly': false },
+                  values: {
+                    'general.autosave': 'manual',
+                    'privacy.localOnly': false,
+                    ...(appearance ? {
+                      'appearance.uiScale': appearance.scale,
+                      'appearance.theme': appearance.theme,
+                    } : {}),
+                  },
                 },
                 warnings: [],
               };
@@ -287,5 +301,5 @@ export async function installReviewBridge(
         },
       },
     });
-  }, scenario);
+  }, {scenario, appearance});
 }

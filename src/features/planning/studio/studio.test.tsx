@@ -141,7 +141,7 @@ it('never retargets a detached link by position and follows a verified move', ()
   props.focusId = track.id;
   const ui = render(<Studio {...props} />);
   click('Open An oath');
-  expect(props.onOpenScene).toHaveBeenCalledWith(props.board.cards[0]);
+  expect(props.onOpenScene).toHaveBeenCalledWith(props.board.cards[0], {trackId: track.id,beatId:beat.id});
   const broken = {
     ...props.board,
     cards: [{ ...props.board.cards[0], state: 'detached' as const, index: null }],

@@ -111,6 +111,29 @@ const props: ReviewImports = {
 };
 afterEach(() => vi.clearAllMocks());
 
+/** Returning to a finding may recover typed task notes only against the original evidence. */
+it('keeps a queue task draft through activity changes without transferring it to another finding', async () => {
+  const { DraftSession, DraftSessionContext } = await import('../workspace/private-drafts');
+  const session = new DraftSession();
+  const candidate = continuityCandidate(issue)!;
+  const show = (originKey: string) => (
+    <DraftSessionContext value={session}>
+      <QueueImport review={props} candidate={{ ...candidate, originKey }} />
+    </DraftSessionContext>
+  );
+  const ui = render(show('first'));
+  fireEvent.click(screen.getByText('Add to review queue'));
+  fireEvent.change(screen.getByLabelText('Task note'), { target: { value: 'Author decision' } });
+  ui.rerender(<div />);
+  ui.rerender(show('second'));
+  expect(screen.queryByDisplayValue('Author decision')).toBeNull();
+  ui.rerender(show('first'));
+  expect(screen.getByLabelText('Task note')).toHaveValue('Author decision');
+  fireEvent.click(screen.getByText('Cancel task'));
+  expect(session.labels()).toEqual([]);
+  expect(library.save).not.toHaveBeenCalled();
+});
+
 it('requires explicit import of earlier plans, then routes to the existing item even when closed', async () => {
   const screenView = render(<ReviewQueue {...props} />);
   expect(library.save).not.toHaveBeenCalled();

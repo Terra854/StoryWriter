@@ -44,11 +44,20 @@ export function sceneRanges(
     line = 0,
     start = -1,
     end = 0;
-  for (const match of source.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)) {
+  // This scan runs on each edit. Track both delimiters monotonically so a large LF-only
+  // document never rescans its entire suffix for a missing CR (and vice versa). Skip
+  // empty lines without allocating regex matches or trimming newline characters.
+  let cr = source.indexOf('\r');
+  let lf = source.indexOf('\n');
+  for (let next = 0; next < source.length; ) {
     line++;
-    const at = match.index!;
-    if (at < header || !match[0]) continue;
-    const raw = match[0].replace(/[\r\n]+$/, '');
+    const at = next;
+    const until = Math.min(cr < 0 ? source.length : cr, lf < 0 ? source.length : lf);
+    next = until + (until === cr && lf === cr + 1 ? 2 : 1);
+    if (cr === until) cr = source.indexOf('\r', next);
+    if (lf >= 0 && lf < next) lf = source.indexOf('\n', next);
+    if (at < header || at === until) continue;
+    const raw = source.slice(at, until);
     const text = raw.trim();
     if (!text) continue;
     const marker = /^(\x60{3,}|~{3,})/.exec(text)?.[0];

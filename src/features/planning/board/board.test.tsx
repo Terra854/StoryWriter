@@ -275,3 +275,26 @@ it('keeps omissions visible and copied identities blocked, and discards pending 
   expect(screen.queryByText('Save scene change')).toBeNull();
   expect(props.onPublish).not.toHaveBeenCalled();
 });
+
+/** A detached link remains untouched until an author accepts the exact native match. */
+it('reviews detached scene evidence without guessing the owner from its caption', async () => {
+  const props = fixture();
+  props.board.cards.push({ ...scene, index: null, state: 'detached', scene_id: 'old' });
+  render(<Storyboard {...props} />);
+  fireEvent.click(manuscript().getByRole('button', { name: 'Review original match' }));
+  await screen.findByText(/Reconnect original scene/);
+  expect(ipc).toHaveBeenCalledWith('review_scene_change', {
+    path: 'root',
+    token: null,
+    request: {
+      project: 'project',
+      resolvedRoot: 'real',
+      story: 'book',
+      guards: [{ id: 'a', version: 'a1' }],
+      action: { kind: 'plan', repair: 'old' },
+    },
+  });
+  expect(props.onPublish).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Cancel review'));
+  expect(props.onPublish).not.toHaveBeenCalled();
+});

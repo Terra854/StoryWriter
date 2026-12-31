@@ -1,5 +1,5 @@
 /** Saved, source-linked narrative coverage and private fact exploration for authors. */
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Card, PlanningProps } from '../types';
 import { coverage } from './coverage';
 import { RelationshipHistory } from './relationships';
@@ -30,13 +30,17 @@ function SceneSources({
   dirty,
   maximum,
   onOpenScene,
+  focusCard,
 }: {
   cards: Card[];
   dirty: Set<string | null>;
   maximum: number;
   onOpenScene: (card: Card) => void;
+  focusCard?:Card;
 }) {
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(() => Math.max(0,Math.floor(cards.indexOf(focusCard!) / 10)));
+  const destination = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => { destination.current?.focus(); }, [focusCard]);
   const index = Math.min(page, Math.max(0, Math.ceil(cards.length / 10) - 1));
   if (!cards.length) return <p>No matching written scenes.</p>;
   return (
@@ -47,6 +51,7 @@ function SceneSources({
             <button
               type="button"
               disabled={dirty.has(card.chapter_id)}
+              ref={card===focusCard?destination:undefined}
               onClick={() => onOpenScene(card)}
             >
               {card.chapter_title} · Scene {(card.index ?? 0) + 1}
@@ -90,6 +95,8 @@ function NarrativeCoverage({
   board,
   tabs,
   data,
+  position,
+  focusCard,
   onOpenScene,
   onOpenPlan,
   onOpenEntry,
@@ -98,7 +105,7 @@ function NarrativeCoverage({
     () => coverage({ workspace, storyId, board, tabs, data }),
     [workspace, storyId, board, tabs, data],
   );
-  const [filter, setFilter] = useState('all');
+  const [filter, setFilter] = useState(position?.filter ?? 'all');
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(12);
   const term = query.trim().toLowerCase();
@@ -309,7 +316,8 @@ function NarrativeCoverage({
         cards={selected[1]}
         dirty={report.dirty}
         maximum={report.maximum}
-        onOpenScene={onOpenScene}
+        focusCard={filter===position?.filter?focusCard:undefined}
+        onOpenScene={card=>onOpenScene(card,{filter})}
       />
     </section>
   );

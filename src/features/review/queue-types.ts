@@ -12,6 +12,7 @@ export interface QueueProps {
   storyId?: string | null;
   loadedDocuments: SearchLoadedDocument[];
   onOpenItem: (id: string, storyId: string) => void;
+  onOpenPlan?: (target: import('../planning/navigation').PlanningTarget) => void;
 }
 
 /** Only a confirmed import may use an open manuscript's save guard and complete draft. */

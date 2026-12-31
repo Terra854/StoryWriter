@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { historyField } from '@codemirror/commands';
 import type { EditorState, EditorSelection } from '@codemirror/state';
 import { manuscriptSource } from './manuscript-source';
+import type { LiveViewport } from './editor-position-binding';
 
 const maxClosed = 12;
 const maxSourceUnits = 2_000_000;
@@ -41,6 +42,7 @@ interface PersistedHistorySnapshot {
   doc: string;
   history: unknown;
   selection: EditorSelection;
+  viewport?: LiveViewport;
 }
 
 /**
@@ -86,7 +88,11 @@ export function editorStateCacheKey(
 }
 
 /** Keep the most recent snapshot last so eviction does not depend on timestamp resolution. */
-export function persistHistorySnapshot(cacheKey: string, state: EditorState) {
+export function persistHistorySnapshot(
+  cacheKey: string,
+  state: EditorState,
+  viewport?: LiveViewport,
+) {
   const historyState = state.field(historyField, false);
   if (!historyState) return;
 
@@ -95,6 +101,7 @@ export function persistHistorySnapshot(cacheKey: string, state: EditorState) {
     doc: manuscriptSource(state),
     history: historyState,
     selection: state.selection,
+    viewport,
   });
   window.queueMicrotask(() => pruneHistory(persistedHistorySnapshots, liveHistoryKeys));
 }

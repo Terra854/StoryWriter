@@ -1,6 +1,7 @@
 /** A derived review queue. Original observations and continuity decisions remain independent. */
 import { useMemo, useState } from 'react';
 import { isReviewClosed, type ReviewItem } from './library';
+import { PlanningSourceButton } from '../planning/source-button';
 import { currentQueueEvidence, existingTask, resolvePlans } from './queue-source';
 import type { QueueProps } from './queue-types';
 import './queue.css';
@@ -190,6 +191,7 @@ function QueueEntry({ item, props }: { item: ReviewItem; props: QueueProps }) {
       <button className="chip" type="button" onClick={() => onOpenItem(item.id, item.story_id)}>
         Open {item.kind}
       </button>
+      <PlanningSourceButton workspace={workspace} item={item} onOpenPlan={props.onOpenPlan} />
     </article>
   );
 }

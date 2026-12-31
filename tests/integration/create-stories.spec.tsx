@@ -149,22 +149,29 @@ it('scopes duplicate chapter ids to their stories in the project tree and tabs',
   expect(container.querySelectorAll('.tabs .tab.active')).toHaveLength(1);
   expect(container.querySelectorAll('.story-folder .tree-row')).toHaveLength(2);
 
-  fireEvent.click(container.querySelectorAll('.story-head')[1]);
+  // The disclosure and adjacent metadata actions are independent native buttons.
+  // Browser tests exercise Enter and Space, which jsdom does not translate into clicks.
+  const secondStory = screen.getByRole('button', { name: /^Second Arc/ });
+  fireEvent.click(secondStory);
+  expect(secondStory).toHaveAttribute('aria-expanded', 'false');
   expect(container.querySelectorAll('.story-folder .tree-row')).toHaveLength(1);
 
-  fireEvent.keyDown(container.querySelectorAll('.story-head')[1], { key: 'Enter' });
+  fireEvent.click(secondStory);
+  expect(secondStory).toHaveAttribute('aria-expanded', 'true');
   expect(container.querySelectorAll('.story-folder .tree-row')).toHaveLength(2);
 
-  fireEvent.click(container.querySelector('.tree-section-head') as HTMLElement);
+  const stories = screen.getByRole('button', { name: /^STORIES/ });
+  fireEvent.click(stories);
   expect(container.querySelectorAll('.story-folder .tree-row')).toHaveLength(0);
 
-  fireEvent.click(container.querySelector('.tree-section-head') as HTMLElement);
+  fireEvent.click(stories);
   expect(container.querySelectorAll('.story-folder .tree-row')).toHaveLength(2);
 
   fireEvent.click(container.querySelectorAll('.tree .tree-row')[0]);
   expect(onOpenDocument).toHaveBeenLastCalledWith('story-main', 'chapter-1');
 
-  fireEvent.click(container.querySelectorAll('.tabs .tab')[0]);
+  onOpenDocument.mockClear();
+  fireEvent.click(container.querySelectorAll('.tabs .tab-activate')[0]);
   expect(onOpenDocument).toHaveBeenLastCalledWith('story-main', 'chapter-1');
 });
 

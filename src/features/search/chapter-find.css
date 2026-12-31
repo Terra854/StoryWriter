@@ -1,0 +1,30 @@
+/* The chapter query stays at the top of the viewport, including on long unpaginated text. */
+.chapter-find {
+  position: fixed;
+  top: calc(var(--titlebar-h) + 8px);
+  right: 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  background: var(--chrome-1);
+  color: var(--text);
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px #0003;
+  max-width: calc(100vw - 24px);
+  z-index: 45;
+}
+.chapter-find input {
+  min-width: 120px;
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  background: var(--chrome-0);
+  color: inherit;
+  border-radius: 4px;
+}
+.chapter-find [role='status'] {
+  width: 100%;
+}

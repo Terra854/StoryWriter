@@ -46,6 +46,8 @@ export function parseOutline(content: string) {
   let sceneNumber = 0;
   const scenes = sceneRanges(content, (text, line, position, separator) => {
     const trimmed = text.trim();
+    // Ordinary prose still contributes to its scene, but cannot produce a navigation item.
+    if (!separator && !/^(?:#|scene|chapter)/i.test(trimmed)) return;
     const leading = text.length - text.trimStart().length;
     const heading = parseHeading(text);
     if (heading) {

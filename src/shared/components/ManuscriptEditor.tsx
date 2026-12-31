@@ -8,6 +8,7 @@ import {
   persistedHistorySnapshotFor,
 } from './editor-state-cache';
 import { editorText } from './editor-text';
+import { PositionBinding, usePositionOwner, type LiveViewport } from './editor-position-binding';
 import { manuscriptSource, manuscriptSourceExtensions, replaceSource } from './manuscript-source';
 import { useCallback, useEffect, useRef } from 'react';
 import { markdown } from '@codemirror/lang-markdown';
@@ -190,6 +191,10 @@ export function ManuscriptEditor({
   const contentAttributesCompartmentRef = useRef(new Compartment());
   const externalExtensionsCompartmentRef = useRef(new Compartment());
   const documentKeyRef = useRef(editorStateCacheKey(undoScopeKey, documentKey));
+  const owner = usePositionOwner(documentKey, value);
+  const initialOwner = useRef(owner);
+  const positionBinding = useRef<PositionBinding | null>(null);
+  const cachedViewport = useRef<LiveViewport | undefined>(undefined);
   const onChangeRef = useRef(onChange);
   const onCursorPositionChangeRef = useRef(onCursorPositionChange);
   const onEditorViewChangeRef = useRef(onEditorViewChange);
@@ -228,15 +233,17 @@ export function ManuscriptEditor({
   }, []);
 
   const createEditorState = useCallback(
-    (doc: string, cacheKey = documentKeyRef.current): EditorState => {
+    (doc: string, cacheKey = documentKeyRef.current, identity?: string): EditorState => {
       const snapshot = persistedHistorySnapshotFor(cacheKey, doc);
+      const sameVersion = snapshot?.viewport?.identity === identity;
+      cachedViewport.current = sameVersion ? snapshot?.viewport : undefined;
       const historyExtensions = snapshot
         ? [history(), historyField.init(() => snapshot.history)]
         : [history()];
 
       return EditorState.create({
         doc,
-        selection: snapshot?.selection,
+        selection: sameVersion ? snapshot?.selection : undefined,
         extensions: [
           ...manuscriptSourceExtensions(doc),
           ...historyExtensions,
@@ -253,6 +260,7 @@ export function ManuscriptEditor({
               manuscriptSource(update.state) !== manuscriptSource(update.startState)
             ) {
               const nextValue = manuscriptSource(update.state);
+              positionBinding.current?.edited();
               if (update.docChanged || nextValue !== valueRef.current) {
                 valueRef.current = nextValue;
                 onChangeRef.current(nextValue);
@@ -260,6 +268,8 @@ export function ManuscriptEditor({
               // A line-ending-only revision has an undo step even when CodeMirror's
               // normalized visible text did not change.
               reportHistoryDepth(update.view);
+            } else if (update.selectionSet) {
+              positionBinding.current?.moved();
             }
             if (update.docChanged || update.selectionSet) {
               reportCursorPosition(update.view);
@@ -332,15 +342,27 @@ export function ManuscriptEditor({
 
     const view = new EditorView({
       parent: hostRef.current,
-      state: createEditorState(valueRef.current, documentKeyRef.current),
+      state: createEditorState(
+        valueRef.current,
+        documentKeyRef.current,
+        initialOwner.current?.identity,
+      ),
     });
     viewRef.current = view;
+    if (initialOwner.current) {
+      positionBinding.current = new PositionBinding(
+        view,
+        initialOwner.current,
+        cachedViewport.current,
+      );
+    }
     onEditorViewChangeRef.current?.(view);
     reportCursorPosition(view);
     reportHistoryDepth(view);
 
     return () => {
-      persistHistorySnapshot(documentKeyRef.current, view.state);
+      persistHistorySnapshot(documentKeyRef.current, view.state, positionBinding.current?.close());
+      positionBinding.current = null;
       view.destroy();
       viewRef.current = null;
       onEditorViewChangeRef.current?.(null);
@@ -369,9 +391,11 @@ export function ManuscriptEditor({
 
     const nextKey = editorStateCacheKey(undoScopeKey, documentKey);
     if (documentKeyRef.current !== nextKey) {
-      // Save just history and selection. EditorState also retains plugins and closed workspace callbacks.
-      persistHistorySnapshot(documentKeyRef.current, view.state);
-      view.setState(createEditorState(value, nextKey));
+      // Keep undo and viewport without retaining plugins or closed workspace callbacks.
+      persistHistorySnapshot(documentKeyRef.current, view.state, positionBinding.current?.close());
+      positionBinding.current = null;
+      view.setState(createEditorState(value, nextKey, owner?.identity));
+      if (owner) positionBinding.current = new PositionBinding(view, owner, cachedViewport.current);
       documentKeyRef.current = nextKey;
       lastExternalValueRevisionRef.current = externalValueRevision;
       valueRef.current = value;
@@ -387,9 +411,11 @@ export function ManuscriptEditor({
     );
     lastExternalValueRevisionRef.current = externalValueRevision;
     updateEditorValueFromProp(view, value, shouldAddToHistory);
+    positionBinding.current?.update(owner);
   }, [
     createEditorState,
     documentKey,
+    owner,
     externalValueAddsToHistory,
     externalValueRevision,
     undoScopeKey,
@@ -411,6 +437,7 @@ export function ManuscriptEditor({
     )
       return;
     lastScrollTargetRevisionRef.current = scrollTarget.revision;
+    positionBinding.current?.cancelRestore();
     if (evidence) {
       // Raw file offsets include both halves of CRLF. CodeMirror stores a single line break.
       const prefix = value.slice(0, rawStart);

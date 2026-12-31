@@ -155,7 +155,7 @@ it('opens real plan and scene owners and disables navigation for drafts excluded
   fireEvent.click(screen.getByRole('button', { name: /Longest gap/ }));
   expect(screen.queryByRole('button', { name: /Part B/ })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: /Part C/ }));
-  expect(input.onOpenScene).toHaveBeenCalledWith(input.board.cards[2]);
+  expect(input.onOpenScene).toHaveBeenCalledWith(input.board.cards[2], {filter:expect.stringMatching(/^gap:/)});
   const tabs = [
     { storyId: 's', documentId: 'ch', kind: 'manuscript', dirty: true },
   ] as PlanningProps['tabs'];

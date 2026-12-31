@@ -160,7 +160,7 @@ it('executes common workspace shortcuts through the same actions as visible comm
   fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
   expect(screen.getByPlaceholderText(/type a command/i)).toBeInTheDocument();
 
-  fireEvent.keyDown(window, { key: 'Escape' });
+  fireEvent.keyDown(screen.getByPlaceholderText(/type a command/i), { key: 'Escape' });
   fireEvent.keyDown(window, { key: 's', ctrlKey: true });
   await waitFor(() => expect(onSaveDocument).toHaveBeenCalledTimes(1));
   expect(await screen.findByText('Saved Chapter 1')).toBeInTheDocument();
@@ -201,4 +201,122 @@ it('opens the command palette from home with the displayed shortcut', () => {
 
   fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
   expect(screen.getByPlaceholderText(/type a command/i)).toBeInTheDocument();
+});
+
+/** A real capture listener must respect the dialog before React's bubbling handlers run. */
+it('keeps planning, nested prompts and local text editing isolated from manuscript commands', () => {
+  const save = vi.fn();
+  const saveAll = vi.fn();
+  const quit = vi.fn();
+  const { container } = renderShortcutWorkspace({
+    onSaveDocument: save,
+    onSaveAllDocuments: saveAll,
+    onQuit: quit,
+  });
+  const modal = document.createElement('dialog');
+  modal.open = true;
+  modal.className = 'planning-shell';
+  modal.innerHTML = '<input aria-label="Thread title"><button>Close plan</button>';
+  document.body.append(modal);
+  try {
+    const input = modal.querySelector('input')!;
+    input.focus();
+    for (const key of ['s', 'k', ',', '.', '/', 'o', 'n', 'f', 'w', 'Enter', 'r']) {
+      expect(fireEvent.keyDown(input, { key, ctrlKey: true })).toBe(false);
+    }
+    expect(fireEvent.keyDown(input, { key: 'S', ctrlKey: true, shiftKey: true })).toBe(false);
+    for (const key of ['a', 'z', 'c', 'x', 'v']) {
+      expect(fireEvent.keyDown(input, { key, ctrlKey: true })).toBe(true);
+    }
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Settings' })).toBeNull();
+    expect(container.querySelector('.focus-mode')).toBeNull();
+    expect(save).not.toHaveBeenCalled();
+    expect(saveAll).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+    const nested = document.createElement('div');
+    nested.dataset.planFocus = '';
+    nested.innerHTML = '<button>Keep editing</button><button>Discard</button>';
+    modal.append(nested);
+    const [first, last] = nested.querySelectorAll('button');
+    last.focus();
+    expect(fireEvent.keyDown(last, { key: 'Tab' })).toBe(false);
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+    // A stale focus target behind a prompt cannot dispatch a manuscript save.
+    expect(
+      fireEvent.keyDown(screen.getByLabelText('Document title'), { key: 's', ctrlKey: true }),
+    ).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+  } finally {
+    modal.remove();
+  }
+});
+
+it('wraps palette focus, ignores composition and returns to the same editing control', () => {
+  const save = vi.fn();
+  renderShortcutWorkspace({ onSaveDocument: save });
+  const title = screen.getByLabelText('Document title');
+  title.focus();
+  fireEvent.keyDown(title, { key: 'k', ctrlKey: true, isComposing: true });
+  expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  fireEvent.keyDown(title, { key: 'k', ctrlKey: true });
+  const commands = screen.getByRole('combobox', { name: 'Search commands' });
+  expect(commands).toHaveFocus();
+  expect(fireEvent.keyDown(commands, { key: 'Tab', shiftKey: true })).toBe(false);
+  expect(commands).toHaveFocus();
+  fireEvent.change(commands, { target: { value: 'save document' } });
+  fireEvent.keyDown(commands, { key: 'Enter', isComposing: true });
+  fireEvent.keyDown(commands, { key: 'Escape', keyCode: 229 });
+  expect(commands).toHaveFocus();
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.keyDown(commands, { key: 'Escape' });
+  expect(title).toHaveFocus();
+});
+
+it('opens Home shortcuts by key and Help menu, keeps Settings local and explains the offline guide', () => {
+  const openProject = vi.fn();
+  renderApp(
+    <StoryWriterHome
+      recentProjects={[]}
+      onOpenProject={openProject}
+      onOpenRecentProject={vi.fn()}
+      onNewStory={vi.fn()}
+    />,
+  );
+  fireEvent.keyDown(window, { key: '/', ctrlKey: true });
+  expect(screen.getByText(/Shortcuts are read-only/)).toBeVisible();
+  const search = screen.getByRole('textbox', { name: 'Search settings' });
+  expect(search).toHaveFocus();
+  fireEvent.change(search, { target: { value: 'editor' } });
+  fireEvent.keyDown(search, { key: 'o', ctrlKey: true });
+  fireEvent.keyDown(search, { key: 'k', ctrlKey: true });
+  expect(openProject).not.toHaveBeenCalled();
+  expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  fireEvent.keyDown(search, { key: 'Escape' });
+  fireEvent.click(screen.getByText('Help', { exact: true }));
+  fireEvent.click(screen.getByText('Keyboard shortcuts', { exact: true }));
+  expect(screen.getByText(/Shortcuts are read-only/)).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Close settings' }));
+  fireEvent.click(screen.getByText('Help', { exact: true }));
+  fireEvent.click(screen.getByText('Getting started', { exact: true }));
+  const guide = screen.getByRole('dialog', { name: 'Getting started' });
+  expect(guide).toHaveTextContent(/backup/i);
+  expect(guide).toHaveTextContent(/planning/i);
+  expect(guide).toHaveTextContent(/review/i);
+  expect(guide).toHaveTextContent(/draft/i);
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Close guide' }), { key: 'Escape' });
+  expect(guide).not.toBeInTheDocument();
+});
+
+it('gives manual accessibility guidance without reporting an invented audit', () => {
+  renderShortcutWorkspace();
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+  const input = screen.getByRole('combobox', { name: 'Search commands' });
+  fireEvent.change(input, { target: { value: 'Accessibility Basics' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  const guide = screen.getByRole('dialog', { name: 'Accessibility basics' });
+  expect(guide).toHaveTextContent(/manual/i);
+  expect(guide).not.toHaveTextContent(/\d+ pass|\d+ warning|\d+ failure/i);
 });

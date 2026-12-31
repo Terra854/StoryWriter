@@ -22,6 +22,7 @@ interface PanelProps {
   focusItemId?: string | null;
   onView: (view: PanelProps['view']) => void;
   onOpenItem: (id: string, storyId?: string) => void;
+  onOpenPlan?: (target: import('../planning/navigation').PlanningTarget) => void;
   onMilestones: () => void;
   onOpen: (anchor: EvidenceAnchor) => Promise<boolean>;
   onOpenDocument: (storyId: string, id: string) => void;
@@ -89,6 +90,7 @@ export function EditorialPanel(props: PanelProps) {
                 selection={props.selection}
                 loadedDocuments={loadedDocuments}
                 focusItemId={props.focusItemId}
+                onOpenPlan={props.onOpenPlan}
                 onOpen={async (a) => {
                   await props.onOpen(a);
                 }}
@@ -96,7 +98,7 @@ export function EditorialPanel(props: PanelProps) {
               />
             )}
             {view === 'queue' && (
-              <ReviewQueue {...{ library, workspace, storyId, loadedDocuments, onOpenItem }} />
+              <ReviewQueue {...{ library, workspace, storyId, loadedDocuments, onOpenItem }} onOpenPlan={props.onOpenPlan} />
             )}
             {view === 'feedback' && <FeedbackPanel {...{ workspace, tab, library }} />}
             {view === 'readiness' && (

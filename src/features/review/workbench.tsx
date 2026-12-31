@@ -1,9 +1,11 @@
 /** Private author annotations, revision passes and tasks. No manuscript or AI commands are issued. */
 import { useEffect, useMemo, useState } from 'react';
 import { validateStoryEvidence } from '../search/project-search.api';
+import { PlanningSourceButton } from '../planning/source-button';
 import type { SearchLoadedDocument } from '../search/project-search.types';
 import type { EvidenceAnchor, EvidenceValidation } from '../search/story-memory.types';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
+import { usePrivateDraft } from '../workspace/private-drafts';
 import {
   isReviewClosed,
   newReviewItem,
@@ -24,6 +26,7 @@ export interface WorkbenchProps {
   loadedDocuments: SearchLoadedDocument[];
   library: ReviewLibrary;
   onOpen: (anchor: EvidenceAnchor) => void | Promise<unknown>;
+  onOpenPlan?: (target: import('../planning/navigation').PlanningTarget) => void;
   onClose?: () => void;
   focusItemId?: string | null;
 }
@@ -681,7 +684,10 @@ function Notebook(props: WorkbenchProps & { story: string; name: string; initial
   const [focus, setFocus] = useState(props.focusItemId);
   const [filters, setFilters] = useState(initialFilters);
   const [page, setPage] = useState(0);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft, clearSubmitted] = usePrivateDraft<Draft>(
+    JSON.stringify(['notebook', workspace.project_id, workspace.resolved_root, workspace.root_path, story]),
+    'Editorial notebook',
+  );
   const [deleting, setDeleting] = useState<ReviewItem | ReviewPass | null>(null);
   const [today, setToday] = useState(localDay);
   useEffect(() => {
@@ -836,9 +842,13 @@ function Notebook(props: WorkbenchProps & { story: string; name: string; initial
       {notice && !error && <p role="status">{notice}</p>}
       {!data ? null : draft ? (
         <EditForm
-          {...{ draft, setDraft, data, passes, library, target }}
+          {...{ draft, setDraft, data, passes, target }}
+          library={{
+            ...library,
+            save: (change) => library.saveDraft?.(change, clearSubmitted) ?? library.save(change),
+          }}
           onSaved={(page) => {
-            setDraft(null);
+            clearSubmitted();
             switchTab(page);
             setNotice('Saved to the private notebook.');
           }}
@@ -954,6 +964,7 @@ function Notebook(props: WorkbenchProps & { story: string; name: string; initial
                       </small>
                     )}
                     {item.body && <p className="review-copy">{item.body}</p>}
+                    <PlanningSourceButton workspace={props.workspace} item={item} onOpenPlan={props.onOpenPlan} />
                     {(item.reviewer || item.provenance || item.source_date) && (
                       <small>
                         {[item.reviewer, item.source_date, item.provenance]

@@ -18,5 +18,9 @@ test('homepage command palette exposes accessible keyboard search', async ({ pag
   await expect(page.getByRole('option', { name: /Accessibility Basics/i })).toBeVisible();
 
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('status').filter({ hasText: 'Accessibility basics:' })).toBeVisible();
+  const guide = page.getByRole('dialog', { name: 'Accessibility basics' });
+  await expect(guide).toContainText('manual checks');
+  await expect(guide).not.toContainText(/\d+ pass|\d+ warning|\d+ failure/i);
+  await page.keyboard.press('Escape');
+  await expect(guide).toHaveCount(0);
 });

@@ -1,7 +1,9 @@
 /** One project-owned dialog for author planning and reader-safe inspection. */
 import { type ComponentRef, useLayoutEffect, useRef, useState } from 'react';
 import { useReviewLibrary, newReviewItem } from '../review/library';
+import { useDraftSession, useSurfaceDraft } from '../workspace/private-drafts';
 import { usePlanning, readCard, unavailable } from './library';
+import { planOwner, rememberScene, resolveTarget, type PlanningTarget, type PlanningPosition } from './navigation';
 import { Studio } from './studio';
 import { Storyboard } from './board';
 import { PlanningInsights } from './insights';
@@ -22,6 +24,8 @@ interface Props extends Pick<
   'workspace' | 'tabs' | 'onPublish' | 'onOpenEntry' | 'onOpen'
 > {
   initialStory?: string;
+  initialTarget?: PlanningTarget | null;
+  onRemember?: (target: PlanningTarget) => void;
   onClose: () => void;
   onJump: (card: Card, body: string, start: number, end: number) => Promise<void>;
 }
@@ -44,6 +48,8 @@ export function PlanningWorkspace({
   workspace,
   tabs,
   initialStory,
+  initialTarget,
+  onRemember,
   onClose,
   onOpen,
   onOpenEntry,
@@ -51,23 +57,34 @@ export function PlanningWorkspace({
   onPublish,
 }: Props) {
   const dialog = useRef<ComponentRef<'dialog'>>(null);
+  const currentTabs = useRef(tabs);
+  useLayoutEffect(() => { currentTabs.current = tabs; }, [tabs]);
+  const [saveHint, setSaveHint] = useState(false);
+  // A hint may choose only a story still belonging to this opened project. The
+  // track, beat and exact scene are checked after loading the new saved snapshot.
+  const [target, setTarget] = useState(initialTarget);
+  const owned = target?.owner === planOwner(workspace) &&
+    workspace.stories.some(s => s.id === target.storyId && s.project_id === workspace.project_id);
   const [storyId, setStory] = useState(
     () =>
-      workspace.stories.find((s) => s.id === initialStory)?.id ?? workspace.stories[0]?.id ?? '',
+      (owned ? target.storyId : workspace.stories.find((s) => s.id === initialStory)?.id) ?? workspace.stories[0]?.id ?? '',
   );
-  const [section, setSection] = useState<Section>('studio'),
+  const [section, setSection] = useState<Section>(owned ? target.section : 'studio'),
     [focus, setFocus] = useState<string>();
   const [editing, setEditing] = useState(false),
     [discard, setDiscard] = useState<(() => void) | null>(null);
   const [reader, setReader] = useState(false),
     [release, setRelease] = useState<Release | null>(null);
   const [task, setTask] = useState<ReturnType<typeof planningTask> | null>(null);
+  const [publishing, setPublishing] = useState(false);
+  const session = useDraftSession();
+  const markDraft = useSurfaceDraft(editing || !!task, task ? 'Planning task' : 'Narrative planning');
   const [notice, setNotice] = useState(''),
     [jumping, setJumping] = useState(false);
   const library = usePlanning(workspace, storyId);
   const review = useReviewLibrary(workspace, !!task);
   const { busy, view, error, refresh, save } = library;
-  const locked = busy || jumping || review.busy;
+  const locked = busy || jumping || review.busy || publishing;
   const [revision, reload] = useState(0);
   const top = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -80,7 +97,7 @@ export function PlanningWorkspace({
     if (top.current) top.current.scrollTop = 0;
     if (overlay)
       top.current?.querySelector<HTMLElement>('[data-plan-focus] button:not([disabled])')?.focus();
-  }, [section, storyId, overlay]);
+  }, [section, storyId, overlay, discard]);
   const leave = (fn: () => void) => {
     if (locked) return;
     if (editing) {
@@ -90,6 +107,7 @@ export function PlanningWorkspace({
     fn();
   };
   const go = (next: Section, id?: string, story = storyId) => {
+    setTarget(null);
     setSection(next);
     setStory(story);
     setFocus(id);
@@ -105,28 +123,29 @@ export function PlanningWorkspace({
       setDiscard(null);
       return;
     }
-    if (task && !review.busy) {
-      setTask(null);
+    if (task) {
+      if (!review.busy) setDiscard(() => () => setTask(null));
       return;
     }
     if (!view && !task) onClose();
     else leave(onClose);
   };
-  const openScene = async (card: Card) => {
+  const openScene = async (card: Card, position?: PlanningPosition) => {
     setJumping(true);
     setNotice('');
     try {
-      const tab = tabs.find(
-        (t) =>
-          t.kind === 'manuscript' &&
-          t.storyId === card.story_id &&
-          t.documentId === card.chapter_id,
-      );
-      if (tab && (tab.dirty || tab.saving || tab.pendingClose || tab.diskVersion !== card.version))
+      // Recheck after the async read. A newly restored draft cannot inherit a
+      // prior click, even if another planning dialog has since replaced this one.
+      const blocked = () => currentTabs.current.some(t =>
+        t.kind === 'manuscript' && t.storyId === card.story_id && t.documentId === card.chapter_id &&
+        (t.dirty || t.saving || t.pendingClose || t.content !== t.savedContent || t.diskVersion !== card.version));
+      if (blocked())
         throw Error('Save or refresh this chapter before opening its scene.');
       const { body, start, end } = await readCard(workspace, card);
-      if (!document.querySelector('dialog.planning-shell[open]')) return;
+      if (!dialog.current?.isConnected) return;
+      if (blocked()) throw Error('The chapter changed. Save or refresh before opening its scene.');
       await onJump(card, body, start, end);
+      if (section !== 'series') onRemember?.(rememberScene(workspace, section, storyId, card, position));
       onClose();
     } catch (reason) {
       setNotice(String(reason));
@@ -134,6 +153,7 @@ export function PlanningWorkspace({
       setJumping(false);
     }
   };
+  const restored = view && target ? resolveTarget(target, workspace, view, tabs) : null;
   const content =
     view && storyId
       ? ({
@@ -145,11 +165,30 @@ export function PlanningWorkspace({
           busy: locked,
           boards: view.boards,
           board: view.boards[storyId] ?? unavailable,
-          focusId: focus,
-          save,
+          focusId: restored?.target.trackId ?? focus,
+          position: restored?.target,
+          focusCard: restored?.card,
+          save: async data => {
+            const finish = session.beginWrite();
+            try {
+              const ok = await save(data);
+              if (ok && target?.version) setTarget({ ...target, version: undefined });
+              return ok;
+            } finally {
+              finish();
+            }
+          },
           refresh,
-          onPublish,
-          onOpenScene: (card) => leave(() => void openScene(card)),
+          onPublish: async (request, token) => {
+            const finish = session.beginWrite();
+            setPublishing(true);
+            try {
+              await onPublish(request, token);
+            } finally {
+              finish();
+              setPublishing(false);
+            }
+          },
           onOpenEntry: (entryId, factId) =>
             leave(() => {
               onClose();
@@ -170,7 +209,7 @@ export function PlanningWorkspace({
           onAdvice: (text, recheck) => setRelease({ text, recheck }),
           onReaderMode: setReader,
           onEditing: setEditing,
-        } satisfies PlanningProps)
+        } satisfies Omit<PlanningProps, 'onOpenScene'>)
       : null;
   const Component = {
     studio: Studio,
@@ -182,9 +221,20 @@ export function PlanningWorkspace({
   return (
     <dialog
       className="modal planning-shell"
+      onInputCapture={markDraft}
+      onClickCapture={markDraft}
       ref={dialog}
       aria-labelledby="planning-title"
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        // A plan contains independent forms. Saving the manuscript or guessing which
+        // form to submit would bypass the author's explicit review.
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !e.altKey) {
+          e.preventDefault();
+          setSaveHint(true);
+        } else if (saveHint) setSaveHint(false);
+      }}
       onCancel={(e) => {
         e.preventDefault();
         close();
@@ -227,11 +277,17 @@ export function PlanningWorkspace({
           className="modal-x"
           aria-label="Close planning"
           onClick={close}
-          disabled={!!view && locked && !release && !task}
+          disabled={!!view && locked && !release}
         >
           ×
         </button>
       </header>
+      {saveHint && (
+        <div className="planning-head" role="status">
+          Manuscript shortcuts are paused while planning is open.
+          {!reader && !overlay && ' Use the Save button in the form you are editing.'}
+        </div>
+      )}
       {!reader && !overlay && (
         <nav aria-label="Planning tools" className="planning-nav">
           {(Object.keys(sections) as Section[]).map((key) => (
@@ -251,7 +307,7 @@ export function PlanningWorkspace({
       <div className="planning-body" ref={top}>
         {discard && (
           <div data-plan-focus="" role="alert">
-            <h3>Discard unsaved planning changes?</h3>
+            <h3>{task ? 'Discard unsaved revision task?' : 'Discard unsaved planning changes?'}</h3>
             <button className="btn-ghost" onClick={() => setDiscard(null)}>
               Keep editing
             </button>
@@ -259,8 +315,10 @@ export function PlanningWorkspace({
               className="btn-primary"
               onClick={() => {
                 setDiscard(null);
-                setEditing(false);
-                reload((n) => n + 1);
+                if (!task) {
+                  setEditing(false);
+                  reload((n) => n + 1);
+                }
                 discard();
               }}
             >
@@ -278,7 +336,7 @@ export function PlanningWorkspace({
             />
           </div>
         )}
-        {task && (
+        {task && !discard && (
           <section data-plan-focus="" className="planning-task">
             <h3>New revision task</h3>
             <p>
@@ -290,6 +348,7 @@ export function PlanningWorkspace({
               <input
                 maxLength={200}
                 value={task.title}
+                disabled={review.busy}
                 onChange={(e) => setTask({ ...task, title: e.target.value })}
               />
             </label>
@@ -298,11 +357,12 @@ export function PlanningWorkspace({
               <textarea
                 maxLength={16000}
                 value={task.body}
+                disabled={review.busy}
                 onChange={(e) => setTask({ ...task, body: e.target.value })}
               />
             </label>
             {review.error && <p role="alert">{review.error}</p>}
-            <button className="btn-ghost" disabled={review.busy} onClick={() => setTask(null)}>
+            <button className="btn-ghost" disabled={review.busy} onClick={close}>
               Cancel task
             </button>
             <button
@@ -322,9 +382,18 @@ export function PlanningWorkspace({
         <div hidden={overlay}>
           {!reader && error && <p role="alert">{error}</p>}
           {!reader && notice && <p role="status">{notice}</p>}
+          {!reader && target && view && !restored && (
+            <p role="alert">The original plan or scene changed or is unavailable. Check the saved plan before continuing.</p>
+          )}
           {busy && !reader && <p role="status">Updating planning…</p>}
           {!storyId && <p>Create a story before planning.</p>}
-          {content && <Component key={JSON.stringify([storyId, revision])} {...content} />}
+          {content && (
+            <Component
+              key={JSON.stringify([storyId, revision, focus])}
+              {...content}
+              onOpenScene={(card, position) => leave(() => void openScene(card, position))}
+            />
+          )}
         </div>
       </div>
     </dialog>

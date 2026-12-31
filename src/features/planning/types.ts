@@ -97,9 +97,12 @@ export interface PlanningProps {
   board: BoardData;
   boards: Record<string, BoardData>;
   focusId?: string;
+  /** Only the workspace may supply a checked, session-local return position. */
+  position?: import('./navigation').PlanningPosition;
+  focusCard?: Card;
   save: (data: PlanData) => Promise<boolean>;
   refresh: () => void;
-  onOpenScene: (card: Card) => void;
+  onOpenScene: (card: Card, position?: import('./navigation').PlanningPosition) => void;
   onOpenEntry: (entryId: string, factId?: string) => void;
   onOpenPlan: (id: string) => void;
   onTask: (track: Track, beat?: Beat) => void;

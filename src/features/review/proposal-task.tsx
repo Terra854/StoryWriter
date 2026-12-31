@@ -4,6 +4,7 @@ import type { SelectionAiSuggestion } from '../ai/selection-ai-actions.types';
 import type { OpenDocumentTab } from '../editor/multiple-document-tabs.types';
 import { newReviewItem, type ReviewLibrary } from './library';
 import { reviewTarget } from './review-target';
+import { useDraftSession, useSurfaceDraft } from '../workspace/private-drafts';
 
 /** A retry must address the same proposal without making its model text an identifier. */
 async function proposalKey(parts: unknown[]) {
@@ -32,6 +33,8 @@ export function ProposalTask({
   const ref = useRef<ComponentRef<'dialog'>>(null);
   const [index, setIndex] = useState(0);
   const [note, setNote] = useState('');
+  const markDraft = useSurfaceDraft(!!note, 'Suggestion review task');
+  const session = useDraftSession();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const h = suggestion.hunks[index];
@@ -51,6 +54,7 @@ export function ProposalTask({
   async function save() {
     if (!tab.storyId || !tab.documentId || changed || busy || !library.data) return;
     setBusy(true);
+    const finish = session.beginWrite();
     try {
       const key = await proposalKey([
         tab.storyId,
@@ -77,6 +81,7 @@ export function ProposalTask({
     } catch {
       setError('Could not prepare the review task. Try again.');
     } finally {
+      finish();
       setBusy(false);
     }
   }
@@ -85,6 +90,7 @@ export function ProposalTask({
       className="modal ai-operation-review editorial-proposal"
       ref={ref}
       aria-label="Save suggestion as task"
+      onInputCapture={markDraft}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onClose();

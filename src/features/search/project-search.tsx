@@ -31,7 +31,20 @@ import type {
 /**
  * Describes the Project Search Panel Props shape used by the Project search workflow.
  */
+export interface SearchMemory {
+  query?: string;
+  filters?: ProjectSearchFilters;
+  semantic?: boolean;
+  page?: number;
+  temporal?: ScenePolicy;
+  strictScene?: boolean;
+}
+
+/** The shell owns one ephemeral snapshot for its current project session only. */
 interface ProjectSearchPanelProps {
+  memory?: SearchMemory;
+  focusRequest?: number;
+  onReturn?: () => void;
   scene?: SceneSuggestion;
   projectPath: string;
   loadedDocuments: SearchLoadedDocument[];
@@ -61,6 +74,9 @@ export function ProjectSearchPanel(props: ProjectSearchPanelProps) {
 
 /** Keep pending requests and filters isolated to one open project. */
 function ProjectSearchSession({
+  memory,
+  focusRequest,
+  onReturn,
   projectPath,
   loadedDocuments,
   onOpenResult,
@@ -69,18 +85,31 @@ function ProjectSearchSession({
   viewpoints,
   scene,
 }: ProjectSearchPanelProps) {
-  const [semantic, setSemantic] = React.useState(false);
-  const [page, setPage] = React.useState(1);
+  const input = React.useRef<globalThis.HTMLInputElement>(null);
+  React.useLayoutEffect(() => {
+    if (focusRequest) {
+      input.current?.focus();
+      input.current?.select();
+    }
+  }, [focusRequest]);
+  const [semantic, setSemantic] = React.useState(memory?.semantic ?? false);
+  const [page, setPage] = React.useState(memory?.page ?? 1);
   const [refresh, setRefresh] = React.useState(0);
-  const [temporal, setTemporal] = React.useState<ScenePolicy>({ mode: 'research' });
-  const [strictScene, setStrictScene] = React.useState(true);
+  const [temporal, setTemporal] = React.useState<ScenePolicy>(
+    memory?.temporal ?? { mode: 'research' },
+  );
+  const [strictScene, setStrictScene] = React.useState(memory?.strictScene ?? true);
   const [pendingPolicy, setPendingPolicy] = React.useState<ScenePolicy | null>(null);
   const pageSize = 20;
   const [pausedRequest, setPausedRequest] = React.useState<symbol | null>(null);
-  const [query, setQuery] = React.useState('');
-  const [filters, setFilters] = React.useState<ProjectSearchFilters>(() =>
-    emptyProjectSearchFilters(),
+  const [query, setQuery] = React.useState(memory?.query ?? '');
+  const [filters, setFilters] = React.useState<ProjectSearchFilters>(
+    () => memory?.filters ?? emptyProjectSearchFilters(),
   );
+  // Retain inputs only. Results and any permission to act must be verified again.
+  React.useLayoutEffect(() => {
+    if (memory) Object.assign(memory, { query, filters, semantic, page, temporal, strictScene });
+  }, [memory, query, filters, semantic, page, temporal, strictScene]);
   const [filterOptions, setFilterOptions] = React.useState<{
     stories: SearchFilterOption[];
     categories: SearchFilterOption[];
@@ -304,6 +333,13 @@ function ProjectSearchSession({
         <div className="search-bar">
           <Icon name="search" size={13} />
           <input
+            ref={input}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !event.nativeEvent.isComposing && onReturn) {
+                event.preventDefault();
+                onReturn();
+              }
+            }}
             aria-label="Search project"
             value={query}
             onChange={(event) => updateQuery(event.target.value)}

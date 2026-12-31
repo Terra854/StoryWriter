@@ -1,5 +1,6 @@
 /** Keyboard journey through real workspace panels with a synthetic, offline Tauri command bridge. */
 import { expect, test, type Page } from '@playwright/test';
+import { measureEditorScheduling } from './editor-scheduling';
 
 /** Only mock the desktop boundary. Use the actual tab manager, editor and asynchronous components. */
 async function memoryWorkspace(
@@ -724,6 +725,24 @@ test('bulk text input replaces the selection in one undoable transaction', async
   await editor.press('Control+z');
   await expect(editor).toContainText('winter ferry');
 });
+
+// Reuse the exact same synthetic document and catalog, even in the CodeMirror-only control.
+if (process.env.STORYWRITER_EDITOR_SCHEDULING) {
+  for (const mode of ['minimal', 'standard', 'editorial'] as const) {
+    test('editor scheduling ' + mode, async ({ page }, info) => {
+      test.skip(!info.config.metadata.editorBenchmark, 'Use the performance configuration');
+      await memoryWorkspace(page, {
+        blocks: 2000,
+        mark: '’',
+        entries: 500,
+        crlf: true,
+        dense: true,
+        variant: mode === 'editorial' ? 'editorial' : undefined,
+      });
+      await measureEditorScheduling(page, mode, info);
+    });
+  }
+}
 
 /** Keep machine timing out of the smoke suite. Duplicate the audit's frame proxy with
  * independent pages and a verified edit. The config repeats each case three times. */

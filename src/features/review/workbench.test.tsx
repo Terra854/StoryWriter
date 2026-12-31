@@ -136,6 +136,69 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+/** Sidebar visibility, activity changes and story switches all unmount the notebook. */
+it.each([
+  ['Tasks', 'New task', 'Title', 'Save task'],
+  ['Notes', 'New annotation', 'Title', 'Save annotation'],
+  ['Passes', 'New pass', 'Pass name', 'Save pass'],
+])('parks %s in the original story until confirmed save or cancellation', async (page, action, field, saveLabel) => {
+  const { DraftSession, DraftSessionContext } = await import('../workspace/private-drafts');
+  const session = new DraftSession();
+  const { props, ui, save } = setup();
+  const show = (storyId: string) =>
+    <DraftSessionContext value={session}><Workbench {...props} storyId={storyId} /></DraftSessionContext>;
+  ui.rerender(show('s'));
+  click(page);
+  click(action);
+  fill(field, 'Private draft');
+  ui.rerender(<div />);
+  ui.rerender(show('second'));
+  expect(screen.queryByDisplayValue('Private draft')).toBeNull();
+  ui.rerender(show('s'));
+  expect(screen.getByLabelText(field)).toHaveValue('Private draft');
+  save.mockResolvedValueOnce(false);
+  click(saveLabel);
+  await waitFor(() => expect(save).toHaveBeenCalledOnce());
+  ui.rerender(<div />);
+  ui.rerender(show('s'));
+  expect(screen.getByLabelText(field)).toHaveValue('Private draft');
+  click(saveLabel);
+  await screen.findByText('Saved to the private notebook.');
+  expect(session.labels()).toEqual([]);
+});
+
+/** A late receipt retires the exact submitted draft, without publishing a stale snapshot
+ * or clearing a newer edit made after reopening the panel. */
+it.each([false, true])('reconciles a late notebook save after remount, newer edit %s', async (edited) => {
+  const { DraftSession, DraftSessionContext } = await import('../workspace/private-drafts');
+  const session = new DraftSession();
+  let finish!: (response: ReviewData) => void;
+  api.mockResolvedValueOnce(data)
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+    .mockResolvedValueOnce(data);
+  const { props, ui } = setup();
+  function Panel() {
+    const library = useReviewLibrary(workspace);
+    return <Workbench {...props} library={library} />;
+  }
+  const panel = <DraftSessionContext value={session}><Panel /></DraftSessionContext>;
+  ui.rerender(panel);
+  fireEvent.click(await screen.findByText('Tasks'));
+  click('New task');
+  fill('Title', 'Submitted');
+  click('Save task');
+  expect(session.saving).toBe(true);
+  ui.rerender(<div />);
+  ui.rerender(panel);
+  expect(await screen.findByLabelText('Title')).toHaveValue('Submitted');
+  if (edited) fill('Title', 'Newer edit');
+  await act(async () => finish({ ...data, version: 'v2' }));
+  expect(session.saving).toBe(false);
+  if (edited) expect(screen.getByLabelText('Title')).toHaveValue('Newer edit');
+  else expect(screen.queryByLabelText('Title')).toBeNull();
+  expect(session.labels()).toHaveLength(edited ? 1 : 0);
+});
+
 it('creates an annotation follow-up without substituting a different editor selection or resolving its source', async () => {
   const { save } = setup([note], [], { selection: { ...selection, start: 4, end: 8 } });
   click('Create task');

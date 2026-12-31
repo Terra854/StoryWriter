@@ -346,3 +346,46 @@ fn stale_approval_does_not_recover_a_same_project_journal() -> Result<(), String
     assert!(!journal.exists());
     Ok(())
 }
+
+/// Undo after an intervening save restores words, but only reviewed repair may restore attribution.
+#[test]
+fn repair_requires_unique_original_prose_and_a_current_approval() -> Result<(), String> {
+    let original = "One\r\n\r\n---\r\n\r\nShe left by boat.";
+    let (_temp, r) = fixture(original);
+    plan(&r, 1);
+    let project = read_workspace(&r)?.project_id;
+    let id = read_story(&r, &project, STORY)?["chapters"][0]["records"][0]["id"].clone();
+    let repair = || request(&r, json!({"kind":"plan","repair":id}), &[FIRST]);
+    let save = |text: &str| -> Result<(), String> {
+        save_versioned_document(
+            &r,
+            STORY,
+            FIRST,
+            text,
+            None,
+            "manual",
+            "test",
+            Some(&Chapter::load(&r, STORY, FIRST)?.version()),
+        )?;
+        Ok(())
+    };
+    save(&format!("{original}compass"))?;
+    assert!(review(&r, &repair(), None).is_err());
+    save(original)?;
+    let old = repair();
+    let preview = review(&r, &old, None)?;
+    assert_eq!(preview["changes"][0]["records"][0]["index"], 1);
+    save(&format!("{original}\r\n\r\n---\r\n\r\nShe left by boat."))?;
+    assert!(review(&r, &old, preview["token"].as_str()).is_err());
+    assert!(review(&r, &repair(), None).is_err());
+    save(original)?;
+    apply(&r, &repair())?;
+    let result = read_story(&r, &project, STORY)?;
+    let rec = &result["chapters"][0]["records"][0];
+    assert_eq!(rec["id"], id);
+    assert_eq!(rec["index"], 1);
+    assert_eq!(rec["plan"]["year"], 1420);
+    assert_eq!(Chapter::load(&r, STORY, FIRST)?.body, original);
+    assert!(review(&r, &repair(), None).is_err());
+    Ok(())
+}

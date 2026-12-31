@@ -12,7 +12,8 @@ export default defineConfig({
   repeatEach: 3,
   timeout: 120_000,
   reporter: 'list',
-  grep: /editor benchmark/,
+  // The scheduling matrix records Chromium traces separately from normal timing runs.
+  grep: process.env.STORYWRITER_EDITOR_SCHEDULING ? /editor scheduling/ : /editor benchmark/,
   metadata: { editorBenchmark: true },
   use: { ...base.use, baseURL: url },
   webServer: {

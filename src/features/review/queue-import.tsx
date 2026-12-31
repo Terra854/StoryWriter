@@ -1,5 +1,6 @@
 /** A local preview separates a source observation from the author's decision to keep a task. */
 import { useLayoutEffect, useRef, useState } from 'react';
+import { usePrivateDraft } from '../workspace/private-drafts';
 import { newReviewItem } from './library';
 import { existingTask, queueTarget } from './queue-source';
 import type { QueueCandidate, ReviewImports } from './queue-types';
@@ -53,15 +54,19 @@ export function QueueImport({
     candidate.dependencies,
     candidate.provenance,
   ]);
-  return <TaskPreview key={identity} review={review} candidate={candidate} />;
+  return <TaskPreview key={identity} identity={identity} review={review} candidate={candidate} />;
 }
 
 /** Recheck the source and the notebook immediately before handing off to guarded storage. */
-function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: QueueCandidate }) {
+function TaskPreview({ review, candidate, identity }: {
+  review: ReviewImports;
+  candidate: QueueCandidate;
+  identity: string;
+}) {
   const { library } = review;
-  const [open, setOpen] = useState(false);
-  const [title, setTitle] = useState(Array.from(candidate.title).slice(0, 200).join(''));
-  const [body, setBody] = useState(candidate.body);
+  const [draft, setDraft, clearSubmitted] = usePrivateDraft<{ title: string; body: string }>(
+    'queue:' + identity, 'Review queue task',
+  );
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState('');
   const [created, setCreated] = useState(false);
@@ -75,14 +80,17 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
   const { anchor, evidence, dependencies } = candidate;
   const busy = checking || library.busy;
   if (created) return <p role="status">Review task created.</p>;
-  if (!open)
+  if (!draft)
     return (
       <div className="queue-import">
         <button
           className="chip"
           type="button"
           disabled={!library.data || busy}
-          onClick={() => setOpen(true)}
+          onClick={() => setDraft({
+            title: Array.from(candidate.title).slice(0, 200).join(''),
+            body: candidate.body,
+          })}
         >
           Add to review queue
         </button>
@@ -93,6 +101,7 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
         )}
       </div>
     );
+  const { title, body } = draft;
   const overLimit =
     evidence.length > 32 ||
     dependencies.length > 128 ||
@@ -118,8 +127,8 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
         );
         return;
       }
-      const saved = await library.save({
-        action: 'save_item',
+      const change = {
+        action: 'save_item' as const,
         target,
         item: {
           ...newReviewItem(target.story_id, 'task'),
@@ -134,9 +143,12 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
           evidence,
           dependencies,
         },
-      });
-      if (saved) setCreated(true);
-      else setError('The task was not saved. Refresh the notebook and review again.');
+      };
+      const saved = await (library.saveDraft?.(change, clearSubmitted) ?? library.save(change));
+      if (saved) {
+        clearSubmitted();
+        setCreated(true);
+      } else setError('The task was not saved. Refresh the notebook and review again.');
     } catch {
       setError('The source could not be verified. Refresh the review and try again.');
     } finally {
@@ -164,7 +176,7 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
           maxLength={200}
           value={title}
           disabled={busy}
-          onChange={(e) => setTitle(e.target.value)}
+          onChange={(e) => setDraft({ title: e.target.value, body })}
         />
       </label>
       <label>
@@ -174,7 +186,7 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
           maxLength={16000}
           value={body}
           disabled={busy}
-          onChange={(e) => setBody(e.target.value)}
+          onChange={(e) => setDraft({ title, body: e.target.value })}
         />
       </label>
       {overLimit && (
@@ -199,7 +211,7 @@ function TaskPreview({ review, candidate }: { review: ReviewImports; candidate: 
           disabled={busy}
           onClick={() => {
             setError('');
-            setOpen(false);
+            setDraft(null);
           }}
         >
           Cancel task

@@ -46,6 +46,8 @@ function SavedBoard({
   onPublish,
   onOpenScene,
   onEditing,
+  focusCard: returnCard,
+  position,
 }: PlanningProps) {
   const [editor, setEditor] = useState<Editor | null>(null);
   const [approval, setApproval] = useState<Approval | null>(null);
@@ -53,7 +55,6 @@ function SavedBoard({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [page, setPage] = useState([0, 0]);
   const section = useRef<HTMLElement>(null);
   const alive = useRef(true);
   const activeBoard = useRef(board);
@@ -70,6 +71,21 @@ function SavedBoard({
     () => sequences(board.cards, events),
     [board.cards, events],
   );
+  // A return card is a member of this exact checked snapshot. Derive pages in
+  // both orders afresh instead of trusting an old ordinal after a story change.
+  const [page, setPage] = useState(() =>
+    [reading, world].map((rows) =>
+      Math.max(0, Math.floor(rows.findIndex((row) => row.card === returnCard) / PAGE)),
+    ),
+  );
+  const destination = useRef<HTMLButtonElement>(null);
+  const pendingReturn = useRef(!!returnCard);
+  useLayoutEffect(() => {
+    if (!disabled && pendingReturn.current && destination.current) {
+      destination.current.focus();
+      pendingReturn.current = false;
+    }
+  }, [disabled]);
   const chapters = useMemo(() => new Map(board.chapters.map((c) => [c.id, c])), [board.chapters]);
   const blocked = useMemo(() => {
     const ids = new Set<string>();
@@ -95,7 +111,7 @@ function SavedBoard({
   }, [tabs, storyId, chapters, board.cards]);
   const locked = disabled || !!board.omissions.length || !workspace.resolved_root;
   const editing = !!editor || !!approval || pending;
-  useEffect(() => {
+  useLayoutEffect(() => {
     onEditing?.(editing);
     return () => onEditing?.(false);
   }, [editing, onEditing]);
@@ -153,8 +169,9 @@ function SavedBoard({
       if (!alive.current) return;
       if (activeBoard.current !== board)
         throw Error('The board changed. Review the refreshed scene.');
-      const label =
-        action.kind === 'move'
+      const label = action.repair
+        ? 'Reconnect original scene'
+        : action.kind === 'move'
           ? 'Move scene'
           : action.kind === 'undo'
             ? 'Undo scene change'
@@ -188,9 +205,11 @@ function SavedBoard({
       if (!alive.current) return;
       const action = request.action;
       const updated = result.changes[result.changes.length - 1]?.records.find((r) =>
-        action.unwritten
-          ? r.index === null && !result.changes[0].previous?.some((p) => p.id === r.id)
-          : r.index === (action.kind === 'move' ? action.to : action.index),
+        action.repair
+          ? r.id === action.repair
+          : action.unwritten
+            ? r.index === null && !result.changes[0].previous?.some((p) => p.id === r.id)
+            : r.index === (action.kind === 'move' ? action.to : action.index),
       );
       focusCard.current = updated ? { id: updated.id, previous: board } : null;
       setEditor(null);
@@ -311,6 +330,17 @@ function SavedBoard({
                             ? 'Ambiguous · review in outline'
                             : 'Detached · review in outline'}
                     </span>
+                    {!axis && card.state === 'detached' && card.scene_id && (
+                      <button
+                        className="btn-ghost"
+                        disabled={locked || blocked.has(card.chapter_id)}
+                        onClick={() =>
+                          void preview([card.chapter_id], { kind: 'plan', repair: card.scene_id })
+                        }
+                      >
+                        Review original match
+                      </button>
+                    )}
                     {written && <span>{caption}</span>}
                     {written && (
                       <div className="board-buttons">
@@ -327,7 +357,12 @@ function SavedBoard({
                         <button
                           className="btn-ghost"
                           disabled={disabled || blocked.has(card.chapter_id)}
-                          onClick={() => onOpenScene(card)}
+                          ref={
+                            card === returnCard && axis === (position?.axis ?? 0)
+                              ? destination
+                              : undefined
+                          }
+                          onClick={() => onOpenScene(card, { axis: axis ? 1 : 0 })}
                         >
                           Open scene
                         </button>
@@ -400,6 +435,12 @@ function SavedBoard({
           <p>
             Check the affected chapters and plans. Recheck any facts that quote a moved passage.
           </p>
+          {!!approval.request.action.repair && (
+            <p>
+              This restores the previous scene ID, plan and linked references to the unique matching
+              passage. The chapter text will stay unchanged.
+            </p>
+          )}
           <Review preview={approval.preview} workspace={workspace} />
           <div className="board-buttons">
             <button

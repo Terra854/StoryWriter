@@ -1,5 +1,6 @@
 /** Inspect one reader file locally and add only checked comments to the current chapter’s notebook. */
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { usePrivateDraft } from '../workspace/private-drafts';
 import { open } from '@tauri-apps/plugin-dialog';
 import { invokeCommand } from '../../shared/api/tauriClient';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
@@ -23,7 +24,7 @@ const locationText: Record<FeedbackRow['location'], string> = {
   chapter: 'Chapter note',
 };
 
-/** Reset the pending choices on navigation, dirty edits, recovery or a different saved version. */
+/** A reviewer can return to a chapter after navigating. Rebinding the chapter invalidates consent. */
 export function FeedbackPanel({ workspace, tab, library }: Props) {
   if (!tab || tab.kind !== 'manuscript' || !tab.storyId || !tab.documentId)
     return <p>Open the chapter you want to review.</p>;
@@ -47,28 +48,45 @@ export function FeedbackPanel({ workspace, tab, library }: Props) {
       library={library}
       title={tab.title}
       target={target}
+      scope={JSON.stringify([tab.undoLifetime, tab.generation, tab.diskVersion])}
     />
   );
 }
 
-/** The source path remains in the transient command only. The native preview returns a basename. */
+/** Keep the import token and selected rows in memory only, bound to their exact open chapter. */
+interface IntakeDraft {
+  reviewer: string;
+  path: string;
+  result?: { source: FeedbackSource; version: string; preview: FeedbackPreview; scope: string };
+  selected?: string[];
+}
+
+/** The source path is local to this project session and never persisted with feedback. */
 function FeedbackIntake({
   workspace,
   library,
   target,
   title,
+  scope,
 }: Pick<Props, 'workspace' | 'library'> & {
   target: Pick<FeedbackSource, 'story_id' | 'document_id' | 'disk_version'>;
   title: string;
+  scope: string;
 }) {
-  const [reviewer, setReviewer] = useState('');
-  const [path, setPath] = useState('');
-  const [result, setResult] = useState<{
-    source: FeedbackSource;
-    version: string;
-    preview: FeedbackPreview;
-  } | null>(null);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [draft, setDraft, clearSubmitted] = usePrivateDraft<IntakeDraft>(
+    JSON.stringify(['feedback', workspace.project_id, workspace.resolved_root, workspace.root_path,
+      target.story_id, target.document_id]),
+    'Reader feedback',
+  );
+  const reviewer = draft?.reviewer ?? '';
+  const path = draft?.path ?? '';
+  const result = draft?.result?.scope === scope ? draft.result : null;
+  const selected = result ? draft?.selected ?? [] : [];
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -78,10 +96,8 @@ function FeedbackIntake({
     library.data?.items.filter((item) => item.origin === 'feedback').map((item) => item.origin_key),
   );
 
-  /** Drop consent when replacing the file or changing a fallback reviewer. */
+  /** A fresh source or reviewer requires a fresh preview before importing. */
   function reset() {
-    setResult(null);
-    setSelected([]);
     setError('');
     setMessage('');
   }
@@ -99,9 +115,9 @@ function FeedbackIntake({
             filters: [{ name: 'Reader feedback', extensions: ['docx', 'txt', 'json'] }],
           })
         : path;
-      if (!chosen || typeof chosen !== 'string') return;
+      if (!mounted.current || !chosen || typeof chosen !== 'string') return;
       reset();
-      setPath(chosen);
+      setDraft({ reviewer, path: chosen });
       const source = { ...target, path: chosen, reviewer: reviewer.trim() };
       const preview = await invokeCommand<FeedbackPreview>('preview_editorial_feedback', {
         request: {
@@ -111,7 +127,8 @@ function FeedbackIntake({
           source,
         },
       });
-      setResult({ preview, source, version: library.data.version });
+      if (mounted.current)
+        setDraft({ reviewer, path: chosen, result: { preview, source, version: library.data.version, scope } });
     } catch (reason) {
       setError(String(reason));
     } finally {
@@ -124,12 +141,12 @@ function FeedbackIntake({
     if (!result || !selected.length || changed || blocked) return;
     setBusy(true);
     try {
-      if (
-        await library.save({
-          action: 'import_feedback',
-          import: { source: result.source, token: result.preview.token, ids: selected },
-        })
-      ) {
+      const change = {
+        action: 'import_feedback' as const,
+        import: { source: result.source, token: result.preview.token, ids: selected },
+      };
+      if (await (library.saveDraft?.(change, clearSubmitted) ?? library.save(change))) {
+        clearSubmitted();
         reset();
         setMessage(
           `Added ${selected.length} ${selected.length === 1 ? 'note' : 'notes'} to the notebook. The chapter is unchanged.`,
@@ -183,11 +200,18 @@ function FeedbackIntake({
           disabled={blocked}
           onChange={(e) => {
             reset();
-            setReviewer(e.target.value);
+            const value = e.target.value;
+            setDraft(value || path ? { reviewer: value, path } : null);
           }}
         />
       </label>
       <div className="feedback-actions">
+        {draft && !result && (
+          <button type="button" className="btn" disabled={blocked} onClick={() => {
+            reset();
+            setDraft(null);
+          }}>Discard feedback draft</button>
+        )}
         <button type="button" className="btn" disabled={blocked} onClick={() => void review(true)}>
           Choose feedback file
         </button>
@@ -229,9 +253,8 @@ function FeedbackIntake({
                     checked={checked}
                     aria-label={`Add note ${index + 1} from ${row.reviewer}`}
                     onChange={() =>
-                      setSelected((current) =>
-                        checked ? current.filter((id) => id !== row.id) : [...current, row.id],
-                      )
+                      setDraft({ reviewer, path, result, selected:
+                        checked ? selected.filter((id) => id !== row.id) : [...selected, row.id] })
                     }
                   />
                   <b>{row.reviewer}</b>
@@ -264,7 +287,7 @@ function FeedbackIntake({
               disabled={busy}
               onClick={() => {
                 reset();
-                setPath('');
+                setDraft(reviewer ? { reviewer, path: '' } : null);
               }}
             >
               Discard preview

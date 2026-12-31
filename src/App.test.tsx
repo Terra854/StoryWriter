@@ -6,6 +6,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest';
 
 import App from './App';
+import { usePrivateDraft, useDraftSession } from './features/workspace/private-drafts';
 import { useStartFromHomeStore } from './features/home/start-from-home.store';
 import { useAppStore } from './store';
 
@@ -123,6 +124,16 @@ vi.mock('./features/ai/model-connection-profiles.api', () => ({
   setActiveModelProfile: (...args: unknown[]) => mocks.setActiveModelProfile(...args),
 }));
 
+/** Drive the same session registry used by planning and editorial without loading a full editor. */
+function PrivateFormProbe() {
+  const [text, setText] = usePrivateDraft<string>('test', 'Editorial task');
+  const session = useDraftSession();
+  return <>
+    <input aria-label="Private task" value={text ?? ''} onChange={(e) => setText(e.target.value || null)} />
+    <button onClick={() => session.beginWrite()}>Start private save</button>
+  </>;
+}
+
 vi.mock('./app/StoryWriterUI', () => ({
   StoryWriterWorkspace: (props: {
     documentContent: string;
@@ -151,6 +162,7 @@ vi.mock('./app/StoryWriterUI', () => ({
   }) => (
     <section>
       <h1>Workspace</h1>
+      <PrivateFormProbe />
       {props.recoveryStatus}
       <button
         type="button"
@@ -878,6 +890,49 @@ async function editTwoChapters() {
   fireEvent.click(screen.getByText('Dirty current'));
 }
 
+/** Neither a native request nor a menu action may bypass a clean manuscript's private draft. */
+it('keeps private work on native close cancellation and blocks an in-flight write', async () => {
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  const task = await screen.findByLabelText('Private task');
+  fireEvent.change(task, { target: { value: 'Private revision' } });
+  await waitFor(() => expect(mocks.onCloseRequested).toHaveBeenCalled());
+  const preventDefault = vi.fn();
+  const requests = mocks.onCloseRequested.mock.calls;
+  act(() => { requests[requests.length - 1][0]({ preventDefault }); });
+  expect(preventDefault).toHaveBeenCalledOnce();
+  expect(screen.getByRole('dialog', { name: 'Discard unsaved private drafts?' })).toBeVisible();
+  fireEvent.click(screen.getByText('Keep editing'));
+  expect(task).toHaveValue('Private revision');
+  fireEvent.click(screen.getByText('Start private save'));
+  fireEvent.click(screen.getByText('Quit'));
+  expect(screen.getByRole('dialog', { name: 'A private save is in progress' })).toBeVisible();
+  expect(screen.queryByText('Discard drafts')).toBeNull();
+  expect(mocks.destroyWindow).not.toHaveBeenCalled();
+});
+
+/** Discard is only a decision until every other close step has also succeeded. */
+it('keeps private work when the manuscript close is cancelled or a replacement fails', async () => {
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  const task = await screen.findByLabelText('Private task');
+  fireEvent.change(task, { target: { value: 'Keep this draft' } });
+  fireEvent.click(screen.getByText('Dirty current'));
+  fireEvent.click(screen.getByText('Quit'));
+  fireEvent.click(screen.getByText('Discard drafts'));
+  expect(screen.getByRole('dialog', { name: 'Quit StoryWriter?' }).tagName).toBe('DIALOG');
+  fireEvent.click(screen.getByText('Cancel'));
+  expect(task).toHaveValue('Keep this draft');
+  mocks.openExistingProject.mockRejectedValueOnce(new Error('replacement failed'));
+  fireEvent.click(screen.getByText('Open recent'));
+  fireEvent.click(await screen.findByText('Discard drafts'));
+  fireEvent.click(screen.getByText('Discard changes'));
+  await screen.findByText(/replacement failed/);
+  expect(task).toHaveValue('Keep this draft');
+  expect(screen.getByText('Dirty tabs: 1')).toBeInTheDocument();
+  expect(mocks.destroyWindow).not.toHaveBeenCalled();
+});
+
 it.each(['Open recent', 'Reopen', 'Open folder'])(
   'keeps both drafts, selection and recovery on cancellation of %s',
   async (action) => {
@@ -907,6 +962,29 @@ it('stages the replacement before clearing discarded drafts and keeps them on lo
   expect(screen.getByText('Draft: Chapter two changed')).toBeInTheDocument();
   expect(screen.getByText('Dirty tabs: 2')).toBeInTheDocument();
   expect(mocks.recoverEditorDraft.mock.calls.some(([, action]) => action === 'clear')).toBe(false);
+});
+
+/** Recheck the exact approved generation even when the private form is the only open draft. */
+it('invalidates a discarded private form if it changes while the new project loads', async () => {
+  const pending = pendingSave();
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  const task = await screen.findByLabelText('Private task');
+  fireEvent.change(task, { target: { value: 'First decision' } });
+  mocks.openExistingProject.mockResolvedValueOnce({ path: '/tmp/other', id: 'other' });
+  mocks.getWorkspaceSummary.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByText('Open recent'));
+  fireEvent.click(await screen.findByText('Discard drafts'));
+  await waitFor(() => expect(mocks.getWorkspaceSummary).toHaveBeenCalledWith('/tmp/other'));
+  fireEvent.change(task, { target: { value: 'Later decision' } });
+  await act(async () =>
+    pending.finish({ ...workspace, project_id: 'other', root_path: '/tmp/other' }),
+  );
+  expect(useAppStore.getState().project?.path).toBe('/tmp/project');
+  expect(task).toHaveValue('Later decision');
+  fireEvent.click(screen.getByText('Reopen'));
+  fireEvent.click(await screen.findByText('Discard drafts'));
+  await waitFor(() => expect(screen.getByLabelText('Private task')).toHaveValue(''));
 });
 
 it('refuses to replace the workspace if the author typed while its replacement loaded', async () => {

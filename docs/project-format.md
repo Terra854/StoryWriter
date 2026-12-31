@@ -64,6 +64,8 @@ A manuscript reference includes the project, story and chapter IDs. Other refere
 ## Revisions And AI Artifacts
 
 - `revisions/manifest.jsonl`: revision metadata.
+- `revisions/editorial.json` holds optional project-bound annotations, tasks, feedback and passes. Absence means an empty notebook. Writes check the current version and use the save journal. Preserve unreadable files for recovery. Passage references use raw UTF-16 offsets, a source version and a quote. A new match does not silently replace an old reference. Limits include 16 MiB, 5,000 items, 100 passes and 100 changes per batch.
+- `revisions/milestones/<uuid>.json` holds one named, integrity-checked copy of a saved story with ordered chapter identifiers, titles and Markdown. Each capture can contain up to 10,000 chapters and 32 MiB of source text and metadata, with 4 MiB per chapter text, 1 MiB per descriptor and 64 MiB per encoded file. History reads at most 128 files or 64 MiB per page. The milestone and manuscript folders each support up to 32,768 entries. These private copies grow with each capture. Both the notebook and milestones travel with project backups and stay out of manuscript exports.
 - `revisions/patches/` stores snapshots. Preserve each world revision's `.world.json` companion along with its Markdown. The companion contains the original metadata and fact records. A missing or damaged referenced companion stops a complete restore. Historical notes-only snapshots remain usable.
 - `ai/`: conversations, context plans, suggestions, and traces.
 

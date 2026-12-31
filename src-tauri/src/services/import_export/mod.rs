@@ -141,3 +141,13 @@ pub struct Edition {
     pub profile: Profile,
     pub sections: Vec<Section>,
 }
+
+/// Use the compiler's public projection for advisory checks. The resulting text lives only
+/// in the native analysis job. No reader output or preview token is created here.
+pub(crate) fn preflight_prose(
+    source: &str,
+) -> Result<(Vec<Block>, std::collections::BTreeSet<&'static str>), String> {
+    let mut warnings = std::collections::BTreeSet::new();
+    let blocks = prose::chapter(source, None, "", &mut warnings)?;
+    Ok((blocks, warnings))
+}

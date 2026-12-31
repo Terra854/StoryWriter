@@ -326,7 +326,7 @@ impl<'a> SaveTransaction<'a> {
                     || name.ends_with(".world.json")
                     || name.ends_with(".scene.json")
             }
-            ["revisions", "manifest.jsonl" | "imports.json"] => true,
+            ["revisions", "manifest.jsonl" | "imports.json" | "editorial.json"] => true,
             _ => false,
         };
         if !valid {

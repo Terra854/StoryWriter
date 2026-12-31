@@ -10,7 +10,7 @@ async function memoryWorkspace(
     entries: number;
     crlf?: boolean;
     dense?: boolean;
-    variant?: 'verified' | 'multiline' | 'choices' | 'single-line';
+    variant?: 'verified' | 'multiline' | 'choices' | 'single-line' | 'editorial';
     session?: boolean;
   },
 ) {
@@ -345,6 +345,59 @@ async function memoryWorkspace(
               };
             case 'read_active_document':
               return drafts[0];
+            case 'read_editorial': {
+              // Exercise a real, version-matched highlight before sustained typing makes it stale.
+              const raw = drafts[0].content;
+              const hash = await window.crypto.subtle.digest(
+                'SHA-256',
+                new window.TextEncoder().encode(raw),
+              );
+              const version = Array.from(new Uint8Array(hash), (b) =>
+                b.toString(16).padStart(2, '0'),
+              ).join('');
+              const quote = 'winter ferry';
+              const start = raw.indexOf(quote);
+              const end = start + quote.length;
+              const source = {
+                kind: 'manuscript',
+                project_id: project.id,
+                story_id: 'First',
+                document_id: 'opening',
+              };
+              return {
+                version: 'notebook',
+                passes: [],
+                planned_revisions: [],
+                items: [
+                  {
+                    id: 'ferry',
+                    kind: 'annotation',
+                    annotation_type: 'highlight',
+                    story_id: source.story_id,
+                    document_id: source.document_id,
+                    title: 'Opening image',
+                    body: '',
+                    category: '',
+                    priority: 'normal',
+                    status: 'open',
+                    origin: 'author',
+                    evidence: [],
+                    dependencies: [],
+                    anchor: {
+                      source,
+                      field: 'body',
+                      version,
+                      start,
+                      end,
+                      quote,
+                      before: raw.slice(0, start),
+                      after: raw.slice(end, end + 24),
+                      title: 'Opening',
+                    },
+                  },
+                ],
+              };
+            }
             case 'read_project_document':
               if (sample?.session && args.documentId !== 'opening') await blocked;
               return drafts.find(
@@ -687,6 +740,7 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
   [2000, '’', 1, 'end', 'CRLF'],
   [2000, '’', 500, 'end', 'CRLF'],
   [2000, '’', 500, 'end', 'CRLF', true],
+  [2000, '’', 500, 'end', 'CRLF', true, 'editorial'],
   [2000, '’', 500, 'end', 'CRLF', false, 'verified'],
   [2000, '’', 500, 'end', 'CRLF', true, 'verified'],
   [2000, '’', 500, 'end', 'CRLF', false, 'multiline'],
@@ -728,6 +782,10 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
         );
       if (variant === 'choices')
         await expect(page.getByRole('region', { name: 'Unresolved mentions' })).toBeVisible();
+      if (variant === 'editorial') {
+        await page.getByRole('button', { name: 'Editorial workspace', exact: true }).press('Enter');
+        await expect(editor.locator('.cm-editorial-highlight')).toHaveText('winter ferry');
+      }
       await editor.focus();
       await page.keyboard.press(position === 'end' ? 'Control+End' : 'Control+Home');
       if (position === 'end' && variant !== 'single-line')

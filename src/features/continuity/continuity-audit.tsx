@@ -9,6 +9,9 @@ import type {
 import { useState } from 'react';
 import type { EvidenceAnchor } from '../search/story-memory.types';
 import { SourceEvidence } from '../search/source-evidence';
+import type { ReviewImports } from '../review/queue-types';
+import { QueueImport } from '../review/queue-import';
+import { continuityCandidate } from '../review/queue-source';
 import { hasContinuityProof, manuscriptLocations, supportingAccounts } from './continuity-proof';
 import {
   activeContinuityIssues,
@@ -28,6 +31,7 @@ import type {
  * Describes the Continuity Audit View Props shape used by the Continuity audit workflow.
  */
 interface ContinuityAuditViewProps {
+  review?: ReviewImports;
   onOpenCitation?: (anchor: EvidenceAnchor) => void;
   staleIssueIds?: string[];
   activeDocument: AssistantActiveDocumentInput | null;
@@ -49,6 +53,7 @@ interface ContinuityAuditViewProps {
  * Renders or coordinates Continuity Audit View for the Continuity audit UI flow.
  */
 export function ContinuityAuditView({
+  review,
   activeDocument,
   result = null,
   loading = false,
@@ -70,6 +75,7 @@ export function ContinuityAuditView({
     gaps.length > 0 || missing.length > 0 || result?.parsed_response.status === 'partial';
   const allIssues = unavailable ? [] : (result?.issues ?? []);
   const issues = activeContinuityIssues(allIssues);
+  const plans = allIssues.filter((issue) => issue.status === 'planned_revision');
   const hiddenIssueCount = allIssues.length - issues.length;
   const counts = continuityAuditIssueCounts(allIssues);
   // A decision belongs to this exact result object. A rerun may reuse the finding ID.
@@ -185,6 +191,28 @@ export function ContinuityAuditView({
                 <span>Resolved, ignored, or planned findings are hidden from active warnings.</span>
               </div>
             )}
+            {review && plans.length > 0 && (
+              <details className="audit-note">
+                <summary>Planned revisions in this audit · {plans.length}</summary>
+                <p>
+                  Earlier plans are also available in the editorial review queue. Saving a task
+                  leaves the original decision unchanged.
+                </p>
+                {plans.map((issue) => {
+                  const candidate = continuityCandidate(issue);
+                  return (
+                    <div key={issue.id}>
+                      <strong>{issue.message}</strong>
+                      {!loading && candidate && !staleIssueIds.includes(issue.id) ? (
+                        <QueueImport review={review} candidate={candidate} />
+                      ) : (
+                        <p>Check this finding in a fresh audit before attaching a passage.</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </details>
+            )}
             {issues.length > 0 && (
               <div className="audit-section-head audit-findings-head">
                 <span>Findings</span>
@@ -205,6 +233,7 @@ export function ContinuityAuditView({
                 : issues.map((issue) => (
                     <ContinuityIssueCard
                       key={issue.id}
+                      review={loading ? undefined : review}
                       issue={issue}
                       choice={choices.get(issue) ?? ''}
                       choose={(value) =>
@@ -290,6 +319,7 @@ function actionable(issue: ContinuityIssue, stale: boolean) {
  * Renders or coordinates Continuity Issue Card for the Continuity audit UI flow.
  */
 function ContinuityIssueCard({
+  review,
   choice,
   choose,
   permitted,
@@ -302,6 +332,7 @@ function ContinuityIssueCard({
   onSelectIssue,
   onUpdateIssueState,
 }: {
+  review?: ReviewImports;
   choice: string;
   choose: (value: string) => void;
   permitted: boolean;
@@ -318,6 +349,7 @@ function ContinuityIssueCard({
   ) => void;
 }) {
   const blocked = !actionable(issue, stale);
+  const candidate = !blocked && review ? continuityCandidate(issue) : null;
   const accounts =
     issue.claim_kind === 'internal_contradiction' && !blocked ? supportingAccounts(issue) : [];
   const locations = blocked && !stale ? manuscriptLocations(issue) : [];
@@ -473,6 +505,7 @@ function ContinuityIssueCard({
                   Show in manuscript
                 </button>
               ))}
+        {candidate && review && <QueueImport review={review} candidate={candidate} />}
         {onUpdateIssueState && (
           <div className="audit-state-actions" aria-label="Continuity issue state actions">
             <button

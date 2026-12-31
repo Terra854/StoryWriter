@@ -3,10 +3,15 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CraftSession, currentPassage, type CraftSources, type ReviewState } from './craft-session';
 import type { Finding } from './craft-index';
 import type { EvidenceAnchor } from '../search/story-memory.types';
+import type { ReviewImports } from '../review/queue-types';
+import { QueueImport } from '../review/queue-import';
+import { craftCandidate } from '../review/queue-source';
+import { adviceChoices, adviceQuestion } from './advice';
 import './craft-review.css';
 
 /** The shell owns navigation and the separate, author-approved assistant request. */
 export interface CraftReviewProps extends CraftSources {
+  review?: ReviewImports;
   documentId?: string | null;
   onOpen: (anchor: EvidenceAnchor) => void;
   onAsk?: (question: string, anchor: EvidenceAnchor) => void;
@@ -21,15 +26,6 @@ const labels = {
   thread: 'Threads',
   topic: 'Topic',
   dismissed: 'Set aside',
-};
-const questions = {
-  repeat: 'What effect does this repeated wording create? Offer advice without rewriting it.',
-  density: 'Where might a paragraph break help the reader here? Offer advice only.',
-  scene:
-    'How does the balance of dialogue and narration affect the pace of this passage? Offer advice only.',
-  thread:
-    'Could this passage work as foreshadowing or a payoff? Explain what the words support without inventing a resolution.',
-  topic: 'How does this passage develop a recurring idea? Offer advice based only on this passage.',
 };
 
 /** A second occurrence may appear after resuming. Keep decisions attached to the first quote. */
@@ -76,7 +72,8 @@ function Coverage({ state }: { state: ReviewState }) {
       <progress max={total} value={done.length + omitted} aria-label="Chapter coverage" />
       <details onToggle={(e) => setExpanded(e.currentTarget.open)}>
         <summary>
-          Coverage · {done.reduce((n, d) => n + d.result!.scenes, 0)} scenes ·{' '}
+          Coverage · {done.reduce((n, d) => n + d.result!.scenes, 0)}{' '}
+          {done.length === 1 && done[0].result!.scenes === 1 ? 'scene' : 'scenes'} ·{' '}
           {done.reduce((n, d) => n + d.result!.words, 0).toLocaleString()} words
         </summary>
         {expanded && (
@@ -112,6 +109,7 @@ function Panel(props: CraftReviewProps) {
   const chapter = workspace.documents.find((d) => d.story_id === storyId && d.id === documentId);
   const [scope, setScope] = useState<'chapter' | 'story'>(chapter ? 'chapter' : 'story');
   const [topic, setTopic] = useState('');
+  const [focus, setFocus] = useState<keyof typeof adviceChoices>('observation');
   const [state, setState] = useState<ReviewState>();
   const [snapshot, setSnapshot] = useState<{
     name: string;
@@ -206,6 +204,14 @@ function Panel(props: CraftReviewProps) {
   const perPage = 6;
   const last = Math.max(0, Math.ceil(visible.length / perPage) - 1);
   const current = Math.min(page, last);
+  const completed = state?.rows.filter((row) => row.result && !row.result.omission).length ?? 0;
+  const total = (state?.rows.length ?? 0) + (state?.overflow ?? 0);
+  const coverage =
+    (completed < total ? 'Partial scan · ' : '') +
+    completed +
+    ' of ' +
+    total +
+    ' chapters reviewed';
   const changed =
     snapshot &&
     snapshot.documents.some(
@@ -369,9 +375,28 @@ function Panel(props: CraftReviewProps) {
               ))}
             </div>
             <p>
-              {visible.length} observations in this view. Quotes show up to 180 characters.{' '}
-              {onAsk ? 'Ask about a passage to review it before sending.' : ''}
+              {visible.length} {visible.length === 1 ? 'observation' : 'observations'} in this view.
+              Quotes show up to 180 characters.{' '}
+              {onAsk
+                ? 'Ask opens an assistant draft for one selected quote. Review the destination and context before sending.'
+                : ''}
             </p>
+            {onAsk && visible.length > 0 && (
+              <label>
+                Advice focus
+                <select
+                  value={focus}
+                  disabled={checking}
+                  onChange={(e) => setFocus(e.target.value as keyof typeof adviceChoices)}
+                >
+                  {(Object.keys(adviceChoices) as Array<keyof typeof adviceChoices>).map((key) => (
+                    <option key={key} value={key}>
+                      {adviceChoices[key]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             {visible.slice(current * perPage, (current + 1) * perPage).map((f) => {
               const id = keyFor(f),
                 hidden = dismissed.has(id);
@@ -399,7 +424,7 @@ function Panel(props: CraftReviewProps) {
                             className="chip"
                             type="button"
                             disabled={checking}
-                            onClick={() => void verify(anchor, questions[f.kind])}
+                            onClick={() => void verify(anchor, adviceQuestion(f.kind, focus))}
                           >
                             Ask about this passage
                           </button>
@@ -407,6 +432,9 @@ function Panel(props: CraftReviewProps) {
                       </div>
                     </div>
                   ))}
+                  {props.review && !hidden && (
+                    <QueueImport review={props.review} candidate={craftCandidate(f, coverage)} />
+                  )}
                   {(f.kind === 'repeat' || f.kind === 'thread') && (
                     <button
                       className="chip"

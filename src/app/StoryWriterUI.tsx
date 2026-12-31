@@ -66,6 +66,13 @@ import {
 import { InlineSelectionToolbar } from '../features/ai/inline-selection-toolbar';
 import { WritingBrief } from '../features/ai/writing-brief';
 import { WritingGuidePicker } from '../features/ai/writing-guides';
+import { EditorialPanel } from '../features/review/editorial-panel';
+import { useReviewLibrary } from '../features/review/library';
+import { reviewTarget } from '../features/review/review-target';
+import { ProposalTask } from '../features/review/proposal-task';
+import { useAnnotationMarks } from '../features/review/annotation-marks';
+import { ManuscriptMilestones } from '../features/milestones/ManuscriptMilestones';
+import { verifyMilestoneRestore } from '../features/milestones/milestone-restore';
 import { CraftReview } from '../features/editorial/craft-review';
 import { bindCursorInsertion } from '../features/ai/inline-suggestion-review.store';
 import { inlineSuggestionReviewExtension } from '../features/ai/inline-suggestion-review.extension';
@@ -520,6 +527,7 @@ function ActivityBar({ active, onChange, warningCount, onOpenSettings, panelOpen
     },
     { id: 'timeline', icon: 'timeline', label: 'Timeline' },
     { id: 'history', icon: 'history', label: 'Revisions' },
+    { id: 'editorial', icon: 'feather', label: 'Editorial workspace' },
   ];
   return (
     <div className="activity">
@@ -1757,6 +1765,7 @@ function ProjectPaper({
   onAcceptInlineSuggestion,
   onRejectInlineSuggestion,
   assistantAskSelection,
+  editorialMarks,
   continuityWarnings = [],
   selectedContinuityIssueId = null,
   onSelectContinuityIssue,
@@ -1804,6 +1813,7 @@ function ProjectPaper({
           sourceMode: !!sourceMode,
         },
       ),
+      ...(editorialMarks || []),
       ...assistantAskSelectionExtension(assistantAskSelection),
       ...inlineContinuityWarningsExtension(
         activeDocument && activeDocument.story_id !== 'world-entry' ? continuityWarnings : [],
@@ -1825,6 +1835,7 @@ function ProjectPaper({
       activeDocument?.story_id,
       activeDocument?.entity_links,
       assistantAskSelection,
+      editorialMarks,
       continuityWarnings,
       selectedContinuityIssueId,
       focusMode,
@@ -1925,6 +1936,7 @@ function Paper({
   onAcceptInlineSuggestion,
   onRejectInlineSuggestion,
   assistantAskSelection,
+  editorialMarks,
   continuityWarnings,
   selectedContinuityIssueId,
   onSelectContinuityIssue,
@@ -1957,6 +1969,7 @@ function Paper({
         inlineSuggestion={inlineSuggestion}
         onAcceptInlineSuggestion={onAcceptInlineSuggestion}
         onRejectInlineSuggestion={onRejectInlineSuggestion}
+        editorialMarks={editorialMarks}
         assistantAskSelection={assistantAskSelection}
         continuityWarnings={continuityWarnings}
         selectedContinuityIssueId={selectedContinuityIssueId}
@@ -2011,6 +2024,8 @@ function Editor({
   onAcceptInlineSuggestion,
   onRejectInlineSuggestion,
   onReviseInlineSuggestion,
+  onSaveReviewTask,
+  editorialMarks,
   assistantAskSelection,
   onCancelAssistantAskSelection,
   continuityWarnings,
@@ -2071,6 +2086,9 @@ function Editor({
             <small>{joinWarning ? 'Check the highlighted text and its surroundings before accepting.' : stagedEditCopy.description}</small>
           </div>
           <div className="ai-staged-edit-actions">
+            {onSaveReviewTask && inlineSuggestion.workflow !== 'revision_history' && !inlineSuggestion.auditIssues && (
+              <button type="button" onClick={onSaveReviewTask}>Save as task</button>
+            )}
             <button type="button" onClick={() => onRejectInlineSuggestion?.(inlineSuggestion.id)}>
               {inlineSuggestion.hunks.length > 1 ? 'Reject all' : 'Reject'}
             </button>
@@ -2129,6 +2147,7 @@ function Editor({
         inlineSuggestion={inlineSuggestion}
         onAcceptInlineSuggestion={onAcceptInlineSuggestion}
         onRejectInlineSuggestion={onRejectInlineSuggestion}
+        editorialMarks={editorialMarks}
         assistantAskSelection={assistantAskSelection?.invalidated ? null : assistantAskSelection}
         continuityWarnings={continuityWarnings}
         selectedContinuityIssueId={selectedContinuityIssueId}
@@ -4196,6 +4215,8 @@ const MENUS = [
       { label: 'Ask AI to propose entry edits…', icon: 'wand', action: 'proposeWorldEntryEdit' },
       { label: 'Delete selected world entry…', icon: 'x', action: 'deleteWorldEntry' },
       { label: 'Delete active story…', icon: 'x', action: 'deleteStory' },
+      { label: 'Editorial workspace', icon: 'feather', action: 'openEditorial' },
+      { label: 'Manuscript milestones…', icon: 'history', action: 'openMilestones' },
       { label: 'Restore deleted work…', icon: 'history', action: 'restoreDeletedWork' },
       { label: 'Calendar settings…', icon: 'globe', action: 'openCalendar' },
       { divider: true },
@@ -5716,6 +5737,10 @@ export function StoryWriterWorkspace({
   );
 
   const [activity, setActivity] = useState('files');
+  const [editorialView, setEditorialView] = useState('notebook');
+  const [editorialFocus, setEditorialFocus] = useState(null);
+  const [milestoneOwner, setMilestoneOwner] = useState(null);
+  const [taskProposal, setTaskProposal] = useState(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newStoryOpen, setNewStoryOpen] = useState(false);
   const [storyMetadataStoryId, setStoryMetadataStoryId] = useState(null);
@@ -6284,6 +6309,14 @@ export function StoryWriterWorkspace({
     : null;
   const reviewTargetRef = useRef(reviewTargetId);
   reviewTargetRef.current = reviewTargetId;
+  // Editorial file access is opt-in. Keep a single version across imports and task edits.
+  const editorialOpen = sidebarVisible && activity === 'editorial';
+  const proposalOpen = taskProposal && taskProposal.owner === reviewTargetId &&
+    taskProposal.suggestion === inlineSuggestion && taskProposal.generation === activeOpenDocumentTab?.generation;
+  const reviewLibrary = useReviewLibrary(workspace, !!isRealProject && (!!proposalOpen ||
+    (sidebarVisible && ['editorial','craft','continuity'].includes(activity))));
+  const editorialMarks = useAnnotationMarks(editorialOpen ? reviewLibrary.data : null, editorialOpen ? activeOpenDocumentTab : null);
+  const editorialStory = activeDocumentIsManuscript ? activeDocument.story_id : workspace?.active_story_id;
   const nativeProgress = React.useSyncExternalStore(aiSession.subscribe, aiSession.progressSnapshot);
   const activeOperation = nativeProgress.get(activeAssistantConversationKey);
   useEffect(() => () => aiSession.dispose(), [aiSession]);
@@ -7462,6 +7495,18 @@ export function StoryWriterWorkspace({
 
   const acceptInlineSuggestion = async (suggestionId, hunkId, acknowledged) => {
     if (!inlineSuggestion || suggestionId !== inlineSuggestion.id) return;
+    // The snapshot file, saved chapter and live tab must all still match the preview.
+    if (inlineSuggestion.milestone) {
+      const token = inlineSuggestionStageTokenRef.current;
+      const verified = await verifyMilestoneRestore(inlineSuggestion, workspace, activeOpenDocumentTab).catch(() => false);
+      if (token !== inlineSuggestionStageTokenRef.current) return;
+      if (!verified || reviewTargetRef.current !== inlineSuggestion.targetId ||
+          writingGeneration.current !== inlineSuggestion.milestone.generation) {
+        clearInlineSuggestion();
+        toast('The chapter or milestone changed. Compare again before restoring.', 'info');
+        return;
+      }
+    }
     if (inlineSuggestion.editEvidence) {
       const token = inlineSuggestionStageTokenRef.current;
       const valid = await checkEditEvidence(
@@ -7792,6 +7837,7 @@ export function StoryWriterWorkspace({
       await onUpdateContinuityIssueState(
         activeContinuityDocument.document_id, issue, status, loadedSearchDocuments,
       );
+      reviewLibrary.refresh();
       setContinuityAuditResultsByDocument((current) => {
         const result = current[activeContinuityDocumentKey];
         // Other decisions may already have cloned this audit. An untouched issue still
@@ -7903,6 +7949,19 @@ export function StoryWriterWorkspace({
     closeContextPanelForLeftPanel();
   };
 
+  const openEditorial = (view = 'notebook', item = null) => {
+    setEditorialView(view);
+    setEditorialFocus(item);
+    if (!editorialOpen || focusMode) changeActivity('editorial');
+  };
+  const openMilestones = () => {
+    if (reviewTargetId && activeDocumentIsManuscript && activeOpenDocumentTab) setMilestoneOwner(reviewTargetId);
+    else toast('Open a manuscript chapter to compare drafts.', 'info');
+  };
+  const reviewImports = activeDocumentIsManuscript && workspace ? {
+    library:reviewLibrary, workspace, storyId:editorialStory, loadedDocuments: loadedSearchDocuments, tabs:openDocumentTabs,
+    onOpenItem: id => openEditorial('notebook', id),
+  } : undefined;
   const resetWorkspacePanels = () => {
     const mode = currentResponsivePanelMode();
     const nextState = reconcileResponsiveWorkspacePanels({
@@ -8204,6 +8263,21 @@ export function StoryWriterWorkspace({
       case 'aiCustom':
         captureWritingTarget(false);
         break;
+      case 'openEditorial':
+        openEditorial();
+        break;
+      case 'openMilestones':
+        openMilestones();
+        break;
+      case 'openReviewQueue':
+        openEditorial('queue');
+        break;
+      case 'openReaderFeedback':
+        openEditorial('feedback');
+        break;
+      case 'openReadiness':
+        openEditorial('readiness');
+        break;
       case 'craftReview':
         if (activeDocumentIsManuscript) changeActivity('craft');
         else toast('Open a chapter to review story craft.', 'info');
@@ -8429,6 +8503,7 @@ export function StoryWriterWorkspace({
         className={
           'body' +
           ` responsive-${responsivePanelMode}` +
+          (editorialOpen ? ' editorial-active' : '') +
           (sidebarVisible ? '' : ' no-sidebar') +
           (contextVisible ? '' : ' no-context') +
           (contextVisible && contextRevealMode ? ' context-mode' : '')
@@ -8453,9 +8528,19 @@ export function StoryWriterWorkspace({
               onStale:()=>toast('The scene changed. Refresh the story outline and choose it again.','info')
             }}));
           }}/>}
+        {editorialOpen && isRealProject && workspace && (
+          <EditorialPanel key={JSON.stringify([workspace.project_id,workspace.resolved_root,editorialStory])}
+            workspace={workspace} storyId={editorialStory} tab={activeDocumentIsManuscript ? activeOpenDocumentTab : null}
+            library={reviewLibrary} loadedDocuments={loadedSearchDocuments}
+            selection={reviewTarget(activeOpenDocumentTab, activeSelectionRange)}
+            view={editorialView} focusItemId={editorialFocus}
+            onOpen={openCitation} onOpenDocument={onOpenDocument}
+            onView={view=>openEditorial(view)} onOpenItem={id=>openEditorial('notebook',id)}
+            onClose={()=>setActivity('files')} onMilestones={openMilestones} />
+        )}
         {sidebarVisible && activity === 'craft' && isRealProject && (
           activeDocumentIsManuscript ? (
-            <CraftReview key={JSON.stringify([workspace.project_id, workspace.resolved_root, activeDocument.story_id])}
+            <CraftReview review={reviewImports} key={JSON.stringify([workspace.project_id, workspace.resolved_root, activeDocument.story_id])}
               workspace={workspace} storyId={activeDocument.story_id} documentId={activeDocument.document_id}
               loadedDocuments={loadedSearchDocuments} onOpen={openCitation} onAsk={askAboutCraft}
               onClose={() => setActivity('files')} />
@@ -8517,6 +8602,7 @@ export function StoryWriterWorkspace({
           activity === 'continuity' &&
           (isRealProject ? (
             <ContinuityAuditView
+              review={continuityAuditResult ? reviewImports : undefined}
               activeDocument={activeContinuityDocument}
               result={continuityAuditResult}
               loading={continuityAuditLoading}
@@ -8619,6 +8705,10 @@ export function StoryWriterWorkspace({
           inlineSuggestion={inlineSuggestion}
           onAcceptInlineSuggestion={acceptInlineSuggestion}
           onRejectInlineSuggestion={rejectInlineSuggestion}
+          editorialMarks={editorialMarks}
+          onSaveReviewTask={activeDocumentIsManuscript && activeOpenDocumentTab && inlineSuggestion
+            ? () => setTaskProposal({owner:reviewTargetId, generation:activeOpenDocumentTab.generation, suggestion:inlineSuggestion})
+            : undefined}
           onReviseInlineSuggestion={reviseInlineSuggestion}
           assistantAskSelection={askHighlight}
           onCancelAssistantAskSelection={() => setAssistantAskSelection(null)}
@@ -8990,6 +9080,21 @@ export function StoryWriterWorkspace({
         }}
         onConfirm={confirmDeleteWorldEntry}
       />
+      {proposalOpen && activeOpenDocumentTab && (
+        <ProposalTask tab={activeOpenDocumentTab} suggestion={inlineSuggestion} library={reviewLibrary}
+          onClose={()=>setTaskProposal(null)}
+          onSaved={()=>{setTaskProposal(null);openEditorial('queue');toast('Saved a private review task.', 'check')}} />
+      )}
+      {milestoneOwner && milestoneOwner === reviewTargetId && workspace && activeOpenDocumentTab && (
+        <ManuscriptMilestones workspace={workspace} activeTab={activeOpenDocumentTab} tabs={openDocumentTabs}
+          onClose={()=>setMilestoneOwner(null)}
+          onStage={(suggestion, expectedTab)=>{
+            if (inlineSuggestion || reviewTargetId !== reviewTargetRef.current ||
+                expectedTab.generation !== writingGeneration.current || expectedTab.content !== documentContentRef.current) return false;
+            stageInlineSuggestion(suggestion, 'Milestone ready for review.', 'history');
+            return true;
+          }} />
+      )}
       {writingTarget && workspace && writingTarget.owner === reviewTargetId && (
         <WritingBrief selected={writingTarget.range.text} location={activeDocumentTitle || activeDocument?.title}
           guides={(value, change) => (

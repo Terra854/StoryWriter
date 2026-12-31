@@ -11,6 +11,8 @@ mod word;
 
 pub use ebook::epub;
 pub use read::read_docx;
+/// Local Word comments use the same archive, XML and visibility checks as clean imports.
+pub(crate) use read::comments::read_word_comments;
 pub(super) use read::read_docx_with_headings;
 pub use word::docx;
 

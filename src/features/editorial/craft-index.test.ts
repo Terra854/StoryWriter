@@ -94,3 +94,12 @@ it('counts a 200,000 word manuscript while bounding retained examples', () => {
   expect(report.findings.every((f) => f.passages.length <= 2)).toBe(true);
   expect(report.findings.filter((f) => f.kind === 'scene')).toHaveLength(10);
 }, 15000);
+/** Persisted editorial anchors cannot split a CRLF even when the quote cap falls between units. */
+it('ends a clipped observation before a Windows line break', () => {
+  const index = new CraftIndex('');
+  const text = 'x'.repeat(179) + '\r\nMore text';
+  index.add({ ...source, text });
+  const anchor = index.report().findings.find((f) => f.kind === 'scene')!.passages[0].anchor;
+  expect(anchor.end).toBe(179);
+  expect(anchor.after).toBe('\r\nMore text');
+});

@@ -1,0 +1,111 @@
+/* Fit the native comparison dialog to either desktop window size without widening the shell. */
+dialog.manuscript-milestones {
+  margin: auto;
+  padding: 0;
+  width: min(820px, 94vw);
+  max-width: 94vw;
+  max-height: 90vh;
+  color: var(--text-hi);
+  overflow-y: auto;
+}
+.manuscript-milestones::backdrop {
+  background: rgba(8, 9, 12, 0.6);
+  backdrop-filter: blur(3px);
+}
+.manuscript-milestones .modal-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.manuscript-milestones p,
+.manuscript-milestones h3 {
+  margin: 0;
+  color: var(--text-md);
+  line-height: 1.5;
+}
+.manuscript-milestones h3 {
+  font-size: 14px;
+  color: var(--text-hi);
+}
+.manuscript-milestones [role='alert'],
+.manuscript-milestones .milestone-warning {
+  color: var(--accent);
+}
+.milestone-controls {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: end;
+}
+.milestone-controls label {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+.milestone-controls input,
+.milestone-controls select {
+  min-width: 0;
+  width: 100%;
+  background: var(--chrome-2);
+  border: 1px solid var(--border);
+  color: var(--text-hi);
+  padding: 8px;
+  border-radius: 6px;
+}
+.milestone-chapters {
+  display: grid;
+  margin-top: 8px;
+  max-height: min(220px, 30vh);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.milestone-chapters button {
+  text-align: start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 10px;
+  color: var(--text-hi);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.milestone-chapters small {
+  color: var(--text-md);
+}
+.milestone-chapters button[aria-pressed='true'],
+.milestone-chapters button:hover {
+  background: var(--chrome-2);
+  color: var(--accent);
+}
+.milestone-chapters button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.milestone-inspection {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.milestone-inspection pre {
+  margin: 0;
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 32vh;
+  overflow: auto;
+  background: var(--chrome-2);
+  color: var(--text-hi);
+  line-height: 1.6;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.milestone-inspection summary {
+  cursor: pointer;
+  color: var(--text-md);
+}

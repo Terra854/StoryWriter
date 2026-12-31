@@ -1,4 +1,5 @@
 //! Bounded DOCX text intake. No member is extracted to disk and no external relationship is opened.
+pub(crate) mod comments;
 mod visibility;
 use crate::services::import_export::Run;
 use roxmltree::{Document, Node, ParsingOptions};
@@ -388,11 +389,11 @@ pub fn read_docx(bytes: &[u8], warnings: &mut Vec<String>) -> Result<String, Str
     Ok(read_docx_with_headings(bytes, warnings)?.0)
 }
 
-/// Keep byte offsets of genuine Word headings separate from user-authored Markdown-like text.
-pub(crate) fn read_docx_with_headings(
-    bytes: &[u8],
+/// Inspect the same bounded Word package before reading either prose or reviewer comments.
+fn open_word<'a>(
+    bytes: &'a [u8],
     warnings: &mut Vec<String>,
-) -> Result<(String, HashSet<usize>), String> {
+) -> Result<(ZipArchive<Cursor<&'a [u8]>>, Styles), String> {
     if bytes.len() > 32 * 1024 * 1024 {
         return Err(LIMIT.into());
     }
@@ -426,6 +427,15 @@ pub(crate) fn read_docx_with_headings(
     } else {
         Styles::default()
     };
+    Ok((zip, styles))
+}
+
+/// Keep byte offsets of genuine Word headings separate from user-authored Markdown-like text.
+pub(crate) fn read_docx_with_headings(
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) -> Result<(String, HashSet<usize>), String> {
+    let (mut zip, styles) = open_word(bytes, warnings)?;
     let xml = part(&mut zip, "word/document.xml", BODY_LIMIT)?;
     let doc = parse(&xml)?;
     let root = doc.root_element();

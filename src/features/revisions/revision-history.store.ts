@@ -138,7 +138,7 @@ export function revisionAttributionSummary(counts: RevisionSourceCount[]): strin
 export function revisionPreviewInlineSuggestion(
   currentContent: string,
   revisionContent: string,
-  revision: RevisionRecord,
+  revision: Pick<RevisionRecord, 'id' | 'summary'>,
 ): ReviewedSplice | null {
   if (currentContent === revisionContent) return null;
 

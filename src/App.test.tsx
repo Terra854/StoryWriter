@@ -842,7 +842,10 @@ it.each([true, false])(
     // The comparison is visible before the explicit choice. No native confirm can hide the draft.
     render(<App />);
     fireEvent.click(screen.getByText('Open Project'));
-    await screen.findByText(/disk version changed/);
+    // The comparison text mounts before the effect opens the native dialog.
+    // Wait until the recovery controls are exposed to assistive technology.
+    await screen.findByRole('dialog', { name: 'Recover editor draft' });
+    expect(screen.getByText(/disk version changed/)).toBeVisible();
     expect(screen.getByDisplayValue('Unsaved local text')).toBeInTheDocument();
     fireEvent.click(
       screen.getByRole('button', { name: restore ? 'Restore draft' : 'Review later' }),

@@ -145,7 +145,7 @@ fn allowed(path: &str, directory: bool) -> bool {
             | ["stories", _]
             | ["stories", _, "manuscript"]
             | ["world", "entries"]
-            | ["revisions", "patches" | "repair"] => true,
+            | ["revisions", "patches" | "repair" | "milestones"] => true,
             ["trash", id] => Uuid::parse_str(id).is_ok(),
             _ => false,
         };
@@ -156,7 +156,7 @@ fn allowed(path: &str, directory: bool) -> bool {
         | ["timeline", "events.jsonl"]
         | ["ai", "continuity-issue-states.json" | "writing-guides.json"]
         | ["stories", _, "story.json" | "outline.json" | "publication.json"]
-        | ["revisions", "manifest.jsonl" | "imports.json"]
+        | ["revisions", "manifest.jsonl" | "imports.json" | "editorial.json"]
         | ["trash", "retired.json"] => true,
         ["stories", _, "manuscript", file] => file.ends_with(".md") || file.ends_with(".json"),
         ["world", "entries", file] => {
@@ -166,6 +166,10 @@ fn allowed(path: &str, directory: bool) -> bool {
             file.ends_with(".md") || file.ends_with(".world.json") || file.ends_with(".scene.json")
         }
         ["revisions", "repair", file] => file.ends_with(".jsonl"),
+        // Milestones are immutable captures, not an arbitrary JSON export folder.
+        ["revisions", "milestones", file] => file
+            .strip_suffix(".json")
+            .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)),
         ["trash", id, file] => {
             Uuid::parse_str(id).is_ok()
                 && (*file == "item.json"

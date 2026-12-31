@@ -54,10 +54,11 @@ const filler = new Set(
   ),
 );
 
-/** Clip long passages at a Unicode scalar boundary, without changing whitespace or punctuation. */
+/** Keep a clipped quote selectable and attachable in the editor, including around CRLF. */
 function hit(book: ChapterText, scene: number, start: number, end: number): Hit {
   end = Math.min(end, start + 180);
   if (/[\uD800-\uDBFF]/.test(book.text[end - 1])) end--;
+  if (book.text[end - 1] === '\r' && book.text[end] === '\n') end--;
   return { book, scene, start, end };
 }
 

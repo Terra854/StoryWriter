@@ -1,0 +1,86 @@
+/* Keep the editor visible while the review tools scroll independently. */
+.body.editorial-active:not(.no-sidebar) {
+  --side-col: min(370px, 42vw);
+}
+@media (min-width: 1181px) {
+  .body.editorial-active:not(.no-sidebar) {
+    --side-col: min(370px, calc(100vw - var(--activity-w) - var(--ctx-col) - 490px));
+  }
+}
+.editorial-panel > header,
+.editorial-panel > nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  flex: none;
+}
+.editorial-panel > header > div {
+  min-width: 0;
+}
+.editorial-panel > header small {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-mid);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editorial-panel > nav {
+  padding-top: 0;
+  border-bottom: 1px solid var(--border-soft);
+  flex-wrap: wrap;
+}
+.editorial-panel > nav select {
+  flex: 1;
+  min-width: 0;
+}
+.editorial-panel > header button,
+.editorial-panel > nav :is(button, select),
+.editorial-content > p button {
+  background: var(--chrome-3);
+  color: var(--text-hi);
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font: inherit;
+}
+.editorial-panel button:not(:disabled):hover {
+  color: var(--accent);
+}
+.editorial-panel :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.editorial-content {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.editorial-content > p {
+  margin: 12px;
+}
+.cm-editor .cm-editorial-note {
+  border-bottom: 2px dotted var(--accent);
+}
+.cm-editor .cm-editorial-highlight {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.cm-editor .cm-editorial-bookmark {
+  box-shadow: inset 3px 0 var(--accent);
+}
+.editorial-proposal pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 22vh;
+  overflow: auto;
+}
+.editorial-proposal textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}

@@ -1,6 +1,14 @@
 // Exposes Mod operations as Tauri commands. Command functions deserialize renderer payloads,
 // delegate to services, and return frontend-safe errors.
 pub mod accessibility;
+/// Read and update project editorial work under version guards.
+pub mod editorial;
+/// Preview local reader notes separately from ordinary prose import.
+pub mod editorial_feedback;
+/// Calculate story activity and readiness on demand.
+pub mod editorial_metrics;
+/// Capture, inspect and verify a saved manuscript milestone.
+pub mod milestones;
 /// Groups ai backend code under the Mod module.
 pub mod ai;
 /// Author approval and diagnostic capture commands.

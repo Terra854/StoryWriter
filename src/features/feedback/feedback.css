@@ -1,0 +1,51 @@
+/* Reader notes share the notebook sidebar and remain readable at its narrowest width. */
+.feedback-panel,
+.feedback-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding: 12px;
+  line-height: 1.5;
+}
+.feedback-panel :is(h3, p, blockquote, pre) {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.feedback-panel summary {
+  cursor: pointer;
+  color: var(--text-hi);
+}
+.feedback-panel :is(details, small, blockquote) {
+  color: var(--text-mid);
+}
+.feedback-panel input:not([type='checkbox']) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--chrome-1);
+  color: var(--text-hi);
+}
+.feedback-actions,
+.feedback-row label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.feedback-row {
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--chrome-1);
+}
+.feedback-row blockquote {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 8px;
+}
+.feedback-row :is(blockquote, p) {
+  max-height: 26vh;
+  overflow: auto;
+}

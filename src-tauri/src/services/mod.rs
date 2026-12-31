@@ -1,6 +1,12 @@
 // Implements backend service logic for Mod. Service modules own business rules so command
 // handlers remain small and predictable.
 pub mod accessibility;
+/// Project-local annotations, tasks and revision passes.
+pub mod editorial;
+/// Review reader comments without importing manuscript text.
+pub mod feedback;
+/// Named snapshots of a saved manuscript and their comparison.
+pub mod milestones;
 /// Groups ai backend code under the Mod module.
 pub mod ai;
 /// Groups ai harness backend code under the Mod module.

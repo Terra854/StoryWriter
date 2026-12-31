@@ -143,6 +143,10 @@ export interface ContinuityAuditPhaseTrace {
  * Describes the Continuity Issue State shape used by the Continuity audit workflow.
  */
 export interface ContinuityIssueState {
+  /** Only the guarded editorial list supplies an import token for a stored plan. */
+  plan_key?: string | null;
+  decision_key?: string | null;
+  dependencies?: SourceDependency[];
   source?: SourceKey | null;
   document_id: string;
   issue_id: string;

@@ -197,3 +197,35 @@ it('drops a pending read on project switch and refuses a chapter from another st
   await screen.findByText(/Finished · 0 complete · 0 pending · 1 omitted/);
   expect(screen.queryByText(/Private/)).toBeNull();
 });
+/** The question may vary, but it always hands off one current quotation and no instruction to edit. */
+it('lets the author choose an advice focus without sending a request or attaching another scene', async () => {
+  render(<CraftReview {...props} />);
+  fireEvent.click(screen.getByText('Start review'));
+  await screen.findByText(/Finished · 1 complete/);
+  fireEvent.click(screen.getByText('Repetition'));
+  const selector = screen.getByLabelText('Advice focus');
+  for (const name of [
+    'Pacing',
+    'Character development and arcs',
+    'Exposition',
+    'Scene effectiveness',
+  ]) {
+    expect(screen.getByRole('option', { name })).toBeInTheDocument();
+  }
+  fireEvent.change(selector, { target: { value: 'character' } });
+  expect(api).not.toHaveBeenCalled();
+  expect(props.onAsk).not.toHaveBeenCalled();
+  api.mockImplementationOnce(async (_name, args) => {
+    const request = args?.request as { anchors: EvidenceAnchor[] };
+    return { results: [{ status: 'current', anchor: request.anchors[0] }] };
+  });
+  fireEvent.click(screen.getAllByText('Ask about this passage')[0]);
+  await waitFor(() => expect(props.onAsk).toHaveBeenCalledTimes(1));
+  const [question, quote] = props.onAsk.mock.calls[0];
+  expect(question).toContain('character arc');
+  expect(question).toContain('Give advice only');
+  expect(question).not.toContain('Wind');
+  expect(quote.quote).toBe('Wind in the sails');
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(api).toHaveBeenCalledWith('validate_story_evidence', expect.anything());
+});

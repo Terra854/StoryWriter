@@ -25,6 +25,8 @@ import {
   type Profile,
   type ProofSpan,
 } from './compile-types';
+import { StoryPreflight } from '../preflight';
+import { useReviewLibrary } from '../review/library';
 import './compile-manuscript.css';
 
 /** Each owner gets fresh controls, destination and review state, including when switching projects. */
@@ -178,6 +180,8 @@ function CompileStory({
   const [busy, setBusy] = useState<Action | null>(null);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
+  // Read any private work only for the local review. Never add it to the publication request.
+  const notebook = useReviewLibrary(workspace, step === 'Preview' && !!review);
   const project = workspace.project_id;
   const owner = { project_path: projectPath, project_id: project, story_id: story };
   const documents = workspace.documents
@@ -581,6 +585,16 @@ function CompileStory({
             )}
             {step === 'Preview' && review && (
               <>
+                <StoryPreflight
+                  key={review.token}
+                  workspace={workspace}
+                  storyId={story}
+                  library={notebook}
+                  compileScope={{
+                    chapterIds: chosen.map((row) => row.document.id),
+                    sceneSubsets: chosen.some((row) => !!row.subset),
+                  }}
+                />
                 <div className="compile-destination">
                   <label>
                     Destination folder

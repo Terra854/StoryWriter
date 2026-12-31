@@ -440,6 +440,18 @@ fn read_history(root: &Path) -> Result<History, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(format!("Cannot read revision history: {error}")),
     };
+    Ok(parse_history(original))
+}
+
+/// Share the same duplicate-ID and damaged-line rules with read-only activity summaries.
+/// The caller bounds the supplied snapshot before handing it to the manifest parser.
+pub(crate) fn activity_rows(original: Vec<u8>) -> (Vec<Revision>, usize) {
+    let history = parse_history(original);
+    (history.revisions, history.damaged_lines.len())
+}
+
+/// Preserve original row bytes for the separate, explicitly reviewed repair operation.
+fn parse_history(original: Vec<u8>) -> History {
     let mut counts = HashMap::new();
     let mut lines = Vec::new();
     for (offset, line) in original.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -463,7 +475,7 @@ fn read_history(root: &Path) -> Result<History, String> {
         }
     }
     let version = format!("{:x}", Sha256::digest(&original));
-    Ok(History { revisions, damaged_lines, version, original, repaired })
+    History { revisions, damaged_lines, version, original, repaired }
 }
 
 /// Keep an immutable copy before publication. Non-UTF-8 originals cannot be put in the text

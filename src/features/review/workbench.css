@@ -1,0 +1,110 @@
+/* The shell owns the sidebar scrollbar. Keep every form and quotation inside its width. */
+.review-notebook,
+.review-notebook :is(.review-stack, article, .review-progress) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  min-width: 0;
+}
+.review-notebook {
+  padding: 12px 14px 24px;
+  color: var(--text-md);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.review-notebook :is(p, blockquote, fieldset) {
+  margin: 0;
+}
+.review-notebook fieldset {
+  padding: 0;
+  border: 0;
+}
+.review-notebook :is(strong, summary) {
+  color: var(--text-hi);
+}
+.review-notebook article {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  gap: 6px;
+}
+.review-notebook small {
+  color: var(--text-md);
+  font-size: 11px;
+}
+.review-notebook :is(blockquote, .review-copy) {
+  white-space: pre-wrap;
+  max-height: 10rem;
+  overflow: auto;
+}
+.review-notebook blockquote {
+  border-inline-start: 2px solid var(--accent);
+  padding: 4px 8px;
+  background: var(--chrome-1);
+}
+.review-notebook summary {
+  cursor: pointer;
+}
+.review-notebook details[open] > summary {
+  margin-bottom: 8px;
+}
+.review-notebook label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  font-weight: 600;
+}
+.review-notebook :is(input, select, textarea, button) {
+  color: var(--text-hi);
+  background: var(--chrome-1);
+  min-width: 0;
+  min-height: 30px;
+  box-sizing: border-box;
+  font: inherit;
+  font-weight: 400;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+}
+.review-notebook :is(input, select, textarea, progress) {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.review-notebook textarea {
+  min-height: 5em;
+  resize: vertical;
+}
+.review-notebook .review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.review-notebook .review-actions > strong {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.review-notebook button {
+  max-width: 100%;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 11px;
+}
+.review-notebook :is(button:hover, button[aria-pressed='true']) {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 14%, var(--chrome-1));
+}
+.review-notebook .review-primary {
+  background: var(--accent);
+  color: #20170e;
+  border-color: transparent;
+}
+.review-notebook :disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.review-notebook [role='alert'] {
+  color: var(--text-hi);
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 8px;
+}

@@ -73,6 +73,25 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
+  if (
+    [
+      'openEditorial',
+      'openReviewQueue',
+      'openReadiness',
+      'openReaderFeedback',
+      'openMilestones',
+    ].includes(key)
+  ) {
+    if (!context.projectOpen)
+      return { enabled: false, disabledReason: 'Open a project to review editorial work.' };
+    if (
+      ['openReaderFeedback', 'openMilestones'].includes(key) &&
+      (!context.activeDocument || context.activeManuscript === false)
+    )
+      return { enabled: false, disabledReason: 'Open a manuscript chapter first.' };
+    return { enabled: true };
+  }
+
   if (key === 'showOutline' && context.activeManuscript === false) {
     return {
       enabled: false,
@@ -305,8 +324,10 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if (['aiContinue', 'aiCustom', 'craftReview'].includes(key) &&
-      (!context.activeDocument || context.activeManuscript === false)) {
+  if (
+    ['aiContinue', 'aiCustom', 'craftReview'].includes(key) &&
+    (!context.activeDocument || context.activeManuscript === false)
+  ) {
     return { enabled: false, disabledReason: 'Open a manuscript chapter first.' };
   }
 

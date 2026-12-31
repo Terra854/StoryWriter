@@ -1,0 +1,84 @@
+/* Restrict the compact, keyboard-accessible review controls to their source cards and queue. */
+.review-queue,
+.queue-import,
+.review-queue article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-md);
+}
+.review-queue {
+  padding: 14px;
+}
+.queue-import {
+  padding-block: 8px;
+}
+.review-queue article {
+  border-top: 1px solid var(--border-soft);
+  padding: 12px 0;
+}
+.review-queue :is(strong, h4),
+.queue-import strong {
+  margin: 0;
+  color: var(--text-hi);
+}
+.review-queue p,
+.queue-import p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.review-queue details > :not(summary) {
+  margin-top: 6px;
+}
+.review-queue summary {
+  cursor: pointer;
+}
+.review-queue blockquote,
+.queue-import blockquote {
+  margin: 4px 0;
+  border-left: 2px solid var(--accent-line);
+  padding: 4px 8px;
+  max-height: 12em;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.review-queue label,
+.queue-import label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.review-queue select,
+.queue-import :is(input, textarea) {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  color: var(--text-hi);
+  background: var(--chrome-1);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px;
+}
+.queue-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.review-queue .chip,
+.queue-import .chip {
+  white-space: normal;
+  justify-self: start;
+}
+.review-queue :disabled,
+.queue-import :disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.queue-import :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

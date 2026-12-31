@@ -138,7 +138,7 @@ import { buildUnsavedChangeIndicator } from '../features/editor/unsaved-change-i
 import { shortcutLabel } from '../shared/platformShortcuts';
 import { Icon } from './storywriter-ui/icons';
 import { HomeScreen } from './storywriter-ui/home';
-import { APP_ABOUT_LABEL } from './sourceConfig';
+import { guidePageFor } from '../features/workspace/guide-pages';
 import {
   TweakButton,
   TweakColor,
@@ -4266,7 +4266,7 @@ const MENUS = [
       },
       { label: 'Accessibility basics', icon: 'info', action: 'showAccessibilityBasics' },
       { label: 'Markdown cheatsheet', action: 'help:markdown' },
-      { label: 'Wiki-links: [[entry]]', action: 'help:wiki' },
+      { label: 'World entry links', action: 'help:mentions' },
       { divider: true },
       { label: 'Release notes', action: 'help:release' },
       { label: 'Report an issue…', action: 'help:issue' },
@@ -4284,12 +4284,15 @@ function MenuItem({ item, onClose, onAction, onDisabled }) {
   if (item.divider) return <div className="mbar-divider" role="separator" />;
   const hasSub = !!item.sub;
   const disabled = !!item.disabled || !!item.disabledReason;
-  const activateItem = () => {
+  const activateItem = (element) => {
     if (disabled) {
       if (item.disabledReason) onDisabled && onDisabled(item.disabledReason);
       return;
     }
     if (!hasSub) {
+      // The submenu disappears before a dialog captures its return target.
+      // Use the stable Help trigger for pointer and keyboard activation.
+      if (guidePageFor(item.action || '')) element.closest('.mbar-root')?.focus();
       if (item.action) onAction && onAction(item.action);
       onClose();
     } else {
@@ -4309,12 +4312,12 @@ function MenuItem({ item, onClose, onAction, onDisabled }) {
       onMouseLeave={() => setSubOpen(false)}
       onClick={(e) => {
         e.stopPropagation();
-        activateItem();
+        activateItem(e.currentTarget);
       }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          activateItem();
+          activateItem(e.currentTarget);
         } else if (e.key === 'ArrowRight' && hasSub) {
           e.preventDefault();
           setSubOpen(true);
@@ -4360,6 +4363,7 @@ function MenuBar({
   onDisabled,
   mode,
   recentProjects = [],
+  recentProjectsError = false,
   workspace = null,
   activeDocument = null,
   activeWorldEntry = null,
@@ -4387,6 +4391,7 @@ function MenuBar({
   };
   const menus = buildMenus(mode === 'home' ? HOME_MENUS : MENUS, {
     recentProjects,
+    recentProjectsError,
     workspace,
     activeDocument,
     openDocumentTabs,
@@ -4543,7 +4548,10 @@ function buildMenus(menus, context) {
 function buildMenuItems(items, context) {
   return items.flatMap((item) => {
     if (item.role === 'recentProjects') {
-      return buildMenuItems(buildRecentProjectItems(context.recentProjects), context);
+      return buildMenuItems(
+        buildRecentProjectItems(context.recentProjects, context.recentProjectsError),
+        context,
+      );
     }
     if (item.role === 'workspaceTabs') {
       return buildMenuItems(
@@ -4571,9 +4579,15 @@ function buildMenuItems(items, context) {
 /**
  * Renders or coordinates build Recent Project Items for the Story Writer UI UI flow.
  */
-function buildRecentProjectItems(recentProjects) {
+function buildRecentProjectItems(recentProjects, recentProjectsError) {
   const recents = (recentProjects || []).filter((project) => !project.missing).slice(0, 8);
   if (recents.length === 0) {
+    if (recentProjectsError) {
+      return [{
+        label: 'Recent list unavailable',
+        disabledReason: 'Retry recent projects on Home or open a folder directly.',
+      }];
+    }
     return [{ label: 'No recent projects', action: 'openRecent:none' }];
   }
 
@@ -8535,8 +8549,7 @@ export function StoryWriterWorkspace({
         break;
       case 'help':
         if (arg === 'shortcuts') openSettings('shortcuts');
-        else if (arg === 'docs') setGuidePage('start');
-        else if (arg === 'about') toast(APP_ABOUT_LABEL, 'info');
+        else setGuidePage(guidePageFor(a));
         break;
       case 'quit':
         onQuit();
@@ -9141,7 +9154,7 @@ export function StoryWriterWorkspace({
 
       <FeedbackTray items={notices} dismiss={dismissNotice} />
 
-      <AuthorGuide page={guidePage} onClose={() => setGuidePage(null)} />
+      <AuthorGuide page={guidePage} onNavigate={setGuidePage} onClose={() => setGuidePage(null)} />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
@@ -9651,6 +9664,8 @@ function EmptyContextPanel({ className = 'context' }) {
  */
 export function StoryWriterHome({
   recentProjects = [],
+  recentProjectsError = false,
+  onRetryRecentProjects = undefined,
   onOpenProject,
   onOpenRecentProject,
   onRemoveRecentProject,
@@ -9749,8 +9764,7 @@ export function StoryWriterHome({
     else if (key === 'openModelProfiles') openSettings('ai');
     else if (key === 'showAccessibilityBasics') setGuidePage('accessibility');
     else if (key === 'help' && arg === 'shortcuts') openSettings('shortcuts');
-    else if (key === 'help' && arg === 'docs') setGuidePage('start');
-    else if (key === 'help' && arg === 'about') setHomeFeedback(APP_ABOUT_LABEL);
+    else if (key === 'help') setGuidePage(guidePageFor(action));
     else if (key === 'theme' && (arg === 'light' || arg === 'dark' || arg === 'system')) {
       updateStoredSettingsValues({ 'appearance.theme': arg });
     }
@@ -9764,6 +9778,7 @@ export function StoryWriterHome({
           mode="home"
           onAction={handleHomeAction}
           recentProjects={recentProjects}
+          recentProjectsError={recentProjectsError}
           projectOpen={false}
         />
         <div className="title">
@@ -9778,6 +9793,9 @@ export function StoryWriterHome({
       </div>
       <HomeScreen
         recentProjects={recentProjects}
+        recentProjectsError={recentProjectsError}
+        onRetryRecentProjects={onRetryRecentProjects}
+        onOpenHelp={() => setGuidePage('start')}
         onOpenProject={onOpenProject}
         onOpenRecentProject={onOpenRecentProject || onOpenProject}
         onRemoveRecentProject={onRemoveRecentProject}
@@ -9790,7 +9808,7 @@ export function StoryWriterHome({
           {homeFeedback}
         </div>
       )}
-      <AuthorGuide page={guidePage} onClose={() => setGuidePage(null)} />
+      <AuthorGuide page={guidePage} onNavigate={setGuidePage} onClose={() => setGuidePage(null)} />
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

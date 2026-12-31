@@ -1,22 +1,17 @@
-/**
- * Implements Source Config behavior for the application shell layer. The file keeps related
- * helpers and declarations together so the workflow has a clear owner.
- */
+/** Share the packaged frontend's identity across Home, Settings and offline Help. */
+import { version } from '../../package.json';
+
+/** The project file format has its own lifecycle, independent of the application release. */
 export const SOURCE_CONFIG = {
   appName: 'StoryWriter',
-  appVersion: '0.1.0',
+  appVersion: version,
   releaseChannel: 'preview',
+  projectFormat: '1.0.0',
 } as const;
 
-/**
- * Stores the APP VERSION LABEL value used by the Source Config workflow.
- */
+/** Compact version label for Settings. */
 export const APP_VERSION_LABEL = `v${SOURCE_CONFIG.appVersion}`;
-/**
- * Stores the APP VERSION WITH CHANNEL value used by the Source Config workflow.
- */
+/** Home includes the channel so that preview builds are recognizable at launch. */
 export const APP_VERSION_WITH_CHANNEL = `${APP_VERSION_LABEL} · ${SOURCE_CONFIG.releaseChannel}`;
-/**
- * Stores the APP ABOUT LABEL value used by the Source Config workflow.
- */
-export const APP_ABOUT_LABEL = `${SOURCE_CONFIG.appName} ${SOURCE_CONFIG.appVersion}`;
+/** Human-readable identity for offline Help and the reviewed support summary. */
+export const APP_ABOUT_LABEL = `${SOURCE_CONFIG.appName} ${SOURCE_CONFIG.appVersion} (${SOURCE_CONFIG.releaseChannel})`;

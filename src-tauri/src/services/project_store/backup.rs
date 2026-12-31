@@ -70,18 +70,24 @@ pub fn destination(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(parent.join(name))
 }
 
-/// Never follow symbolic links, including Windows directory junctions.
-fn regular_metadata(path: &Path) -> Result<fs::Metadata, String> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|_| "A required file is missing or unreadable.")?;
+/// Share the same no-follow rule for project layout checks and verified copies.
+/// Windows directory junctions are reparse points even when is_symlink() is false.
+pub(super) fn redirected(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & 0x400 != 0 {
-            return Err(REDIRECT.into());
+            return true;
         }
     }
-    if meta.is_symlink() || !(meta.is_file() || meta.is_dir()) {
+    meta.is_symlink()
+}
+
+/// Never follow symbolic links, including Windows directory junctions.
+fn regular_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let meta =
+        fs::symlink_metadata(path).map_err(|_| "A required file is missing or unreadable.")?;
+    if redirected(&meta) || !(meta.is_file() || meta.is_dir()) {
         return Err(REDIRECT.into());
     }
     Ok(meta)

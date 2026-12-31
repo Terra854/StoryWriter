@@ -18,8 +18,8 @@ pub struct CopyRequest {
 /// Manual, scheduled, restore and cleanup operations share one cross-window lock.
 fn storage(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
-    match std::env::var_os("STORYWRITER_APP_DATA_DIR") {
-        Some(path) => Ok(PathBuf::from(path)),
+    match crate::services::project_store::app_data::override_path()? {
+        Some(path) => Ok(path),
         None => app.path().app_local_data_dir().map_err(|_| "Cannot locate local settings.".into()),
     }
 }

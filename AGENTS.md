@@ -79,8 +79,10 @@ Build desktop packages:
 npm run tauri build
 ```
 
-The current Tauri bundle target is `deb`; generated packages are written under
-`src-tauri/target/release/bundle/`.
+Windows targets per-user NSIS and Linux targets Debian packages. Use
+`npm run desktop:package` for a checked unsigned preview under
+`src-tauri/target/release/bundle/`. See `docs/desktop-distribution.md` for
+verification and installed-app checks.
 
 ## Validation Expectations
 

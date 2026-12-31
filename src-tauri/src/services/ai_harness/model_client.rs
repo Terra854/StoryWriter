@@ -247,7 +247,9 @@ pub(crate) async fn single_reference_attempt(
 /// Synthetic replay is isolated from the developer's personal profile. An explicitly
 /// isolated settings directory still exercises the same privacy gate as desktop requests.
 fn permit_dispatch() -> Result<(), String> {
-    if OFFLINE.try_with(|_| ()).is_ok() && std::env::var_os("STORYWRITER_APP_DATA_DIR").is_none() {
+    if OFFLINE.try_with(|_| ()).is_ok()
+        && crate::services::project_store::app_data::override_path()?.is_none()
+    {
         return Ok(());
     }
     crate::services::settings::require_model_access()

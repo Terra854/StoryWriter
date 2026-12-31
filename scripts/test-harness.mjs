@@ -1,8 +1,5 @@
 // Run named offline integration targets and reject silently empty Cargo selections.
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { runNativeTests } from './test-native.mjs';
 import { fileURLToPath } from 'node:url';
 import process from 'node:process';
 
@@ -32,23 +29,14 @@ export function checkResults(status, output, count) {
   return summaries.reduce((sum, m) => sum + Number(m[1]), 0);
 }
 
-/** Keep profile data disposable, including when a test or the compiler fails. */
+/** The same isolated test environment covers both the release gate and direct harness runs. */
 function run() {
-  const scratch = mkdtempSync(join(tmpdir(), 'storywriter-harness-'));
-  try {
-    const args = ['test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '-j', '1', '--no-fail-fast',
-      ...targets.flatMap(name => ['--test', name + '_tests'])];
-    const result = spawnSync('cargo', args, {
-      env: { ...process.env, STORYWRITER_APP_DATA_DIR: scratch },
-      stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
-    });
-    if (result.error) throw result.error;
-    process.stdout.write(result.stdout);
-    const count = checkResults(result.status, result.stdout, targets.length);
-    process.stdout.write(`Harness: ${count} tests passed across ${targets.length} targets\n`);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  const args = ['-j', '1', '--no-fail-fast',
+    ...targets.flatMap(name => ['--test', name + '_tests'])];
+  const result = runNativeTests(args, true);
+  process.stdout.write(result.stdout);
+  const count = checkResults(result.status, result.stdout, targets.length);
+  process.stdout.write(`Harness: ${count} tests passed across ${targets.length} targets\n`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) run();

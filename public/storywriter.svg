@@ -1,0 +1,19 @@
+<!-- The page fold and pen nib share a centerline, including at favicon sizes. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>StoryWriter</title>
+  <defs>
+    <linearGradient id="cover" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop stop-color="#343453"/>
+      <stop offset="1" stop-color="#171826"/>
+    </linearGradient>
+    <linearGradient id="brass" x1="0.18" y1="0" x2="0.82" y2="1">
+      <stop stop-color="#ffda82"/>
+      <stop offset="1" stop-color="#d4a24c"/>
+    </linearGradient>
+  </defs>
+  <rect x="20" y="20" width="984" height="984" rx="222" fill="url(#cover)"/>
+  <path fill="#d4a24c" d="M110 460h32v244c147 3 263 46 370 118 107-72 223-115 370-118V460h32v282c-161 6-293 48-402 123-109-75-241-117-402-123Z"/>
+  <path fill="#f5efe1" d="M170 364c146 21 241 92 320 218v190c-86-63-191-99-320-108Z"/>
+  <path fill="#f5efe1" d="M854 364c-146 21-241 92-320 218v190c86-63 191-99 320-108Z"/>
+  <path fill="url(#brass)" d="M496 139 350 390c60 40 113 90 162 161 49-71 102-121 162-161L528 139v181a45 45 0 1 1-32 0Z"/>
+</svg>

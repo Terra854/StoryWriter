@@ -1,0 +1,27 @@
+/* Keep recovery actions in the window flow, clear of tabs and title-bar commands. */
+#root:has(> .startup-notices) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+#root > .startup-notices + .app {
+  height: 100%;
+  min-height: 0;
+}
+.startup-notices {
+  background: var(--chrome-2);
+  color: var(--text-hi);
+  border-bottom: 1px solid var(--warn);
+  max-height: 25vh;
+  overflow: auto;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+.startup-notices > div {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+.startup-notices button {
+  flex-shrink: 0;
+}

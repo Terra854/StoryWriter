@@ -1,6 +1,8 @@
 // Implements local project-file behavior for Mod. This layer preserves project Markdown, JSON,
 // and JSONL files as the source of truth.
 pub mod atomic_write;
+/// Resolve durable native settings, private drafts and explicit isolated overrides.
+pub(crate) mod app_data;
 /// Verified independent copies and isolated rescue for interrupted project saves.
 pub mod backup;
 /// Groups cache backend code under the Mod module.

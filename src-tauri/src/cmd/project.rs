@@ -20,7 +20,10 @@ use std::path::Path;
 #[tauri::command]
 pub fn create_project(name: String, path: String) -> Result<Project, String> {
     let project = crate::services::project_store::project_lifecycle::create_project(path, &name)?;
-    let _ = remember_project_from_root(default_app_data_dir(), &project.path);
+    // A successful project creation must stay usable even if Home cannot load its history.
+    if let Ok(base) = default_app_data_dir() {
+        let _ = remember_project_from_root(base, &project.path);
+    }
     Ok(project)
 }
 
@@ -71,10 +74,12 @@ pub async fn dispatch_recent_projects() -> Result<Vec<RecentProject>, String> {
 #[tauri::command]
 pub fn open_project(path: String) -> Result<Project, String> {
     let project = crate::services::project_store::project_lifecycle::open_project(&path)?;
-    let _ = crate::services::project_store::recent_projects::remember_for_open(
-        &default_app_data_dir(),
-        Path::new(&path),
-    );
+    if let Ok(base) = default_app_data_dir() {
+        let _ = crate::services::project_store::recent_projects::remember_for_open(
+            &base,
+            Path::new(&path),
+        );
+    }
     Ok(project)
 }
 
@@ -226,12 +231,12 @@ pub fn save_project_document(
 /// backend services.
 #[tauri::command]
 pub fn list_recent_projects() -> Result<Vec<RecentProject>, String> {
-    list_recent_projects_from_store(default_app_data_dir())
+    list_recent_projects_from_store(default_app_data_dir()?)
 }
 
 /// Handles the remove recent project Tauri command by validating inputs and delegating to
 /// backend services.
 #[tauri::command]
 pub fn remove_recent_project(path: String) -> Result<Vec<RecentProject>, String> {
-    remove_recent_project_from_store(default_app_data_dir(), path)
+    remove_recent_project_from_store(default_app_data_dir()?, path)
 }

@@ -8,8 +8,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::atomic_write::{
-    check_version, disk_version, read_consistent, recover_editor_save, SaveTransaction,
+    check_version, disk_version, read_consistent, read_consistent_bound, SaveTransaction,
 };
+use super::backup::{publish, redirected};
 use crate::models::manuscript_document::ManuscriptDocument;
 use crate::models::project::Project;
 use crate::models::project_manifest::ProjectManifest;
@@ -22,27 +23,28 @@ use crate::services::world_store::create_world_categories::category_snapshot;
 use crate::services::world_store::create_world_entries::read_world_entries;
 
 use super::json_store::{read_json, write_json};
-use super::manifest_repository::{read_manifest, write_manifest};
+use super::manifest_repository::{manifest_path, read_manifest, write_manifest};
 use super::path_safety::join_project_path;
 use super::workspace_state::{WorkspaceState, WorkspaceStateTab};
 
 /// Defines the FORMAT VERSION constant used by Project lifecycle.
 const FORMAT_VERSION: &str = "1.0.0";
 
-/// Implements the create project operation for Project lifecycle.
+/// Publish one complete project. The destination never exposes a partially written first chapter.
 pub fn create_project(parent: impl AsRef<Path>, name: &str) -> Result<Project, String> {
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
         return Err("Project name is required".to_string());
     }
 
-    let root = parent.as_ref().join(safe_project_dir_name(trimmed_name));
-    if root.exists() {
+    let parent = parent.as_ref();
+    let folder = safe_project_dir_name(trimmed_name);
+    let root = parent.join(&folder);
+    if fs::symlink_metadata(&root).is_ok() {
         return Err("Project directory already exists".to_string());
     }
-
-    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    ensure_project_layout(&root)?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let destination = parent.canonicalize().map_err(|error| error.to_string())?.join(folder);
 
     let project_id = Uuid::new_v4();
     let now = now_rfc3339();
@@ -59,18 +61,32 @@ pub fn create_project(parent: impl AsRef<Path>, name: &str) -> Result<Project, S
         is_test_artifact: false,
     };
 
-    write_manifest(&root, &manifest)?;
-    write_default_files(&root)?;
-    write_initial_story(&root, &manifest.id, trimmed_name, &story_id, &document_id)?;
+    // The early collision check only improves the error message. The final directory rename
+    // must refuse an occupied destination even when two creators pass that check together.
+    publish(&destination, |stage| {
+        ensure_project_layout(stage)?;
+        write_default_files(stage)?;
+        write_initial_story(stage, &manifest.id, trimmed_name, &story_id, &document_id)?;
+        write_manifest(stage, &manifest)
+    })?;
 
     Ok(project_from_manifest(root, manifest, project_id))
 }
 
-/// Implements the open project operation for Project lifecycle.
+/// Reject redirected layout and malformed owners before creating folders or replaying saves.
 pub fn open_project(root: impl AsRef<Path>) -> Result<Project, String> {
     let root = root.as_ref();
-    let manifest = read_manifest(root)
-        .map_err(|_| "The selected folder is not a StoryWriter project.".to_string())?;
+    let invalid = "The selected folder is not a StoryWriter project.";
+    // A trailing slash can make symlink_metadata follow the final link on Unix.
+    let selected: PathBuf = root.components().collect();
+    if !layout_entry(&selected, true)? {
+        return Err(invalid.into());
+    }
+    let resolved = root.canonicalize().map_err(|_| invalid)?;
+    if !layout_entry(&manifest_path(&resolved), false)? {
+        return Err(invalid.into());
+    }
+    let manifest = read_manifest(&resolved).map_err(|_| invalid)?;
 
     if manifest.format_version != FORMAT_VERSION {
         return Err(format!(
@@ -79,18 +95,18 @@ pub fn open_project(root: impl AsRef<Path>) -> Result<Project, String> {
         ));
     }
 
-    ensure_project_layout(root)?;
-    // Either journal can repair the selected owner. Do not return its pre-recovery snapshot.
-    let manifest = if recover_editor_save(root)? { read_manifest(root)? } else { manifest };
+    let project_id = Uuid::parse_str(&manifest.id)
+        .map_err(|_| "Project manifest has an invalid project id.".to_string())?;
+    ensure_project_layout(&resolved)?;
+    // Either journal can repair the selected owner. Bind both recovery and the resulting
+    // snapshot to the validated identity rather than trusting the next manifest on disk.
+    let manifest = read_consistent_bound(root, &manifest.id, &resolved, || read_manifest(root))?;
 
     // Older recovery logs contained provider text without an expiry. Cleanup failure must
     // never prevent access to the manuscript. Capture management also reports it on access.
-    if let Err(reason) = crate::services::ai_harness::trace_writer::purge_legacy(root) {
+    if let Err(reason) = crate::services::ai_harness::trace_writer::purge_legacy(&resolved) {
         tracing::warn!("{reason}");
     }
-
-    let project_id = Uuid::parse_str(&manifest.id)
-        .map_err(|_| "Project manifest has an invalid project id.".to_string())?;
 
     Ok(project_from_manifest(root.to_path_buf(), manifest, project_id))
 }
@@ -791,9 +807,26 @@ fn project_from_manifest(root: PathBuf, manifest: ProjectManifest, project_id: U
     }
 }
 
-/// Implements the ensure project layout operation for Project lifecycle.
-fn ensure_project_layout(root: impl AsRef<Path>) -> Result<(), String> {
-    let root = root.as_ref();
+/// Missing layout entries are allowed for older projects. A link (including a dangling one)
+/// or an unexpected file type must never be treated as a missing directory to repair.
+fn layout_entry(path: &Path, directory: bool) -> Result<bool, String> {
+    let invalid = "A project path is linked, inaccessible or has the wrong type. Choose a regular local project folder.";
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(invalid.into()),
+    };
+    let expected = if directory { meta.is_dir() } else { meta.is_file() };
+    if !expected || redirected(&meta) {
+        return Err(invalid.into());
+    }
+    Ok(true)
+}
+
+/// Inspect every existing parent before creating the first missing directory. The caller
+/// supplies an absolute, resolved root. Parents precede their children in both passes.
+fn ensure_project_layout(root: &Path) -> Result<(), String> {
+    let mut missing = Vec::new();
     for dir in [
         "stories",
         "world",
@@ -815,7 +848,35 @@ fn ensure_project_layout(root: impl AsRef<Path>) -> Result<(), String> {
         "exports",
         "cache",
     ] {
-        fs::create_dir_all(root.join(dir)).map_err(|error| error.to_string())?;
+        let path = root.join(dir);
+        if !layout_entry(&path, true)? {
+            missing.push(path);
+        }
+    }
+    // These optional paths are consulted during replay. Leave them absent on a clean open.
+    for dir in ["trash", "revisions/repair"] {
+        layout_entry(&root.join(dir), true)?;
+    }
+    for file in
+        ["revisions/.pending-editor-save", "revisions/.editor-save.lock", "trash/pending.json"]
+    {
+        layout_entry(&root.join(file), false)?;
+    }
+    for path in missing {
+        let parent = path.parent().ok_or("Missing project folder.")?;
+        if parent.canonicalize().ok().as_deref() != Some(parent) {
+            return Err("A project folder changed while opening. Select it again.".into());
+        }
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A second opener may have repaired a legacy directory at the same time.
+                if !layout_entry(&path, true)? {
+                    return Err("A project folder changed while opening. Select it again.".into());
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
     }
     Ok(())
 }
@@ -1004,6 +1065,9 @@ pub fn now_rfc3339() -> String {
 
 /// Saves and live metrics share the same author-facing definitions.
 pub(crate) use crate::services::document_store::word_and_scene_counts::{scene_count, word_count};
+
+#[cfg(test)]
+mod opening_tests;
 
 #[cfg(test)]
 mod round_trip_tests {

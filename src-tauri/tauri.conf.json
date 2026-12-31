@@ -1,29 +1,36 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "storytelling-ai-canvas",
+  "productName": "StoryWriter",
   "version": "0.1.0",
   "identifier": "com.terra854.storytelling-ai-canvas",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && node scripts/desktop-release.mjs assets",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "storytelling-ai-canvas",
+        "title": "StoryWriter",
         "width": 800,
         "height": 600
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["deb"],
+    "publisher": "Terra854",
+    "category": "Productivity",
+    "license": "Apache-2.0",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Draft, revise and publish stories with StoryWriter",
+    "longDescription": "Write manuscripts, organize worldbuilding notes and review revisions in local project folders. Compile reading copies and optionally connect a model for writing assistance.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -18,6 +18,8 @@ import type { StartFromHomeRecentProject } from './start-from-home.types';
  */
 interface StartFromHomeProps {
   recentProjects: StartFromHomeRecentProject[];
+  recentProjectsError?: boolean;
+  onRetryRecentProjects?: () => void | Promise<void>;
   onOpenProject: () => void;
   onOpenRecentProject: (rootPath: string) => void;
   onRemoveRecentProject?: (rootPath: string) => void | Promise<void>;

@@ -12,7 +12,7 @@ pub fn project_store_continue_recent_work(
 ) -> Result<ContinueRecentWorkResponse, String> {
     let recent_projects =
         crate::services::project_store::recent_projects::remember_project_from_root(
-            crate::services::project_store::recent_projects::default_app_data_dir(),
+            crate::services::project_store::recent_projects::default_app_data_dir()?,
             &request.project_path,
         )?;
     let recent_project = recent_projects

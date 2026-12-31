@@ -3,6 +3,7 @@
  * selection, and dirty-state decisions remain centralized.
  */
 import { create } from 'zustand';
+import { guidePageFor } from './guide-pages';
 
 import type {
   WorkingMenuBarStatus,
@@ -341,7 +342,7 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if (key === 'help' && !['help:shortcuts', 'help:about', 'help:docs'].includes(action)) {
+  if (key === 'help' && action !== 'help:shortcuts' && !guidePageFor(action)) {
     return {
       enabled: false,
       disabledReason: 'This resource is unavailable in the offline guide.',

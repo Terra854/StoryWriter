@@ -36,7 +36,7 @@ struct CapabilityProbe {
 pub async fn detect_model_capabilities(
     request: DetectModelCapabilitiesRequest,
 ) -> Result<ModelCapabilityDetectionResult, String> {
-    detect_model_capabilities_in(default_app_data_dir(), request).await
+    detect_model_capabilities_in(default_app_data_dir()?, request).await
 }
 
 /// Detects model capabilities against a supplied app data directory for tests.

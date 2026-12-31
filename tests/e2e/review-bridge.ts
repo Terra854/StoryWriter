@@ -4,7 +4,7 @@ import type { Page } from '@playwright/test';
 /** Keep service calls and project writes entirely in the browser for this smoke test. */
 export async function installReviewBridge(
   page: Page,
-  scenario: 'single' | 'partial' | 'repeat' | 'blank' | 'echo' = 'single',
+  scenario: 'single' | 'partial' | 'repeat' | 'blank' | 'echo' | 'startup' = 'single',
   appearance?: {scale: number; theme: string; projectName: string},
 ) {
   await page.addInitScript(({scenario, appearance}) => {
@@ -104,6 +104,7 @@ export async function installReviewBridge(
             };
             execution?: { profile_id: string; operation_id: string };
             operationId?: string;
+            event?: string;
             action?: string;
             draft?: { content: string };
           } = {},
@@ -111,6 +112,8 @@ export async function installReviewBridge(
           requests.push(command);
           switch (command) {
             case 'plugin:event|listen':
+              if (scenario === 'startup' && args.event === 'tauri://close-requested' &&
+                  !window.sessionStorage.getItem('closeReady')) throw new Error('private-close-canary');
               return 1;
             case 'get_settings':
               // Keep saves explicit so background timers cannot mask a keyboard action.
@@ -131,6 +134,8 @@ export async function installReviewBridge(
                 warnings: [],
               };
             case 'list_recent_projects':
+              if (scenario === 'startup' && !window.sessionStorage.getItem('recentsReady'))
+                throw new Error('private-recents-canary');
               return [project];
             case 'open_project':
               return project;

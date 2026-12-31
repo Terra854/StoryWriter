@@ -105,7 +105,9 @@ vi.mock('./features/world/edit-world-entries.api', () => ({
   updateWorldEntry: (...args: unknown[]) => mocks.updateWorldEntry(...args),
 }));
 
-vi.mock('./features/settings/settings-management.store', () => ({
+// Keep the real startup warning state while controlling save timing in these integration cases.
+vi.mock('./features/settings/settings-management.store', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./features/settings/settings-management.store')>()),
   useAcknowledgedAutosave: () => mocks.autosaveMode(),
 }));
 

@@ -269,11 +269,14 @@ function RecentCard({ p, onOpen, onLocate, onRemove }) {
 // ---------- main screen ----------
 export function HomeScreen({
   recentProjects = [],
+  recentProjectsError = false,
+  onRetryRecentProjects,
   onOpenProject,
   onOpenRecentProject,
   onRemoveRecentProject,
   onNewStory,
   onOpenSettings,
+  onOpenHelp,
 }) {
   const normalizedRecent = recentProjects.map(normalizeRecentProject);
   const current = normalizedRecent.find((p) => !p.missing) || null;
@@ -299,7 +302,7 @@ export function HomeScreen({
             <button className="home-icon-btn" title="Settings" onClick={onOpenSettings}>
               <Icon name="gear" size={14} />
             </button>
-            <button className="home-icon-btn" title="Help is not installed in this build" disabled>
+            <button className="home-icon-btn" title="Open help" aria-label="Open help" onClick={onOpenHelp}>
               <Icon name="info" size={14} />
             </button>
           </div>
@@ -333,6 +336,20 @@ export function HomeScreen({
               </button>
             </div>
           </div>
+          {/* A failed refresh leaves earlier shortcuts useful. Keep the error separate
+              from the empty state and never echo a native error or file path here. */}
+          {recentProjectsError && (
+            <div role="alert">
+              Could not load recent projects.{' '}
+              {recent.length > 0 && 'Showing the previous list. '}
+              You can still open a project folder.{' '}
+              {onRetryRecentProjects && (
+                <button type="button" className="btn-action" onClick={onRetryRecentProjects}>
+                  Retry recent projects
+                </button>
+              )}
+            </div>
+          )}
           <div className="home-recent-grid">
             {recent.length > 0 ? (
               recent.map((p) => (
@@ -344,7 +361,7 @@ export function HomeScreen({
                   onRemove={onRemoveRecentProject}
                 />
               ))
-            ) : (
+            ) : recentProjectsError ? null : (
               <button className="home-recent empty" onClick={onOpenProject}>
                 <span className="home-recent-spine" style={{ background: 'var(--accent)' }} />
                 <div className="home-recent-body">

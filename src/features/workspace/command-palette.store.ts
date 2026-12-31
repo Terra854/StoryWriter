@@ -488,6 +488,27 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     keywords: 'offline guide draft backup planning review',
   },
   {
+    id: 'help.about',
+    group: 'Help',
+    title: 'About StoryWriter',
+    action: 'help:about',
+    keywords: 'version preview license',
+  },
+  {
+    id: 'help.release',
+    group: 'Help',
+    title: 'Release notes',
+    action: 'help:release',
+    keywords: 'changes new preview',
+  },
+  {
+    id: 'help.issue',
+    group: 'Help',
+    title: 'Report an issue…',
+    action: 'help:issue',
+    keywords: 'support troubleshooting diagnostics bug',
+  },
+  {
     id: 'workspace.accessibilityBasics',
     group: 'Help',
     title: 'Accessibility Basics',

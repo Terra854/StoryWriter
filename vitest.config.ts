@@ -19,6 +19,7 @@ export default defineConfig({
       '**/node_modules/**',
       '**/dist/**',
       '**/tests/e2e/**',
+      'scripts/desktop-release.test.mjs',
       'scripts/test-harness.test.mjs',
       'scripts/local-model.test.mjs',
       'scripts/install-semantic-model.test.mjs',

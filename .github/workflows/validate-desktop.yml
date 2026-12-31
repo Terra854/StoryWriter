@@ -1,0 +1,129 @@
+# A maintainer can validate a trusted ref without signing, publishing or retaining packages.
+name: Validate desktop packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CI: 'true'
+      CARGO_BUILD_JOBS: '2'
+      # Keep the many linked native integration targets within hosted runner storage.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: '1.99.0'
+    steps:
+      - name: Check out clean sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.14.0'
+
+      - name: Install the Rust toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --no-self-update
+
+      - name: Install native build prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl file libayatana-appindicator3-dev librsvg2-dev \
+            libssl-dev libwebkit2gtk-4.1-dev libxdo-dev libdbus-1-dev patchelf dpkg-dev fakeroot xdg-utils
+
+      - name: Record tool versions
+        run: |
+          node --version
+          npm --version
+          rustc --version
+          cargo --version
+
+      - name: Install locked JavaScript dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Fetch locked native dependencies
+        run: cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Install the matching Chromium and Linux browser dependencies
+        if: runner.os == 'Linux'
+        run: npm exec --offline -- playwright install --with-deps chromium
+      - name: Install the matching Chromium
+        if: runner.os == 'Windows'
+        run: npm exec --offline -- playwright install chromium
+
+      # Includes source validation, release, native, performance and browser smoke checks.
+      - name: Run automated checks without fetching packages
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          npm_config_offline: 'true'
+        run: npm run test:full
+
+      - name: Reclaim native test space before the release build
+        run: cargo clean --locked --manifest-path src-tauri/Cargo.toml --profile dev
+
+      # The Tauri bundler may provision platform tools, such as NSIS, on a fresh host.
+      - name: Build and verify the native preview
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: npm run desktop:package
+      - name: Confirm locked inputs stayed unchanged
+        run: git diff --exit-code -- package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+
+      - name: Install and remove the Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          bundle="$PWD/src-tauri/target/release/bundle/deb"
+          package="$bundle/storytelling-ai-canvas_${version}_amd64.deb"
+          test -s "$bundle/release-manifest.json"
+          test -s "$package"
+          test "$(dpkg-deb -f "$package" Package)" = storytelling-ai-canvas
+          test "$(dpkg-deb -f "$package" Version)" = "$version"
+          test "$(dpkg-deb -f "$package" Architecture)" = amd64
+          sudo apt-get install -y --no-install-recommends "$package"
+          test -x /usr/bin/storytelling-ai-canvas
+          test "$(dpkg-query -W -f='${Version}' storytelling-ai-canvas)" = "$version"
+          sudo apt-get purge -y storytelling-ai-canvas
+          test ! -e /usr/bin/storytelling-ai-canvas
+
+      - name: Install and remove the current-user Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json).version
+          $release = Join-Path $env:GITHUB_WORKSPACE 'src-tauri/target/release'
+          $bundle = Join-Path $release 'bundle/nsis'
+          $installer = Join-Path $bundle ("StoryWriter_{0}_x64-setup.exe" -f $version)
+          $manifest = Join-Path $bundle 'release-manifest.json'
+          if (!(Test-Path -LiteralPath $manifest -PathType Leaf) -or !(Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw 'Missing verified Windows package or manifest'
+          }
+          $install = Join-Path $env:RUNNER_TEMP ('StoryWriter-' + [guid]::NewGuid().ToString('N'))
+          # NSIS takes the complete unquoted tail of the command line as the /D path.
+          $setup = Start-Process -FilePath $installer -ArgumentList "/S /D=$install" -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)" }
+          $binary = Join-Path $install 'storytelling-ai-canvas.exe'
+          # Tauri patches only the bundle marker in the NSIS payload.
+          node scripts/desktop-release.mjs installed "$binary"
+          if ($LASTEXITCODE) { throw 'Installed executable differs from the expected NSIS payload' }
+          $uninstaller = Join-Path $install 'uninstall.exe'
+          $remove = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($remove.ExitCode -ne 0 -or (Test-Path -LiteralPath $binary)) {
+            throw 'Windows uninstall failed'
+          }

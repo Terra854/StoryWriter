@@ -35,7 +35,7 @@ pub async fn save_model_profile(
     session_only: Option<bool>,
 ) -> Result<ModelProfilesResult, String> {
     blocking(move || {
-        ProfileStore::desktop(&default_app_data_dir()).save(
+        ProfileStore::desktop(&default_app_data_dir()?).save(
             request,
             credential_action.unwrap_or(CredentialAction::Keep),
             session_only.unwrap_or(false),

@@ -5,6 +5,8 @@ managing worldbuilding documents, reviewing AI-assisted edits, and running
 continuity-oriented writing workflows. It is built with Tauri, React,
 TypeScript, Rust, CodeMirror, and local project files.
 
+See [installation and upgrade guidance](docs/desktop-distribution.md) before testing a local package.
+
 The app is currently a `0.1.0` preview. Core writing and project workflows are
 local by default. AI features are optional and use user-configured
 OpenAI-compatible model endpoints.
@@ -49,8 +51,8 @@ See [current workflow limits](docs/functional-limitations.md) before choosing a 
 
 ## Requirements
 
-- Node.js and npm.
-- Rust toolchain with Cargo.
+- Node.js 22.14 and npm, and Rust 1.99 with Cargo are the validation baseline.
+- Windows builds need the MSVC C++ tools, Windows SDK and WebView2 runtime.
 - Platform prerequisites for Tauri 2.
 
 On Debian or Ubuntu based Linux systems, Tauri builds usually need WebKitGTK and
@@ -59,7 +61,7 @@ system build libraries. A typical setup is:
 ```sh
 sudo apt update
 sudo apt install -y \
-  build-essential \
+  build-essential pkg-config libdbus-1-dev patchelf dpkg-dev fakeroot xdg-utils \
   curl \
   file \
   libayatana-appindicator3-dev \
@@ -76,7 +78,9 @@ with the matching Tauri prerequisites installed.
 ## Install
 
 ```sh
-npm install
+npm ci
+cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+npx playwright install chromium
 ```
 
 ## Development
@@ -106,10 +110,17 @@ npm run test:release
 
 This runs:
 
+- Desktop identity, lockfile and packaging checks.
 - ESLint.
 - Vitest unit and integration tests.
 - TypeScript and Vite production build.
 - Non-stress Rust backend tests.
+- Offline AI harness checks.
+
+`npm run test:full` adds the full native suite, performance checks and
+browser smoke tests against Vite with a simulated desktop bridge. Use
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` for an existing local Chrome installation.
+Desktop packaging and native launch are separate checks.
 
 Run the full local suite:
 
@@ -148,39 +159,22 @@ The built web assets are written to `dist/`.
 
 ## Build Desktop Packages
 
-Build the Tauri application and generate native packages:
+From the host OS, build a local, unsigned preview using the default Cargo target directory.
 
 ```sh
-npm run tauri build
+npm run desktop:package
+npm run desktop:verify
 ```
 
-The current bundle configuration is in `src-tauri/tauri.conf.json`:
+Windows produces a per-user NSIS setup executable under
+`src-tauri/target/release/bundle/nsis/`. Linux produces a Debian package
+under `src-tauri/target/release/bundle/deb/`. Each directory gets a local
+`release-manifest.json` with the package and executable checksums.
+The executable keeps its original name, `storytelling-ai-canvas`.
 
-- Product name: `storytelling-ai-canvas`
-- Version: `0.1.0`
-- Bundle target: `deb`
-
-With the current configuration, Linux `.deb` packages are generated under:
-
-```text
-src-tauri/target/release/bundle/deb/
-```
-
-The compiled application binary is generated under:
-
-```text
-src-tauri/target/release/
-```
-
-To build a different package type, update `bundle.targets` in
-`src-tauri/tauri.conf.json` or pass a Tauri bundle override, for example:
-
-```sh
-npm run tauri build -- --bundles deb
-```
-
-Native packaging depends on the operating system. Build Linux packages on
-Linux, Windows packages on Windows, and macOS packages on macOS.
+Read [Installation, updates and distribution](docs/desktop-distribution.md)
+for requirements, data locations, signing limits and the installed-app checks.
+macOS packaging is outside this preview validation.
 
 ## Project Layout
 

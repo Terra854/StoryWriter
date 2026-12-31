@@ -16,7 +16,7 @@ use crate::services::project_store::recent_projects::default_app_data_dir;
 pub fn manage_recent_projects(
     request: ManageRecentProjectsRequest,
 ) -> Result<ManageRecentProjectsResponse, String> {
-    manage_recent_projects_service(default_app_data_dir(), request)
+    manage_recent_projects_service(default_app_data_dir()?, request)
 }
 
 /// Handles the remove recent project entry Tauri command by validating inputs and delegating
@@ -25,5 +25,5 @@ pub fn manage_recent_projects(
 pub fn remove_recent_project_entry(
     request: RemoveRecentProjectRequest,
 ) -> Result<RemoveRecentProjectResponse, String> {
-    remove_recent_project_entry_service(default_app_data_dir(), request)
+    remove_recent_project_entry_service(default_app_data_dir()?, request)
 }

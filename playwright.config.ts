@@ -1,23 +1,18 @@
-/**
- * Configures Playwright smoke tests that exercise the packaged desktop shell through the Tauri
- * harness.
- */
+/** Browser checks exercise the Vite workspace with a simulated desktop bridge. */
 import { defineConfig, devices } from '@playwright/test';
 
-/**
- * Exports the Playwright configuration used by desktop smoke tests.
- */
+// Use the browser paired with the lockfile unless the operator specifies a local executable.
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim();
 export default defineConfig({
   testDir: './tests/e2e',
   timeout: 30_000,
   fullyParallel: true,
+  forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
   reporter: [['list'], ['html', { open: 'never', outputFolder: 'playwright-report' }]],
   use: {
     baseURL: 'http://127.0.0.1:1420',
-    launchOptions: {
-      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? '/usr/bin/google-chrome',
-    },
+    launchOptions: executablePath ? { executablePath } : {},
     trace: 'on-first-retry',
   },
   projects: [

@@ -237,8 +237,8 @@ fn apply_in(dir: &Path, action: Action, scope: Option<&Scope<'_>>) -> Result<His
 /// Verify the live identity before creating or reviewing a private receipt. Never replay a write.
 #[tauri::command]
 pub async fn save_batch(app: tauri::AppHandle, request: Request) -> Result<History, String> {
-    let base = match std::env::var_os("STORYWRITER_APP_DATA_DIR").filter(|s| !s.is_empty()) {
-        Some(root) => PathBuf::from(root),
+    let base = match crate::services::project_store::app_data::override_path()? {
+        Some(root) => root,
         None => app.path().app_local_data_dir().map_err(|_| "Cannot locate recovery storage.")?,
     };
     tauri::async_runtime::spawn_blocking(move || dispatch(&base, request))

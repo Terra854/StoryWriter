@@ -2,6 +2,7 @@
  * Connects the root React component to the StoryWriter shell. It keeps the entry point stable
  * while the workspace implementation evolves underneath.
  */
+import { StartupNotices } from './app/startup-notices';
 import { SaveBatchRecovery } from './features/editor/save-batch-recovery';
 import {
   beginSaveBatch,
@@ -437,6 +438,9 @@ function App() {
   const project = useAppStore((state) => state.project);
   const setProject = useAppStore((state) => state.setProject);
   const recentProjects = useStartFromHomeStore((state) => state.recentProjects);
+  const recentProjectsError = useStartFromHomeStore((state) => !!state.error);
+  const [closeFailed, setCloseFailed] = useState(false);
+  const [closeAttempt, setCloseAttempt] = useState(0);
   const loadRecentProjects = useStartFromHomeStore((state) => state.loadRecentProjects);
   const removeRecentProjectEntry = useStartFromHomeStore((state) => state.removeRecentProjectEntry);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -2681,15 +2685,22 @@ function App() {
           requestQuitRef.current();
         });
         if (disposed) unlisten();
+        else setCloseFailed(false);
       })
-      .catch((err: unknown) => setLaunchError(String(err)));
+      .catch(() => {
+        if (!disposed) setCloseFailed(true);
+      });
 
     return () => {
       disposed = true;
       if (unlisten) unlisten();
     };
-  }, []);
+  }, [closeAttempt]);
 
+  // Opening a project clears transient feedback, never a failed close listener.
+  const safeguards = (
+    <StartupNotices closeFailed={closeFailed} retry={() => setCloseAttempt((n) => n + 1)} />
+  );
   const rescueDialog = rescuePath && (
     <PendingSaveRescue
       projectPath={rescuePath}
@@ -2704,8 +2715,11 @@ function App() {
   if (!project) {
     return (
       <AppShell>
+        {safeguards}
         <StartFromHomeView
           recentProjects={recentProjects}
+          recentProjectsError={recentProjectsError && '__TAURI_INTERNALS__' in window}
+          onRetryRecentProjects={() => void loadRecentProjects()}
           onOpenProject={openProject}
           onOpenRecentProject={openProjectAtPath}
           onRemoveRecentProject={removeRecentProjectFromHome}
@@ -2735,6 +2749,7 @@ function App() {
 
   return (
     <AppShell>
+      {safeguards}
       <DraftSessionContext value={draftSession}>
       <WorkspaceView
         key={workspaceGeneration}

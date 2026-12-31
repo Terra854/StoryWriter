@@ -187,17 +187,17 @@ pub fn manage_capture(
     ttl: Option<u64>,
 ) -> Result<CaptureStatus, String> {
     read_manifest(root).map_err(|_| "Open a StoryWriter project to manage captures.")?;
-    CaptureStore::new(root, &default_app_data_dir())?.manage(action, ttl, now())
+    CaptureStore::new(root, &default_app_data_dir()?)?.manage(action, ttl, now())
 }
 
 /// Use the same consent rules for assistant, selection and continuity recovery.
 pub fn write_trace(root: &Path, event: &ResponseRecoveryTrace, raw: &str) -> Result<(), String> {
-    CaptureStore::new(root, &default_app_data_dir())?.record(event, raw, now())
+    CaptureStore::new(root, &default_app_data_dir()?)?.record(event, raw, now())
 }
 
 /// Raw records are session-scoped. Remove only application-owned capture filenames at startup.
 pub fn expire_startup_captures() -> Result<(), String> {
-    let app = default_app_data_dir();
+    let app = default_app_data_dir()?;
     let dir = app.join("ai/captures");
     check_path(&app.join("ai"))?;
     check_path(&dir)?;

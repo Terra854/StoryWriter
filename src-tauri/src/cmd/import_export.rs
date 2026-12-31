@@ -136,8 +136,8 @@ pub async fn apply_editable_export(
 /// Store private stage receipts alongside other device-local recovery records.
 fn registry(window: &WebviewWindow) -> Result<std::path::PathBuf, String> {
     use tauri::Manager;
-    let base = match std::env::var_os("STORYWRITER_APP_DATA_DIR").filter(|s| !s.is_empty()) {
-        Some(root) => std::path::PathBuf::from(root),
+    let base = match crate::services::project_store::app_data::override_path()? {
+        Some(root) => root,
         None => window
             .path()
             .app_local_data_dir()

@@ -435,7 +435,7 @@ fn has_legacy(store: &ModelProfilesFile) -> bool {
 
 /// List sanitized profiles for the current application.
 pub fn list_model_profiles() -> Result<ModelProfilesResult, String> {
-    list_model_profiles_in(default_app_data_dir())
+    list_model_profiles_in(default_app_data_dir()?)
 }
 /// List metadata for an explicit application-data location.
 pub fn list_model_profiles_in(root: impl AsRef<Path>) -> Result<ModelProfilesResult, String> {
@@ -444,7 +444,7 @@ pub fn list_model_profiles_in(root: impl AsRef<Path>) -> Result<ModelProfilesRes
 
 /// Resolve the active profile and its credential as a single snapshot.
 pub fn active_model_profile() -> Result<Option<ModelProfile>, String> {
-    let root = default_app_data_dir();
+    let root = default_app_data_dir()?;
     let storage = ProfileStore::desktop(&root);
     let _guard = profile_lock()?;
     let store = storage.load()?;
@@ -453,7 +453,7 @@ pub fn active_model_profile() -> Result<Option<ModelProfile>, String> {
 
 /// Resolve a specific profile, including its backend-only credential.
 pub fn model_profile_by_id(id: &str) -> Result<ModelProfile, String> {
-    model_profile_by_id_in(default_app_data_dir(), id)
+    model_profile_by_id_in(default_app_data_dir()?, id)
 }
 /// Resolve a profile from an isolated app-data directory.
 pub fn model_profile_by_id_in(root: impl AsRef<Path>, id: &str) -> Result<ModelProfile, String> {
@@ -465,7 +465,7 @@ pub fn update_model_profile(
     id: &str,
     update: impl FnOnce(&mut ModelProfile),
 ) -> Result<ModelProfilesResult, String> {
-    update_model_profile_in(default_app_data_dir(), id, update)
+    update_model_profile_in(default_app_data_dir()?, id, update)
 }
 /// Apply evidence to the latest settings so a slow check cannot overwrite concurrent edits.
 pub fn update_model_profile_in(
@@ -485,7 +485,7 @@ pub fn update_model_profile_in(
 
 /// Legacy Rust saves remain compatible with callers supplying a new transient key.
 pub fn save_model_profile(request: SaveModelProfileRequest) -> Result<ModelProfilesResult, String> {
-    save_model_profile_in(default_app_data_dir(), request)
+    save_model_profile_in(default_app_data_dir()?, request)
 }
 /// Absence of a legacy key must never silently clear the existing credential.
 pub fn save_model_profile_in(
@@ -504,7 +504,7 @@ pub fn save_model_profile_in(
 pub fn set_active_model_profile(
     request: SetActiveModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    set_active_model_profile_in(default_app_data_dir(), request)
+    set_active_model_profile_in(default_app_data_dir()?, request)
 }
 /// Validate the selection against the latest profile list under the transaction lock.
 pub fn set_active_model_profile_in(
@@ -526,7 +526,7 @@ pub fn set_active_model_profile_in(
 pub fn delete_model_profile(
     request: DeleteModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    delete_model_profile_in(default_app_data_dir(), request)
+    delete_model_profile_in(default_app_data_dir()?, request)
 }
 /// Release the credential only once its metadata is durably removed.
 pub fn delete_model_profile_in(
@@ -540,7 +540,7 @@ pub fn delete_model_profile_in(
 pub async fn test_model_profile(
     request: TestModelProfileRequest,
 ) -> Result<ModelProfilesResult, String> {
-    test_model_profile_in(default_app_data_dir(), request).await
+    test_model_profile_in(default_app_data_dir()?, request).await
 }
 
 /// Tests a model profile using an explicit app data directory for isolated tests.

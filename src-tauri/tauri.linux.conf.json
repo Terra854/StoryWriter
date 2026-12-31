@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "storytelling-ai-canvas",
+  "bundle": {
+    "targets": ["deb"],
+    "linux": {
+      "deb": {
+        "section": "editors",
+        "desktopTemplate": "StoryWriter.desktop.hbs"
+      }
+    }
+  }
+}

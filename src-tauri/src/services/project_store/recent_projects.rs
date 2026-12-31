@@ -22,17 +22,9 @@ pub fn recent_display_name(manifest: &ProjectManifest) -> String {
     manifest.name.clone()
 }
 
-/// Implements the default app data dir operation for Recent projects.
-pub fn default_app_data_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("STORYWRITER_APP_DATA_DIR") {
-        return PathBuf::from(path);
-    }
-
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".storywriter");
-    }
-
-    std::env::temp_dir().join("storywriter")
+/// Shared durable root for settings, profile bindings, recent work and diagnostic captures.
+pub fn default_app_data_dir() -> Result<PathBuf, String> {
+    Ok(super::app_data::profile()?.root)
 }
 
 /// Never probe unrelated drives while recording a selection or removing a stale shortcut.

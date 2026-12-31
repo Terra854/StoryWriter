@@ -8,7 +8,9 @@ small, focused changes with clear testing notes are the easiest to review.
 Install the standard project dependencies:
 
 ```sh
-npm install
+npm ci
+cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+npx playwright install chromium
 ```
 
 Run the desktop app during development:
@@ -31,7 +33,7 @@ Use the smallest validation set that covers the change:
 
 ```sh
 npm run test:unit
-cargo test --manifest-path src-tauri/Cargo.toml --tests -- --skip stress_runner --skip stress_batch --skip stress_context_refinement
+npm run test:tauri:core
 ```
 
 For broader changes, run:
@@ -39,6 +41,8 @@ For broader changes, run:
 ```sh
 npm run test:release
 ```
+
+For changes to packaging, use the [native release checks](docs/desktop-distribution.md) on the target host.
 
 For desktop workflow changes, run the relevant app manually and include what
 you tested in the pull request description.

@@ -1,40 +1,51 @@
-/**
- * Renders the Error Boundary interface for the shared frontend feature. Components here
- * translate props and store state into author-facing controls.
- */
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+/** Contain render failures without displaying or recording the author's content. */
+import { Component, type ReactNode } from 'react';
 
 /**
- * Describes the Error Boundary Props shape used by the Error Boundary workflow.
+ * The boundary wraps the renderer so a failed workspace can be unmounted cleanly.
  */
 interface ErrorBoundaryProps {
   children: ReactNode;
 }
 
 /**
- * Describes the Error Boundary State shape used by the Error Boundary workflow.
+ * Keep only a flag. Error objects may contain paths, document text or credentials.
  */
 interface ErrorBoundaryState {
-  error: Error | null;
+  failed: boolean;
 }
 
-/**
- * Encapsulates Error Boundary behavior for the Error Boundary workflow.
- */
+/** React's default reporting includes the thrown value and component stack. */
+function reportRenderFailure() {
+  console.error('StoryWriter renderer error SW-UI-001');
+}
+
+/** Leave recovery to the author. An automatic reload could discard unsaved work. */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { error: null };
+  /** Override all three React root reporting paths, including errors outside a boundary. */
+  static readonly rootHandlers = {
+    onCaughtError: reportRenderFailure,
+    onUncaughtError: reportRenderFailure,
+    onRecoverableError: reportRenderFailure,
+  };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { error };
-  }
+  state: ErrorBoundaryState = { failed: false };
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('StoryWriter render failure', error, info);
+  static getDerivedStateFromError(): ErrorBoundaryState {
+    return { failed: true };
   }
 
   render() {
-    if (this.state.error) {
-      return <div role="alert">The workspace could not render. Try reopening the project.</div>;
+    if (this.state.failed) {
+      return (
+        <main role="alert" style={{ padding: '2rem', maxWidth: '42rem' }}>
+          <h1>StoryWriter couldn’t display the workspace</h1>
+          <p>
+            Restart StoryWriter and reopen your project. Check for recovered drafts before editing.
+          </p>
+          <p>Unsaved changes may be missing. Error code SW-UI-001.</p>
+        </main>
+      );
     }
 
     return this.props.children;

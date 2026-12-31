@@ -1,0 +1,6 @@
+# Keep embedded prompts and replay inputs byte-stable across clean Windows and Unix checkouts.
+src-tauri/prompts/**/*.md text eol=lf
+src-tauri/prompts/**/*.json text eol=lf
+src-tauri/src/services/search/semantic/artifacts.json text eol=lf
+tests/fixtures/stress/replay/*.json text eol=lf
+tests/fixtures/stress/replay/*.jsonl text eol=lf

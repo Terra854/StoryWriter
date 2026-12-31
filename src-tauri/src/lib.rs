@@ -5,6 +5,7 @@ pub mod cmd;
 pub mod harness_cli;
 /// Groups models backend code under the Lib module.
 pub mod models;
+mod runtime_boundary;
 /// Groups services backend code under the Lib module.
 pub mod services;
 
@@ -22,7 +23,9 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(runtime_boundary::navigation_guard())
+        // The diagnostic harness is a separate operator executable. Its Rust APIs
+        // remain available to tests, without an author-facing IPC entry point.
         .invoke_handler(tauri::generate_handler![
             cmd::ai_operation::prepare_ai_operation,
             cmd::ai_operation::cancel_ai_operation,
@@ -156,7 +159,6 @@ pub fn run() {
             cmd::ai_harness_structured_responses::list_structured_response_contracts,
             cmd::ai_harness_structured_responses::interpret_structured_response,
             cmd::ai_harness_response_recovery::recover_malformed_response,
-            cmd::ai::test_llama_connection_cmd,
             cmd::continuity::get_continuity_warnings,
             cmd::continuity::update_continuity_issue_state,
             cmd::continuity::create_planned_revision_from_continuity_issue,
@@ -187,31 +189,6 @@ pub fn run() {
             cmd::import_export::discard_manuscript,
             cmd::import_export::load_publication_profile,
             cmd::import_export::save_publication_profile,
-            cmd::stress::stress_command_status,
-            cmd::stress_runner_external_agent::ipc::run_external_agent_harness,
-            cmd::stress_runner_batch::generate_test_project_fixture,
-            cmd::stress_runner_batch::ipc::run_batch_stress_testing,
-            cmd::stress_runner_batch::resume_long_run,
-            cmd::stress_runner_batch::continue_harness_run,
-            cmd::stress_runner_batch::compare_quality_regression,
-            cmd::stress_runner_batch::compare_harness_reports,
-            cmd::stress_runner_batch::create_blind_session,
-            cmd::stress_runner_batch::record_blind_vote,
-            cmd::stress_runner_batch::close_blind_session,
-            cmd::stress_runner_context_refinement::ipc::run_context_combination_testing,
-            cmd::stress_runner_context_refinement::ipc::run_multi_pass_refinement,
-            cmd::stress_runner_long_form_generation::ipc::run_long_form_generation_harness,
-            cmd::stress_runner_model_neutral_output_contracts::list_model_neutral_output_contracts,
-            cmd::stress_runner_model_neutral_output_contracts::get_model_neutral_output_contract,
-            cmd::stress_runner_model_neutral_output_contracts::export_model_neutral_output_contract_report,
-            cmd::stress_runner_prompt_library::list_prompt_library_templates,
-            cmd::stress_runner_prompt_library::get_prompt_library_template,
-            cmd::stress_runner_prompt_library::export_prompt_library_report,
-            cmd::stress_runner_story_quality::evaluate_story_quality,
-            cmd::stress_runner_tool_action_parsing::parse_tool_actions,
-            cmd::stress_runner_tool_action_parsing::export_tool_action_parsing_report,
-            cmd::stress_runner_harness_observability::build_harness_observability_report,
-            cmd::file::save_chapter
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

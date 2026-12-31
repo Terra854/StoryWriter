@@ -119,11 +119,7 @@ impl EditorDraft {
 
 /// Prefer per-user storage, avoiding shared temporary directories for unpublished work.
 pub(crate) fn directory() -> Result<PathBuf, String> {
-    ["STORYWRITER_APP_DATA_DIR", "LOCALAPPDATA", "HOME", "USERPROFILE"]
-        .into_iter()
-        .find_map(|key| std::env::var_os(key).filter(|s| !s.is_empty()))
-        .map(|root| PathBuf::from(root).join(".storywriter/editor-recovery"))
-        .ok_or_else(|| "No private storage available for editor recovery.".into())
+    crate::services::project_store::app_data::draft_directory()
 }
 
 /// Draft writes remain available during a project disk failure. Use the UUID from the opened project.

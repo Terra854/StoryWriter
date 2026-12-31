@@ -10,8 +10,9 @@ static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 use serde_json::{json, Value};
 
 use crate::models::settings::{default_settings_values, Settings, SettingsResponse};
+use crate::services::project_store::app_data::{self, Profile};
+use crate::services::project_store::atomic_write::write_new_atomic;
 use crate::services::project_store::json_store::write_json;
-use crate::services::project_store::recent_projects::default_app_data_dir;
 
 /// Implements the settings path operation for Settings.
 pub fn settings_path(app_data_dir: &Path) -> PathBuf {
@@ -20,19 +21,24 @@ pub fn settings_path(app_data_dir: &Path) -> PathBuf {
 
 /// Implements the get settings operation for Settings.
 pub fn get_settings() -> Result<SettingsResponse, String> {
-    get_settings_in(default_app_data_dir())
+    read_profile(&app_data::profile()?)
 }
 
 /// Implements the get settings in operation for Settings.
 pub fn get_settings_in(app_data_dir: impl AsRef<Path>) -> Result<SettingsResponse, String> {
+    read_profile(&Profile::explicit(app_data_dir))
+}
+
+/// Preserve startup warnings when resolving the acknowledged runtime settings.
+fn read_profile(profile: &Profile) -> Result<SettingsResponse, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "Settings storage unavailable.")?;
-    let (settings, warnings) = read_settings_file(app_data_dir.as_ref())?;
+    let (settings, warnings) = read_settings_file(profile)?;
     Ok(SettingsResponse { settings, warnings })
 }
 
 /// Implements the update settings operation for Settings.
 pub fn update_settings(settings: Settings) -> Result<SettingsResponse, String> {
-    update_settings_in(default_app_data_dir(), settings)
+    update_profile(&app_data::profile()?, settings)
 }
 
 /// Implements the update settings in operation for Settings.
@@ -40,23 +46,27 @@ pub fn update_settings_in(
     app_data_dir: impl AsRef<Path>,
     settings: Settings,
 ) -> Result<SettingsResponse, String> {
-    let app_data_dir = app_data_dir.as_ref();
+    update_profile(&Profile::explicit(app_data_dir), settings)
+}
+
+/// Merge a partial update with the same safe defaults used during native startup.
+fn update_profile(profile: &Profile, settings: Settings) -> Result<SettingsResponse, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "Settings storage unavailable.")?;
     // Never replace an unreadable original. Reload under the write lock so partial
     // updates preserve other keys and a missing privacy choice stays fail-closed.
-    let (existing, _) = read_settings_file(app_data_dir)?;
+    let (existing, _) = read_settings_file(profile)?;
     let mut next = settings;
     let mut merged = existing.values;
     merged.extend(next.values);
     next.values = merged;
     let (normalized, warnings) = normalize_settings(next);
-    write_json(settings_path(app_data_dir), &normalized)?;
+    write_json(settings_path(&profile.root), &normalized)?;
     Ok(SettingsResponse { settings: normalized, warnings })
 }
 
 /// Implements the reset settings group operation for Settings.
 pub fn reset_settings_group(group: &str) -> Result<SettingsResponse, String> {
-    reset_settings_group_in(default_app_data_dir(), group)
+    reset_profile(&app_data::profile()?, group)
 }
 
 /// Implements the reset settings group in operation for Settings.
@@ -64,9 +74,13 @@ pub fn reset_settings_group_in(
     app_data_dir: impl AsRef<Path>,
     group: &str,
 ) -> Result<SettingsResponse, String> {
-    let app_data_dir = app_data_dir.as_ref();
+    reset_profile(&Profile::explicit(app_data_dir), group)
+}
+
+/// A group reset may only replace the selected group's current values.
+fn reset_profile(profile: &Profile, group: &str) -> Result<SettingsResponse, String> {
     let _guard = SETTINGS_LOCK.lock().map_err(|_| "Settings storage unavailable.")?;
-    let (mut settings, mut warnings) = read_settings_file(app_data_dir)?;
+    let (mut settings, mut warnings) = read_settings_file(profile)?;
     let defaults = default_settings_values();
     let prefix = format!("{group}.");
     let default_keys = defaults.keys().cloned().collect::<BTreeSet<_>>();
@@ -86,14 +100,14 @@ pub fn reset_settings_group_in(
 
     let (settings, extra_warnings) = normalize_settings(settings);
     warnings.extend(extra_warnings);
-    write_json(settings_path(app_data_dir), &settings)?;
+    write_json(settings_path(&profile.root), &settings)?;
     Ok(SettingsResponse { settings, warnings })
 }
 
 /// Only a genuinely absent file gets first-launch defaults. Permission errors,
 /// broken links and corrupt JSON must remain visible and leave original bytes intact.
-fn read_settings_file(app_data_dir: &Path) -> Result<(Settings, Vec<String>), String> {
-    let path = settings_path(app_data_dir);
+fn read_settings_file(profile: &Profile) -> Result<(Settings, Vec<String>), String> {
+    let path = settings_path(&profile.root);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e)
@@ -101,7 +115,22 @@ fn read_settings_file(app_data_dir: &Path) -> Result<(Settings, Vec<String>), St
                 && std::fs::symlink_metadata(&path)
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
         {
-            return Ok((Settings::default(), Vec::new()))
+            if profile.earlier_temporary {
+                // Never trust the old temporary settings or let missing preferences silently
+                // enable either automatic manuscript writes or model connections.
+                let mut settings = Settings::default();
+                settings.values.insert("privacy.localOnly".into(), json!(true));
+                settings.values.insert("general.autosave".into(), json!("manual"));
+                // TEMP may be cleared before the next launch or even before the next model
+                // dispatch. Persist only these fresh defaults, never replace a racing writer.
+                let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+                write_new_atomic(&path, &bytes).map_err(|_| {
+                    "Could not initialize protected preferences. Check settings.json and retry."
+                })?;
+                let notice = "Earlier temporary storage may contain StoryWriter data. Nothing was imported. Saving is manual and model connections are blocked. Review Autosave and Privacy in Settings. Reopen projects from their original folders and re-enter any missing model profiles.";
+                return Ok((settings, vec![notice.into()]));
+            }
+            return Ok((Settings::default(), Vec::new()));
         }
         Err(error) => {
             return Err(format!(
@@ -117,12 +146,17 @@ fn read_settings_file(app_data_dir: &Path) -> Result<(Settings, Vec<String>), St
 
 /// Re-read the acknowledged privacy choice for each attempt, including retries.
 pub fn require_model_access() -> Result<(), String> {
-    require_model_access_in(&default_app_data_dir())
+    check_model_access(get_settings())
 }
 
 /// An unavailable preference never acts as permission, including for localhost.
 pub(crate) fn require_model_access_in(root: &Path) -> Result<(), String> {
-    let settings = get_settings_in(root)
+    check_model_access(get_settings_in(root))
+}
+
+/// Apply the acknowledged privacy choice at the last possible point before a request.
+fn check_model_access(loaded: Result<SettingsResponse, String>) -> Result<(), String> {
+    let settings = loaded
         .map_err(|_| "Local-only protection blocked the request. Check app settings and retry.")?;
     if settings.settings.values.get("privacy.localOnly").and_then(Value::as_bool) != Some(false) {
         return Err("Local-only mode blocks model connections. Review Privacy in Settings.".into());
@@ -273,6 +307,41 @@ fn restore_default(values: &mut BTreeMap<String, Value>, key: &str, warnings: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Editing an unrelated preference must not silently enable automatic saves or model use
+    /// when the earlier version of StoryWriter may have used a temporary directory.
+    #[test]
+    fn temporary_profile_keeps_manual_and_local_only_until_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile { root: dir.path().to_owned(), earlier_temporary: true };
+        let initial = read_profile(&profile).unwrap();
+        assert!(initial.warnings.iter().any(|s| s.contains("Earlier temporary storage")));
+        assert_eq!(initial.settings.values["general.autosave"], "manual");
+        assert!(check_model_access(read_profile(&profile)).is_err());
+        // A second launch after the OS clears old TEMP still sees the protected preferences.
+        let reopened = get_settings_in(dir.path()).unwrap();
+        assert_eq!(reopened.settings, initial.settings);
+        assert!(require_model_access_in(dir.path()).is_err());
+
+        let mut patch = initial.settings;
+        patch.values.clear();
+        patch.values.insert("editor.fontSize".into(), json!(20));
+        let saved = update_profile(&profile, patch).unwrap();
+        assert_eq!(saved.settings.values["general.autosave"], "manual");
+        assert!(require_model_access_in(dir.path()).is_err());
+    }
+
+    /// A profile discovered between inspection and initialization wins without a merge.
+    #[test]
+    fn temporary_detection_never_replaces_an_established_settings_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile { root: dir.path().to_owned(), earlier_temporary: true };
+        let bytes = br#"{"values":{"privacy.localOnly":false,"general.autosave":"off"}}"#;
+        std::fs::write(settings_path(dir.path()), bytes).unwrap();
+        let loaded = read_profile(&profile).unwrap();
+        assert_eq!(loaded.settings.values["general.autosave"], "off");
+        assert_eq!(std::fs::read(settings_path(dir.path())).unwrap(), bytes);
+    }
 
     /// A malformed file cannot silently authorize network use or be replaced on a retry.
     #[test]

@@ -87,6 +87,8 @@ export interface AiScope {
   writing_guides?: { version: string; ids: string[] };
   /** Keep scene-only admission separate from author research and target size. */
   strict_scene?: boolean;
+  /** For this approval, permit only learned facts alongside the active manuscript target. */
+  confirmed_only?: boolean;
   allow_full_target?: boolean;
   selection_context?: 'scene' | 'selection' | 'nearby';
   /** Include local meaning matches only within the approved source set. */
@@ -262,6 +264,7 @@ function interpretation(scope: AiScope) {
     scope.mode,
     scope.semantic ?? false,
     scope.strict_scene ?? false,
+    scope.confirmed_only ?? false,
     scope.allow_full_target ?? false,
     scope.selection_context ?? 'scene',
     sorted(scope.source_keys),
@@ -285,6 +288,7 @@ function matchesDraft(key: SourceKey, draft: DraftSnapshot) {
 
 /** Keep hidden draft bodies out of IPC. Rust independently resolves and authorizes the catalog. */
 function permittedOverlays(overlays: DraftSnapshot[], input: WireRequest, scope: AiScope) {
+  if (scope.confirmed_only) return [];
   return overlays.filter((draft) => {
     if (draft.story_id === input.story_id && draft.document_id === input.document_id) return false;
     if (scope.strict_scene && scope.temporal.mode === 'scene' && draft.story_id === 'world-entry')
@@ -576,9 +580,12 @@ export class AiOperationSession {
     // A decision to include an uncertain chapter belongs to the reviewed time and viewpoint.
     const changed =
       JSON.stringify(scope.temporal) !== JSON.stringify(this.review.scope.temporal) ||
+      !!scope.confirmed_only !== !!this.review.scope.confirmed_only ||
       scope.strict_scene !== this.review.scope.strict_scene;
     void this.prepare(task, {
       ...scope,
+      // Applying research mode explicitly retires any previous viewpoint restriction.
+      ...(scope.confirmed_only && scope.temporal.mode !== 'scene' ? { confirmed_only: false } : {}),
       ...(changed ? { allow_full_target: false, selection_context: undefined } : {}),
       revision: scope.revision + 1,
     });

@@ -30,6 +30,10 @@ pub enum SelectionMode {
 /// from its surroundings so even a literal "[selected text]" cannot confuse slicing.
 #[derive(Default, Serialize)]
 pub(super) struct SelectionPreview {
+    /// Exact original UTF-8 span, without display markers. Local retrieval rebases
+    /// manuscript links against this span rather than searching for a repeated quote.
+    #[serde(skip)]
+    pub raw_range: std::ops::Range<usize>,
     pub selected: String,
     pub excerpt: String,
     pub before_bytes: usize,
@@ -83,6 +87,7 @@ pub(super) fn selection_context(
         if right < bounds.end { "…" } else { "" }
     );
     Ok(SelectionPreview {
+        raw_range: left..right,
         selected: selection.text,
         excerpt,
         before_bytes: start - left,
@@ -142,6 +147,7 @@ pub(super) fn cursor_context(
         right -= 1;
     }
     Ok(SelectionPreview {
+        raw_range: left..right,
         selected: String::new(),
         excerpt: format!("{}[cursor]{}", &text[left..at], &text[at..right]),
         before_bytes: at - left,

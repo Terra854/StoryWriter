@@ -15,6 +15,8 @@ const workspace = {
   project_id: 'project-1',
   project_name: 'World Project',
   root_path: '/tmp/world-project',
+  resolved_root: '/physical/world-project',
+  world_categories_version: 'catalog-before',
   active_story_id: 'story-main',
   active_document_id: 'chapter-1',
   stories: [
@@ -56,10 +58,10 @@ const workspace = {
 it('creates editable world category drafts from the workspace sidebar', async () => {
   const onSaveWorldCategories = vi.fn().mockResolvedValue(undefined);
 
-  renderApp(
+  const renderWorkspace = (catalog = workspace) => (
     <StoryWriterWorkspace
       project={{ id: 'project-1', name: 'World Project', path: '/tmp/world-project' }}
-      workspace={workspace}
+      workspace={catalog}
       activeDocument={{
         story_id: 'story-main',
         document_id: 'chapter-1',
@@ -71,20 +73,33 @@ it('creates editable world category drafts from the workspace sidebar', async ()
       }}
       documentContent=""
       onSaveWorldCategories={onSaveWorldCategories}
-    />,
+    />
   );
+  const view = renderApp(renderWorkspace());
 
   fireEvent.click(screen.getByText('Add category…'));
   fireEvent.change(screen.getByDisplayValue('New category'), { target: { value: 'Deity' } });
   fireEvent.change(screen.getByDisplayValue('NEW CATEGORY'), { target: { value: 'DEITIES' } });
+  // Another workspace projection must not reset the draft or replace its precondition.
+  view.rerender(
+    renderWorkspace({ ...workspace, world_categories: [], world_categories_version: 'refreshed' }),
+  );
+  expect(screen.getByDisplayValue('Deity')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: /save categories/i }));
 
   await waitFor(() => {
-    expect(onSaveWorldCategories).toHaveBeenCalledWith([
-      expect.objectContaining({
-        name: 'Deity',
-        plural_name: 'DEITIES',
-      }),
-    ]);
+    expect(onSaveWorldCategories).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          name: 'Deity',
+          plural_name: 'DEITIES',
+        }),
+      ],
+      {
+        expected_project_id: 'project-1',
+        expected_root: '/physical/world-project',
+        expected_disk_version: 'catalog-before',
+      },
+    );
   });
 });

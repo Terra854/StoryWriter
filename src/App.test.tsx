@@ -151,6 +151,7 @@ vi.mock('./app/StoryWriterUI', () => ({
     recoveryStatus?: import('react').ReactNode;
     onEditorHistoryDepthChange: (depth: { undoDepth: number; redoDepth: number }) => void;
     onOpenDocument: (storyId: string, documentId: string) => void;
+    onOpenWorldEntryDocument: (id: string) => void;
     onAskAssistant: (input: {
       storyId: string;
       documentId: string;
@@ -219,6 +220,8 @@ vi.mock('./app/StoryWriterUI', () => ({
       <button type="button" onClick={() => props.onOpenDocument('story-main', 'chapter-2')}>
         Open Chapter 2
       </button>
+      <button type="button" onClick={() => props.onOpenWorldEntryDocument('port')}>Open Port</button>
+      <button type="button" onClick={() => props.onOpenWorldEntryDocument('sea')}>Open Sea</button>
       <button
         type="button"
         onClick={() => {
@@ -1748,4 +1751,31 @@ it('refuses a different project between selecting a path and loading its summary
   await screen.findByText(/selected project changed while opening/);
   expect(mocks.readActiveDocument).not.toHaveBeenCalled();
   expect(useAppStore.getState().project).toBeNull();
+});
+
+/** A newer destination owns focus even if its read completes before an earlier request. */
+it('ignores delayed world entry reads after opening a different note and typing', async () => {
+  const pending = pendingSave();
+  const note = (id: string) => ({
+    entry: { id, project_id: workspace.project_id, name: id, aliases: [] },
+    notes: 'Weather',
+    facts: [],
+    disk_version: id,
+    workspace,
+  });
+  mocks.getWorkspaceSummary.mockResolvedValueOnce({ ...workspace, resolved_root: 'original' });
+  mocks.readWorldEntry.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(note('sea'));
+  render(<App />);
+  fireEvent.click(screen.getByText('Open Project'));
+  fireEvent.click(await screen.findByText('Open Port'));
+  fireEvent.click(screen.getByText('Open Sea'));
+  await screen.findByText('Active: sea');
+  expect(mocks.readWorldEntry).toHaveBeenCalledWith('/tmp/project', 'sea', undefined, {
+    project_id: workspace.project_id,
+    resolved_root: 'original',
+  });
+  fireEvent.click(screen.getByText('Dirty current'));
+  await act(async () => pending.finish(note('port')));
+  expect(screen.getByText('Active: sea')).toBeInTheDocument();
+  expect(screen.getByText('Draft: Weather changed')).toBeInTheDocument();
 });

@@ -195,7 +195,8 @@ it('renders real timeline lanes and saves the authored order of an exact event',
   expect(screen.queryByText(/^characters$/i)).not.toBeInTheDocument();
   expect(screen.queryByText('Alive characters')).not.toBeInTheDocument();
   expect(screen.getByText('World-state lanes')).toBeInTheDocument();
-  expect(screen.getByText('Unavailable')).toBeInTheDocument();
+  // An empty project explains how to populate the live knowledge inspector.
+  expect(screen.getByText('Add a world entry to inspect saved facts.')).toBeInTheDocument();
   fireEvent.doubleClick(screen.getByRole('button', { name: /Founding, YR 10/ }));
   const order = screen.getByLabelText('Order within year');
   fireEvent.change(order, { target: { value: '0' } });

@@ -21,6 +21,10 @@ pub mod edit_world_entries_projection;
 mod fact_context;
 /// Shared authority and scene-time filters for all evidence consumers.
 pub mod fact_policy;
+/// Exact reviewed library snapshots for desktop mutations.
+mod library_guard;
+#[cfg(test)]
+mod library_guard_tests;
 #[cfg(test)]
 mod memory_tests;
 /// Groups time aware world state backend code under the Mod module.

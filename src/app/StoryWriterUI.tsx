@@ -7,12 +7,17 @@
 import { useOpenEditorHistory, undoScope } from '../shared/components/editor-state-cache';
 import * as React from 'react';
 import './theme.css';
-import { storyAnchorYear } from '../features/editor/scene-time';
+import { ownedSceneReferences, storyAnchorYear } from '../features/editor/scene-time';
 import { useSceneDefaults } from '../features/editor/scene-defaults';
 import { StoryOutline } from '../features/editor/story-outline';
+import { WorldLibrary } from '../features/context/world-library';
+import { WorldUsage } from '../features/context/world-usage';
 import { EntityMentionChoices } from '../features/context/entity-mention-choices';
 import { WorldFactReview } from '../features/world/world-fact-review';
+import { WorldMetadataDialog } from '../features/world/world-metadata';
 import { TimelineDiagnostics } from '../features/world/timeline-events';
+import type { TimelineModeProps } from '../features/world/timeline-events.types';
+import { WorldStateLanes } from '../features/world/world-state-lanes';
 import { FocusedEvidence } from './story-evidence';
 import { useEvidenceNavigation } from './use-evidence-navigation';
 import { bindEditEvidence, checkEditEvidence } from './edit-evidence';
@@ -174,6 +179,7 @@ import {
   formatCalendarYear,
   normalizeCalendarConfiguration,
 } from '../features/world/calendar-configuration.store';
+import { reviewedLibrary } from '../features/world/library-guard';
 import {
   normalizeTimelineEventDraft,
   sortTimelineEvents,
@@ -824,7 +830,8 @@ function EntryRow({
       <button
         type="button"
         className="filename entry-open"
-        aria-label={`Open ${entry.name}`}
+        aria-label={`Open ${entry.name}${entry.discoveryDetail ? ' · ' + entry.discoveryDetail : ''}`}
+        title={entry.discoveryDetail ? `${entry.name} · ${entry.discoveryDetail}` : undefined}
         aria-current={isActive ? 'page' : undefined}
         onClick={(event) => {
           event.stopPropagation();
@@ -832,6 +839,7 @@ function EntryRow({
         }}
       >
         {entry.name}
+        {entry.discoveryDetail && <small className="world-match" title={entry.discoveryDetail}>{entry.discoveryDetail}</small>}
       </button>
       {!exists && <span className="time-chip future-chip">soon</span>}
       {exists && !alive && <span className="time-chip dead-chip">gone</span>}
@@ -868,6 +876,7 @@ function EntryRow({
 function WorldCategoryGroup({
   category,
   items,
+  total,
   viewYear,
   activeWorldEntryId,
   activeTitleByKey = new Map(),
@@ -897,9 +906,9 @@ function WorldCategoryGroup({
             <Icon name={category.icon || 'scroll'} size={13} />
           </span>
           <span className="world-category-name">{label}</span>
-          <span className="world-category-count">{items.length}</span>
+          <span className="world-category-count">{total ?? items.length}</span>
         </button>
-        <button
+        {!category.unassigned && <button
           className="world-category-action"
           type="button"
           title={createLabel}
@@ -910,7 +919,7 @@ function WorldCategoryGroup({
           }}
         >
           <Icon name="plus" size={11} />
-        </button>
+        </button>}
       </div>
       {open && (
         <div className="world-category-body">
@@ -967,7 +976,8 @@ function TimeScope({
     .map((story) => ({ ...story, anchorYear: storyAnchorYear(story,events) }))
     .filter((story) => Number.isFinite(story.anchorYear))
     .sort((a, b) => a.anchorYear - b.anchorYear);
-  const timelineEvents = uiTimelineEventsFromWorkspace(events);
+  // Only exact dates can become timeline ticks or advance the author's viewed year.
+  const timelineEvents = uiTimelineEventsFromWorkspace(events).filter(event => event.dateMode === 'exact');
   const timelineYears = [
     ...timelineEvents.map((event) => event.year).filter(Number.isFinite),
     ...storyAnchors.map((story) => story.anchorYear),
@@ -1122,6 +1132,7 @@ function uiEntryFromWorkspace(entry) {
     id: entry.id,
     categoryId: entry.category_id,
     name: entry.name,
+    aliases: entry.aliases ?? [],
     status: entry.status,
     summary: entry.summary,
     pinned: entry.pinned,
@@ -1177,8 +1188,8 @@ function ProjectSidebar({
 }) {
   const stories = workspace?.stories || [];
   const documents = workspace?.documents || [];
-  const worldCategories = (workspace?.world_categories || []).map(uiCategoryFromWorkspace);
-  const worldEntries = (workspace?.world_entries || []).map(uiEntryFromWorkspace);
+  const worldCategories = workspace?.world_categories || [];
+  const worldEntries = workspace?.world_entries || [];
   const storyIds = stories.map((story) => story.id).join('|');
   const [expandedStories, setExpandedStories] = useState({});
   const [draggedDocument, setDraggedDocument] = useState(null);
@@ -1445,19 +1456,28 @@ function ProjectSidebar({
           action={{ title: 'Manage categories', icon: 'more', onClick: onManageCategories }}
         >
           <div className="world-tree">
-            {worldCategories.length === 0 && (
+            {worldCategories.length === 0 && worldEntries.length === 0 && (
               <div className="world-empty-note">
                 <Icon name="info" size={13} />
                 <span>{worldCategoriesEmptyState.message}</span>
               </div>
             )}
-            {worldCategories.map((category) => {
-              const items = worldEntries.filter((entry) => entry.categoryId === category.id);
-              return (
+            <WorldLibrary
+              key={JSON.stringify([workspace?.project_id, workspace?.root_path, workspace?.resolved_root])}
+              entries={worldEntries}
+              categories={worldCategories}
+              titles={activeTitleByKey}
+              renderGroup={({ category, rows, total }, filtering) => (
                 <WorldCategoryGroup
-                  key={category.id}
-                  category={category}
-                  items={items}
+                  key={JSON.stringify([category?.id, filtering])}
+                  category={{
+                    ...(category ? uiCategoryFromWorkspace(category) : { name: 'Unassigned', unassigned: true }),
+                    ...(filtering ? { defaultOpen: true } : {}),
+                  }}
+                  items={rows.map(({ entry, detail }) => ({
+                    ...uiEntryFromWorkspace(entry), discoveryDetail: detail,
+                  }))}
+                  total={total}
                   viewYear={viewYear}
                   activeWorldEntryId={activeWorldEntryId}
                   activeTitleByKey={activeTitleByKey}
@@ -1466,8 +1486,8 @@ function ProjectSidebar({
                   onOpenWorldEntry={onOpenWorldEntry}
                   onDeleteWorldEntry={requestDeleteWorldEntry}
                 />
-              );
-            })}
+              )}
+            />
             {worldCategories.length > 0 && worldEntries.length === 0 && (
               <div className="world-empty-note">
                 <Icon name="info" size={13} />
@@ -2716,7 +2736,7 @@ function relYears(d, cal) {
  * Renders or coordinates fmt Year for the Story Writer UI UI flow.
  */
 function fmtYear(y, cal) {
-  return [cal.yearPrefix, y, cal.yearSuffix].filter(Boolean).join(' ').trim();
+  return [cal.yearPrefix, y === 0 ? '0' : y, cal.yearSuffix].filter(Boolean).join(' ').trim();
 }
 
 /**
@@ -3286,8 +3306,9 @@ function NewChapterModal({ open, onClose, onCreate, storyName = 'Draft' }) {
 /**
  * Renders or coordinates Calendar Modal for the Story Writer UI UI flow.
  */
-function CalendarModal({ open, onClose, calendar = PROJECT.calendar, onSave = null }) {
-  const cal = calendar;
+function CalendarModal({ onClose, calendar = PROJECT.calendar, onSave = null, guard }) {
+  // Mount once per opening. Background workspace refreshes cannot replace any reviewed field.
+  const [{ cal, review }] = useState(() => ({ cal: calendar, review: guard }));
   const [eraName, setEraName] = useState(cal.eraName);
   const [prefix, setPrefix] = useState(cal.yearPrefix);
   const [suffix, setSuffix] = useState(cal.yearSuffix);
@@ -3297,29 +3318,6 @@ function CalendarModal({ open, onClose, calendar = PROJECT.calendar, onSave = nu
   const [present, setPresent] = useState(cal.presentYear);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setEraName(cal.eraName);
-    setPrefix(cal.yearPrefix);
-    setSuffix(cal.yearSuffix);
-    setDays(cal.daysPerYear);
-    setMonths(cal.monthsPerYear);
-    setMonthNames(cal.monthNames.join(', '));
-    setPresent(cal.presentYear);
-    setError(null);
-  }, [
-    cal.daysPerYear,
-    cal.eraName,
-    cal.monthNames,
-    cal.monthsPerYear,
-    cal.presentYear,
-    cal.yearPrefix,
-    cal.yearSuffix,
-    open,
-  ]);
-
-  if (!open) return null;
 
   const draft = {
     eraName,
@@ -3343,7 +3341,7 @@ function CalendarModal({ open, onClose, calendar = PROJECT.calendar, onSave = nu
     setSaving(true);
     setError(null);
     try {
-      await onSave(workspaceCalendarFromUi(draft));
+      await onSave(workspaceCalendarFromUi(draft), review);
       onClose();
     } catch (saveError) {
       setError(String(saveError));
@@ -3584,39 +3582,24 @@ function buildNewCategoryDraft(existing) {
  * Renders or coordinates Categories Modal for the Story Writer UI UI flow.
  */
 function CategoriesModal({
-  open,
   onClose,
   categories = null,
   entries = null,
   onSave = null,
-  addCategorySeed = 0,
+  startAdding = false,
+  guard,
 }) {
-  const sourceCategories = categories || CATEGORIES.map((c) => ({ ...c }));
   const sourceEntries = entries || ENTRIES.map((e) => ({ ...e }));
-  const [cats, setCats] = useState(() => sourceCategories.map((c) => ({ ...c })));
-  const [selectedId, setSelectedId] = useState(cats[0]?.id);
+  const [review] = useState(guard);
+  const [cats, setCats] = useState(() => {
+    const rows = (categories || CATEGORIES).map((c) => ({ ...c }));
+    if (startAdding) rows.push(buildNewCategoryDraft(rows));
+    return rows;
+  });
+  const [selectedId, setSelectedId] = useState(cats[startAdding ? cats.length - 1 : 0]?.id);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(null);
   const [pendingDeleteCategory, setPendingDeleteCategory] = useState(null);
-  const handledAddSeedRef = useRef(addCategorySeed);
-
-  useEffect(() => {
-    if (!open) return;
-    let nextCategories = sourceCategories.map((c) => ({ ...c }));
-    let nextSelectedId = nextCategories[0]?.id;
-
-    if (addCategorySeed !== handledAddSeedRef.current) {
-      const draft = buildNewCategoryDraft(nextCategories);
-      nextCategories = [...nextCategories, draft];
-      nextSelectedId = draft.id;
-      handledAddSeedRef.current = addCategorySeed;
-    }
-
-    setCats(nextCategories);
-    setSelectedId(nextSelectedId);
-    setPendingDeleteCategory(null);
-  }, [open, categories, addCategorySeed]);
-
-  if (!open) return null;
 
   const sel = cats.find((c) => c.id === selectedId);
   const usage = (id) => sourceEntries.filter((e) => e.categoryId === id).length;
@@ -3675,8 +3658,11 @@ function CategoriesModal({
     }
     try {
       setSaving(true);
-      await onSave(cats.map(workspaceCategoryFromUi));
+      setSaveError(null);
+      await onSave(cats.map(workspaceCategoryFromUi), review);
       onClose();
+    } catch (error) {
+      setSaveError(String(error));
     } finally {
       setSaving(false);
     }
@@ -3702,6 +3688,7 @@ function CategoriesModal({
           <span className="sub">define any world-entry types you need — none are hardcoded</span>
         </div>
 
+        {saveError && <div className="field-error" role="alert">{saveError}</div>}
         <div className="cats-body">
           <aside className="cats-list">
             <div className="cats-list-head">CATEGORIES · {cats.length}</div>
@@ -3829,12 +3816,14 @@ function CategoriesModal({
  * Renders or coordinates New World Entry Modal for the Story Writer UI UI flow.
  */
 function NewWorldEntryModal({
-  open,
   onClose,
-  categories = [],
+  categories: choices = [],
   initialCategoryId = null,
   onCreate,
+  guard,
 }) {
+  const [{ categories, review }] = useState(() => ({ categories: choices, review: guard }));
+  const [saveError, setSaveError] = useState(null);
   const initialValidCategoryId = categories.some((category) => category.id === initialCategoryId)
     ? initialCategoryId
     : categories[0]?.id || '';
@@ -3844,30 +3833,15 @@ function NewWorldEntryModal({
   const [summary, setSummary] = useState('');
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    if (!open) return;
-    const nextCategoryId = categories.some((category) => category.id === initialCategoryId)
-      ? initialCategoryId
-      : categories[0]?.id || '';
-    setCategoryId(nextCategoryId);
-    setName('');
-    setStatus('draft');
-    setSummary('');
-  }, [open, initialCategoryId, categories]);
-
-  if (!open) return null;
-
   const createEntry = async () => {
     if (!name.trim() || !categoryId) return;
     try {
       setSaving(true);
-      await onCreate?.({
-        categoryId,
-        name: name.trim(),
-        status,
-        summary,
-      });
+      setSaveError(null);
+      await onCreate?.({ categoryId, name: name.trim(), status, summary }, review);
       onClose();
+    } catch (error) {
+      setSaveError(String(error));
     } finally {
       setSaving(false);
     }
@@ -3893,6 +3867,7 @@ function NewWorldEntryModal({
           <span className="sub">save reusable story context</span>
         </div>
         <div className="modal-body">
+          {saveError && <div className="field-error" role="alert">{saveError}</div>}
           {categories.length === 0 ? (
             <div className="empty-mode compact">
               <Icon name="folder" size={16} />
@@ -4203,10 +4178,6 @@ const MENUS = [
       { label: 'Unpin selected entry', icon: 'pin', action: 'unpin' },
       { label: 'Unpin all', icon: 'pin', action: 'unpinAll' },
       { divider: true },
-      { label: 'Promote to canon', icon: 'check', action: 'promoteCanon' },
-      { label: 'Demote to draft', action: 'demoteDraft' },
-      { label: 'Mark as proposed', action: 'markProposed' },
-      { divider: true },
       {
         label: 'View world as of…',
         icon: 'timeline',
@@ -4222,8 +4193,7 @@ const MENUS = [
       { label: 'Edit world timeline…', icon: 'timeline', action: 'editTimeline' },
       { label: 'Manage categories…', icon: 'folder', action: 'manageCategories' },
       { label: 'Peek selected world entry', icon: 'search', action: 'peekWorldEntry' },
-      { label: 'Edit selected world entry', icon: 'doc', action: 'editWorldEntry' },
-      { label: 'Ask AI to propose entry edits…', icon: 'wand', action: 'proposeWorldEntryEdit' },
+      { label: 'Edit world entry details…', icon: 'doc', action: 'editWorldEntry' },
       { label: 'Delete selected world entry…', icon: 'x', action: 'deleteWorldEntry' },
       { label: 'Delete active story…', icon: 'x', action: 'deleteStory' },
       { label: 'Narrative planning…', icon: 'book', action: 'openPlanning' },
@@ -4879,9 +4849,12 @@ function WorldEntriesMode({ viewYear }) {
 // ============================================================
 // 3) TIMELINE MODE — story spans + event ticks
 // ============================================================
-function TimelineMode({
+/** Keep uncertain events distinct from exact dates and inspect saved world state on demand. */
+export function TimelineMode({
   viewYear,
   setViewYear,
+  workspace = null,
+  onOpenCitation = null,
   calendar = PROJECT.calendar,
   events = WORLD_TIMELINE,
   stories = STORIES,
@@ -4891,7 +4864,7 @@ function TimelineMode({
   onPreviewEventRemoval = null,
   onRefreshEvents = null,
   focusAnchor = null,
-}) {
+}: TimelineModeProps) {
   const cal = calendar;
   const timelineEvents = uiTimelineEventsFromWorkspace(events);
   const storyAnchors = (stories || [])
@@ -4900,7 +4873,9 @@ function TimelineMode({
     .sort(
       (left, right) => left.anchorYear - right.anchorYear || left.name.localeCompare(right.name),
     );
-  const datedTimelineEvents = timelineEvents.filter((event) => Number.isFinite(event.year));
+  const datedTimelineEvents = timelineEvents.filter((event) => event.dateMode === 'exact' && Number.isFinite(event.year));
+  const parents = ownedSceneReferences(events, workspace?.project_id);
+  const parentNames = new Map(parents.map(event => [event.id, event.title]));
   const eventsAtViewYear = datedTimelineEvents.filter((event) => event.year === viewYear);
   const storiesAtViewYear = storyAnchors.filter((story) => story.anchorYear === viewYear);
   const [draft, setDraft] = useState({
@@ -4909,6 +4884,7 @@ function TimelineMode({
     description: '',
     dateMode: 'exact',
     year: viewYear,
+    parentId: '',
     timeOrder: null,
     tags: '',
   });
@@ -4918,7 +4894,7 @@ function TimelineMode({
   const [notice, setNotice] = useState(null);
   const years = useMemo(() => {
     const all = [
-      ...timelineEvents.map((event) => event.year).filter(Number.isFinite),
+      ...datedTimelineEvents.map((event) => event.year),
       ...storyAnchors.map((story) => story.anchorYear),
       viewYear,
       cal.presentYear,
@@ -4934,6 +4910,7 @@ function TimelineMode({
       description: '',
       dateMode: 'exact',
       year: viewYear,
+      parentId: '',
       timeOrder: null,
       tags: '',
     });
@@ -4947,7 +4924,9 @@ function TimelineMode({
       title: event.title,
       description: event.description || '',
       dateMode: event.dateMode || 'exact',
-      year: event.dateMode === 'relative' ? event.year : event.year ?? viewYear,
+      // Editing an undated event must not turn the currently viewed year into an assertion.
+      year: event.year ?? null,
+      parentId: event.source.relative_to_event_id ?? '',
       timeOrder: event.timeOrder,
       tags: (event.tags || []).join(', '),
     });
@@ -4960,6 +4939,7 @@ function TimelineMode({
       description: draft.description,
       date_mode: draft.dateMode,
       year: draft.dateMode === 'unknown' ? null : draft.year,
+      relative_to_event_id: draft.dateMode === 'relative' ? draft.parentId : null,
       time_order: draft.timeOrder,
       tags: draft.tags.split(','),
     });
@@ -4969,6 +4949,10 @@ function TimelineMode({
         (!Number.isInteger(normalized.year) || normalized.year < -2147483648 || normalized.year > 2147483647))
     ) {
       setError('Enter a whole year for this event.');
+      return;
+    }
+    if (draft.dateMode === 'relative' && (!parentNames.has(draft.parentId) || draft.parentId === draft.id)) {
+      setError('Choose another saved event as the parent.');
       return;
     }
     if (!validOrder(normalized.time_order)) {
@@ -4990,7 +4974,7 @@ function TimelineMode({
           title: normalized.title,
           description: normalized.description,
           date_mode: normalized.date_mode,
-          relative_to_event_id: normalized.date_mode==='relative'?original.relative_to_event_id:null,
+          relative_to_event_id: normalized.relative_to_event_id,
           year: normalized.year,
           time_order: normalized.time_order,
           tags: normalized.tags,
@@ -5111,7 +5095,7 @@ function TimelineMode({
               id="timeline-event-year"
               type="number"
               value={draft.year ?? ''}
-              disabled={saving || !!removal || draft.dateMode === 'unknown'}
+              disabled={saving || !!removal || draft.dateMode === 'unknown' || draft.dateMode === 'relative'}
               onChange={(event) =>
                 setDraft((current) => ({
                   ...current,
@@ -5128,16 +5112,36 @@ function TimelineMode({
               disabled={saving || !!removal}
               value={draft.dateMode}
               onChange={(event) =>
-                setDraft((current) => ({ ...current, dateMode: event.target.value, timeOrder: null }))
+                setDraft((current) => ({
+                  ...current, dateMode: event.target.value, timeOrder: null,
+                  year: ['relative','unknown'].includes(event.target.value) ? null : current.year,
+                  parentId: '',
+                }))
               }
             >
               <option value="exact">Exact</option>
               <option value="approximate">Approximate</option>
-              {draft.dateMode==='relative' && <option value="relative">Relative to another event</option>}
+              <option value="relative">Relative to another event</option>
               <option value="unknown">Unknown</option>
             </select>
           </div>
         </div>
+        {draft.dateMode === 'relative' && (
+          <div className="field">
+            <label htmlFor="timeline-event-parent">Parent event</label>
+            <select id="timeline-event-parent" value={draft.parentId} disabled={saving || !!removal}
+              onChange={event => setDraft(current => ({ ...current, parentId: event.target.value }))}>
+              <option value="">Choose a saved event…</option>
+              {draft.parentId && (!parentNames.has(draft.parentId) || draft.parentId === draft.id) && (
+                <option disabled value={draft.parentId}>Missing or invalid parent</option>
+              )}
+              {parents.filter(parent => parent.id !== draft.id).map(parent => (
+                <option key={parent.id} value={parent.id}>{parent.title} · {parent.id}</option>
+              ))}
+            </select>
+            <small>A relative link records a dependency. It does not establish an exact year.</small>
+          </div>
+        )}
         <TimeOrderField
           value={draft.timeOrder}
           disabled={saving || !!removal || draft.dateMode !== 'exact' || draft.year == null}
@@ -5209,7 +5213,7 @@ function TimelineMode({
           <div className="tl-row-label">events</div>
           <div className={'tl-track' + (datedTimelineEvents.length === 0 ? ' is-empty' : '')}>
             {datedTimelineEvents.length === 0 ? (
-              <div className="tl-track-empty">No dated timeline events yet.</div>
+              <div className="tl-track-empty">No exact timeline events yet.</div>
             ) : (
               datedTimelineEvents.map((ev) => (
                 <button
@@ -5279,15 +5283,17 @@ function TimelineMode({
             <span className="val">{eventsAtViewYear.length}</span>
           </div>
           <div>
-            <span className="lbl">World-state lanes</span>
-            <span className="val">Unavailable</span>
+            <span className="lbl">Uncertain dates</span>
+            <span className="val">{timelineEvents.length - datedTimelineEvents.length}</span>
           </div>
         </div>
-        <p className="tl-unavailable-note">
-          Character and world-entry state lanes will appear after time-aware entry inference
-          provides real state data.
-        </p>
       </div>
+
+      {workspace && onOpenCitation && (
+        <WorldStateLanes workspace={workspace} year={viewYear} onOpen={onOpenCitation}
+          editingEvent={!!(draft.id || draft.title || draft.description || draft.tags || draft.parentId)}
+          disabled={saving || !!removal} />
+      )}
 
       <div className="tl-event-list">
         {timelineEvents.length === 0 ? (
@@ -5303,7 +5309,10 @@ function TimelineMode({
               )}
               <button type="button" disabled={saving || !!removal} onClick={() => editEvent(event)}>
                 <strong>{event.title}</strong>
-                <span>{event.year == null ? event.dateMode : fmtYear(event.year, cal) + event.orderLabel}</span>
+                <span>{event.dateMode === 'relative'
+                  ? 'Relative to ' + (parentNames.get(event.source.relative_to_event_id) ?? 'missing event')
+                  : event.year == null ? event.dateMode
+                  : (event.dateMode === 'exact' ? '' : event.dateMode + ' · ') + fmtYear(event.year, cal) + event.orderLabel}</span>
               </button>
               {onDeleteEvent && onPreviewEventRemoval && (
                 <button
@@ -5745,6 +5754,7 @@ export function StoryWriterWorkspace({
   onRefreshTimelineEvents = null,
   onSaveWorldCategories = null,
   onCreateWorldEntry = null,
+  onPreviewWorldEntryDelete = null,
   onDeleteWorldEntry = null,
   onReadWorldEntry = null,
   onReadEntityPeekCard = null,
@@ -5861,7 +5871,7 @@ export function StoryWriterWorkspace({
   const [renameChapterTarget, setRenameChapterTarget] = useState(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [catsOpen, setCatsOpen] = useState(false);
-  const [addCategorySeed, setAddCategorySeed] = useState(0);
+
   // A dialog, its selected paths and any pending jobs belong to a single project session.
   const [publication, setPublication] = useState(null);
   const PublishingDialog = publication && publication.project === project &&
@@ -6063,6 +6073,10 @@ export function StoryWriterWorkspace({
     [workspace?.world_entries],
   );
   const [newWorldEntryOpen, setNewWorldEntryOpen] = useState(false);
+  const [metadataEntryId, setMetadataEntryId] = useState(null);
+  const metadataTab = metadataEntryId
+    ? openDocumentTabs.find((tab) => tab.kind === 'worldEntry' && tab.entryId === metadataEntryId)
+    : null;
   const [newWorldEntryCategoryId, setNewWorldEntryCategoryId] = useState(null);
   const [pendingDeleteDocument, setPendingDeleteDocument] = useState(null);
   const [restoreProjectPath, setRestoreProjectPath] = useState(null);
@@ -6070,6 +6084,7 @@ export function StoryWriterWorkspace({
   const [pendingDeleteStory, setPendingDeleteStory] = useState(null);
   const [deletingStory, setDeletingStory] = useState(false);
   const [pendingDeleteWorldEntry, setPendingDeleteWorldEntry] = useState(null);
+  const worldDeleteReview = useRef(0);
   const [deletingWorldEntry, setDeletingWorldEntry] = useState(false);
   const [activeWorldEntryId, setActiveWorldEntryId] = useState(null);
   const [activeWorldEntryDetails, setActiveWorldEntryDetails] = useState(null);
@@ -6960,10 +6975,10 @@ export function StoryWriterWorkspace({
       );
     }
   };
-  const saveWorldCategoriesFromModal = async (categories) => {
+  const saveWorldCategoriesFromModal = async (categories, review) => {
     if (!isRealProject || !onSaveWorldCategories) return;
     try {
-      await onSaveWorldCategories(categories);
+      await onSaveWorldCategories(categories, review);
       toast('Saved world categories', 'check');
     } catch (error) {
       toast(
@@ -6980,8 +6995,7 @@ export function StoryWriterWorkspace({
     }
   };
   const openAddCategoryModal = () => {
-    setAddCategorySeed((seed) => seed + 1);
-    setCatsOpen(true);
+    setCatsOpen('add');
   };
   const openNewWorldEntryModal = (categoryId = null) => {
     const validCategoryId = projectWorldCategories.some((category) => category.id === categoryId)
@@ -6990,10 +7004,10 @@ export function StoryWriterWorkspace({
     setNewWorldEntryCategoryId(validCategoryId);
     setNewWorldEntryOpen(true);
   };
-  const createWorldEntryFromModal = async (entry) => {
+  const createWorldEntryFromModal = async (entry, review) => {
     if (!isRealProject || !onCreateWorldEntry) return;
     try {
-      const created = await onCreateWorldEntry(entry);
+      const created = await onCreateWorldEntry(entry, review);
       if (created?.id) {
         setActiveWorldEntryId(created.id);
         onOpenWorldEntryDocument?.(created.id);
@@ -7141,7 +7155,8 @@ export function StoryWriterWorkspace({
       setDeletingStory(false);
     }
   };
-  const requestDeleteWorldEntry = (entryId = activeWorldEntry?.id) => {
+  const requestDeleteWorldEntry = async (entryId = activeWorldEntry?.id) => {
+    const request = ++worldDeleteReview.current;
     if (!entryId || !onDeleteWorldEntry) {
       toast('Select a world entry before deleting it.', 'info');
       return;
@@ -7157,18 +7172,34 @@ export function StoryWriterWorkspace({
       toast(deletionWarning, 'info');
       return;
     }
-    const confirmation = buildDestructiveActionConfirmation({
-      type: 'deleteWorldEntry',
-      label: entry.name,
-    });
-    setPendingDeleteWorldEntry({ entryId: entry.id, title: entry.name, confirmation });
+    try {
+      const preview = await onPreviewWorldEntryDelete?.(entry.id);
+      if (request !== worldDeleteReview.current) return;
+      if (!preview?.guard || preview.title !== entry.name) {
+        throw new Error('Refresh the world library and review the entry before deleting.');
+      }
+      const confirmation = buildDestructiveActionConfirmation({
+        type: 'deleteWorldEntry',
+        label: preview.title,
+      });
+      const factLabel = preview.factCount === 1 ? 'saved fact' : 'saved facts';
+      confirmation.message += ' This includes its notes and ' + preview.factCount + ' ' + factLabel + '.';
+      setPendingDeleteWorldEntry({
+        entryId: entry.id,
+        title: preview.title,
+        confirmation,
+        guard: preview.guard,
+      });
+    } catch (error) {
+      if (request === worldDeleteReview.current) toast(String(error), 'x');
+    }
   };
   const confirmDeleteWorldEntry = async () => {
     const pending = pendingDeleteWorldEntry;
     if (!pending || !onDeleteWorldEntry) return;
     setDeletingWorldEntry(true);
     try {
-      await onDeleteWorldEntry(pending.entryId);
+      await onDeleteWorldEntry(pending.entryId, pending.guard);
       if (activeWorldEntryId === pending.entryId) setActiveWorldEntryId(null);
       setPendingDeleteWorldEntry(null);
       toast('Deleted ' + pending.title, 'check');
@@ -8157,15 +8188,11 @@ export function StoryWriterWorkspace({
         });
         break;
       case 'editWorldEntry':
-      case 'proposeWorldEntryEdit':
         if (!activeWorldEntry) {
           toast('Select a world entry before editing it.', 'info');
           break;
         }
-        openWorldEntry(activeWorldEntry.id);
-        if (key === 'proposeWorldEntryEdit') {
-          toast('AI-assisted world entry edits are planned for a later run.', 'sparkles');
-        }
+        setMetadataEntryId(activeWorldEntry.id);
         break;
       case 'pin':
         if (!activeWorldEntry) {
@@ -8704,7 +8731,9 @@ export function StoryWriterWorkspace({
                 onDeleteEvent={onDeleteTimelineEvent}
                 onPreviewEventRemoval={onPreviewTimelineEventRemoval}
                 onRefreshEvents={onRefreshTimelineEvents}
-              focusAnchor={focusAnchor}
+                workspace={workspace}
+                onOpenCitation={openCitation}
+                focusAnchor={focusAnchor}
               />
             </aside>
           ) : (
@@ -8984,6 +9013,7 @@ export function StoryWriterWorkspace({
                 sourceAnchor={sourceAnchor}
                 onEntityLinksSaved={onEntityLinksSaved}
                 onWorldMemorySaved={onWorldMemorySaved}
+                onEditWorldMetadata={setMetadataEntryId}
                 loadedDocuments={loadedSearchDocuments}
                 onSelectContinuityIssue={selectContinuityIssue}
               />
@@ -9057,27 +9087,47 @@ export function StoryWriterWorkspace({
         onClose={() => setRenameChapterTarget(null)}
         onRename={renameChapterFromModal}
       />
-      <CalendarModal
-        open={calendarOpen}
-        onClose={() => setCalendarOpen(false)}
-        calendar={projectCalendar}
-        onSave={onSaveProjectCalendar}
-      />
-      <CategoriesModal
-        open={catsOpen}
-        onClose={() => setCatsOpen(false)}
-        categories={isRealProject ? projectWorldCategories : null}
-        entries={isRealProject ? projectWorldEntries : null}
-        onSave={isRealProject ? saveWorldCategoriesFromModal : null}
-        addCategorySeed={addCategorySeed}
-      />
-      <NewWorldEntryModal
-        open={newWorldEntryOpen}
-        onClose={() => setNewWorldEntryOpen(false)}
-        categories={projectWorldCategories}
-        initialCategoryId={newWorldEntryCategoryId}
-        onCreate={createWorldEntryFromModal}
-      />
+      {calendarOpen && (
+        <CalendarModal
+          guard={reviewedLibrary(workspace, workspace?.calendar_version)}
+          onClose={() => setCalendarOpen(false)}
+          calendar={projectCalendar}
+          onSave={onSaveProjectCalendar}
+        />
+      )}
+      {catsOpen && (
+        <CategoriesModal
+          guard={reviewedLibrary(workspace, workspace?.world_categories_version)}
+          onClose={() => setCatsOpen(false)}
+          categories={isRealProject ? projectWorldCategories : null}
+          entries={isRealProject ? projectWorldEntries : null}
+          onSave={isRealProject ? saveWorldCategoriesFromModal : null}
+          startAdding={catsOpen === 'add'}
+        />
+      )}
+      {metadataEntryId && workspace && (
+        <WorldMetadataDialog
+          key={JSON.stringify([workspace.project_id, workspace.root_path, workspace.resolved_root, metadataEntryId])}
+          workspace={workspace}
+          entryId={metadataEntryId}
+          tabVersion={metadataTab?.diskVersion}
+          blocked={!!(metadataTab && (metadataTab.dirty || metadataTab.saving || metadataTab.pendingClose || !metadataTab.diskVersion))}
+          onClose={() => setMetadataEntryId(null)}
+          onSaved={(record, expectedVersion) => {
+            onWorldMemorySaved?.(record, expectedVersion);
+            toast('Saved world entry details', 'check');
+          }}
+        />
+      )}
+      {newWorldEntryOpen && (
+        <NewWorldEntryModal
+          guard={reviewedLibrary(workspace, workspace?.world_categories_version)}
+          onClose={() => setNewWorldEntryOpen(false)}
+          categories={projectWorldCategories}
+          initialCategoryId={newWorldEntryCategoryId}
+          onCreate={createWorldEntryFromModal}
+        />
+      )}
       {PublishingDialog && workspace && (
         <PublishingDialog
           key={editorHistoryScopeKey + ':' + workspace.project_id}
@@ -9358,6 +9408,7 @@ function ProjectWorldContextPanel({
   loadedDocuments,
   onEntityLinksSaved,
   onWorldMemorySaved,
+  onEditWorldMetadata,
 }) {
   const [scene, setScene] = useState({ mode: 'research' });
   const [pendingScene, setPendingScene] = useState(null);
@@ -9389,6 +9440,15 @@ function ProjectWorldContextPanel({
   return (
     <DerivedContextPanelView
       model={contextModel}
+      worldUsage={workspace && activeTab?.kind === 'worldEntry' && (
+        <WorldUsage
+          key={JSON.stringify([workspace.project_id, workspace.root_path, workspace.resolved_root, activeTab.entryId])}
+          workspace={workspace}
+          entryId={activeTab.entryId}
+          loadedDocuments={loadedDocuments}
+          onOpen={onOpenCitation}
+        />
+      )}
       actions={{
         onOpenWorldEntry: (entryId) => onOpenWorldEntry?.(entryId),
         onSetContextEntryPin,
@@ -9411,9 +9471,15 @@ function ProjectWorldContextPanel({
             setPendingScene(null);
           }}
         />
+        {onEditWorldMetadata && (
+          <button type="button" className="rev-act" onClick={() => onEditWorldMetadata(activeTab.entryId)}>
+            Edit entry details
+          </button>
+        )}
         <WorldFactReview
           key={JSON.stringify([workspace.root_path, activeTab.entryId])}
           scene={scene}
+          owner={workspace}
           sourceAnchor={sourceAnchor}
           loadedDocuments={loadedDocuments}
           projectPath={workspace.root_path}

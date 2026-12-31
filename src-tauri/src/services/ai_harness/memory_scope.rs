@@ -306,6 +306,18 @@ pub(super) fn freeze(
     let selected = selected_keys(scope, project, &catalog, workspace)?;
     let scene = scope.temporal.as_ref().is_some_and(|t| t.mode == "scene");
     let strict = scope.temporal.as_ref().filter(|_| scene && scope.strict_scene);
+    if scope.confirmed_only {
+        // A confirmed-only approval cannot be reused as research or with a note as its target.
+        let policy = strict.filter(|_| story != "world-entry").ok_or("invalid_scope")?;
+        if !policy.viewpoint_id.as_ref().is_some_and(|id| {
+            workspace
+                .world_entries
+                .iter()
+                .any(|entry| entry.project_id == project && entry.id == *id)
+        }) {
+            result.blockers.push("Choose an existing viewpoint and apply the scene before sending confirmed knowledge.".into());
+        }
+    }
     if scene && scope.temporal.as_ref().and_then(|t| t.cutoff).is_none() {
         result.blockers.push("Set a scene cutoff year before sending.".into());
     }
@@ -364,6 +376,19 @@ pub(super) fn freeze(
         let explicit_pin = pins.remove(&key);
         doc.pinned |= explicit_pin;
         let excluded = exclusions.contains(&key);
+        if scope.confirmed_only && !is_target {
+            // Even date-verified prose can contain knowledge the viewpoint lacks. Do
+            // not read it, index it, or offer its title or body for a follow-up.
+            if doc.pinned {
+                result.blockers.push(format!("Unpin {} or turn off confirmed knowledge only. Supporting prose and notes cannot be confirmed.", doc.title));
+            }
+            result.omitted.push(
+                json!({"source":key,"story_id":doc.story_id,"document_id":doc.document_id,
+                "story_name":stories.get(doc.story_id.as_str()),"title":doc.title,
+                "pinned":doc.pinned,"status":"omitted","reason":"confirmed facts only"}),
+            );
+            continue;
+        }
         let permitted = is_target
             || scope.mode == "project"
             || selected.contains(&key)
@@ -640,6 +665,11 @@ pub(super) fn freeze(
         &result.allowed,
         scope.mode == "project" && scope.excluded_sources.is_empty() && !scene,
     )?;
+    if scope.confirmed_only && input.get("context_documents").is_some() {
+        // A redundant explicit reference to the target must not upgrade a selection to
+        // a whole-document context attachment. The active target has its own permission.
+        input["context_documents"] = json!([]);
+    }
     input["loaded_document"] = active;
     input["loaded_context_documents"] = Value::Array(snapshots);
     collect_records(
@@ -680,20 +710,23 @@ pub(super) fn freeze(
     }
     ranked.retain(|r| !covered.contains(&r.source));
     pins.retain(|key| !covered.contains(key));
-    if !pins.is_empty() {
+    if !pins.is_empty() && scope.confirmed_only {
+        result.blockers.push("Unpin unavailable sources or turn off confirmed knowledge only. Fact pins require at least one eligible fact learned by this viewpoint.".into());
+    } else if !pins.is_empty() {
         result.blockers.push("A required pin is missing or unavailable.".into());
     }
     if required_pin_bytes >= window {
         result.blockers.push("Required pins exceed the context window. Remove a pin or choose a larger model window.".into());
     }
-    // Never use off-screen prose or its links to choose sources for a continuation.
+    // Rank against the exact approved source span. Display markers such as "[cursor]"
+    // are not author prose and must not trigger an unrelated entity suggestion.
     let continuation = input["workflow"] == "continue";
-    let excerpt =
-        result.evidence.selection.as_ref().filter(|_| continuation).map(|s| s.excerpt.clone());
-    let active_text = if continuation {
-        excerpt.as_deref().unwrap_or_default()
-    } else {
-        input["loaded_document"]["content"].as_str().unwrap_or_default()
+    let full_text = input["loaded_document"]["content"].as_str().unwrap_or_default();
+    let excerpt = result.evidence.selection.as_ref().map(|s| s.raw_range.clone());
+    let active_text = match &excerpt {
+        Some(range) => full_text.get(range.clone()).ok_or("invalid_selection")?,
+        None if continuation => return Err("invalid_cursor".into()),
+        None => full_text,
     };
     let question = input["question"].as_str().or(input["instruction"].as_str()).unwrap_or_default();
     let selection = input["selection"]["text"].as_str().unwrap_or_default();
@@ -741,7 +774,7 @@ pub(super) fn freeze(
     // A saved link can resolve a shared alias that plain lexical ranking must leave
     // ambiguous. Use only permitted entries and do not read note bodies again.
     if remaining > 0 && !result.world.is_empty() {
-        let links = if !continuation
+        let mut links = if !continuation
             && story != "world-entry"
             && workspace.documents.iter().any(|doc| {
                 doc.story_id == story && doc.id == target && !doc.entity_links.is_empty()
@@ -750,12 +783,33 @@ pub(super) fn freeze(
                 root,
                 story,
                 target,
-                active_text,
+                full_text,
                 &result.world,
             )?
         } else {
             Vec::new()
         };
+        if let Some(range) = excerpt {
+            // Resolve identity on the original draft first. Re-resolving on an excerpt
+            // could attach a link from a different occurrence of an identical quote.
+            let offset = full_text[..range.start].encode_utf16().count();
+            let end = offset + active_text.encode_utf16().count();
+            links.retain_mut(|link| {
+                if link.range_start < offset
+                    || link.range_end > end
+                    || link.range_start >= link.range_end
+                {
+                    return false;
+                }
+                link.range_start -= offset;
+                link.range_end -= offset;
+                super::text_edit::slice_by_utf16_range(
+                    active_text,
+                    link.range_start,
+                    link.range_end,
+                ) == Some(link.text.as_str())
+            });
+        }
         let pinned = result.world.iter().filter(|w| w.pinned).map(|w| w.id.clone()).collect();
         let suggestions=crate::services::context::automatic_suggestions_projection::project_linked_context_entries(
             &result.world,active_text,selection,question,&pinned,&HashSet::new(),&links);
@@ -842,7 +896,10 @@ fn collect_records(
         for (fact, assessment) in
             facts.iter().zip(classify_project_facts(root, &facts, scope.temporal.as_ref()))
         {
-            if !assessment.eligible || fact.entry_id != entry.id {
+            if !assessment.eligible
+                || fact.entry_id != entry.id
+                || (scope.confirmed_only && !assessment.viewpoint_known)
+            {
                 continue;
             }
             eligible = true;
@@ -878,10 +935,18 @@ fn collect_records(
         }
         if eligible {
             row["status"] = json!("available");
-            row["reason"] = json!("eligible facts only");
+            row["reason"] = if scope.confirmed_only {
+                json!("only facts learned by this viewpoint")
+            } else {
+                json!("eligible facts only")
+            };
             result.included.push(row);
         } else {
-            row["reason"] = json!("no eligible facts");
+            row["reason"] = if scope.confirmed_only {
+                json!("no eligible facts learned by this viewpoint by the cutoff")
+            } else {
+                json!("no eligible facts")
+            };
             result.omitted.push(row);
         }
     }
@@ -896,7 +961,8 @@ fn collect_records(
                 story_id: None,
                 document_id: event.id.clone(),
             };
-            event.project_id == project
+            !scope.confirmed_only
+                && event.project_id == project
                 && !exclusions.contains(&key)
                 && (scope.mode == "project" || selected.contains(&key))
         })
@@ -914,6 +980,12 @@ fn collect_records(
             "reason":"outside scope","status":"omitted","pinned":false});
         if exclusions.contains(&key) {
             row["reason"] = json!("excluded");
+        }
+        if scope.confirmed_only {
+            // Dates alone cannot prove that the viewpoint knows about an event.
+            row["reason"] = json!("timeline events have no confirmed viewpoint knowledge");
+            result.omitted.push(row);
+            continue;
         }
         if exclusions.contains(&key) || (scope.mode != "project" && !selected.contains(&key)) {
             result.omitted.push(row);

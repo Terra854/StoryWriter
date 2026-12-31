@@ -3,6 +3,7 @@
  * payload changes visible and keeps React components free of command names.
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
+import type { WorldLibraryGuard } from './library-guard';
 
 import type {
   CalendarConfiguration,
@@ -28,8 +29,10 @@ export function getCalendarConfiguration(
 export function updateCalendarConfiguration(
   projectPath: string,
   calendar: CalendarConfiguration,
+  guard: WorldLibraryGuard,
 ): Promise<CalendarConfigurationResult> {
   return invokeCommand<CalendarConfigurationResult>('update_calendar_configuration', {
+    guard,
     request: { project_path: projectPath, calendar },
   });
 }

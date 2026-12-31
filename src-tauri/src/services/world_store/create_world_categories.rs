@@ -3,26 +3,37 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use crate::models::document_store_edit_manuscript_text::SaveGuard;
 use crate::models::world_category::WorldCategory;
 use crate::models::world_store_create_world_categories::{
     CreateWorldCategoryRequest, SaveWorldCategoriesRequest, WorldCategoriesResponse,
     WorldCategoryInput, WorldCategoryResponse,
 };
 use crate::services::document_store::structural::{ensure_folder, pretty};
-use crate::services::project_store::atomic_write::{read_optional, SaveTransaction};
+use crate::services::project_store::atomic_write::{disk_version, SaveTransaction};
 use crate::services::project_store::manifest_repository::read_manifest;
 use crate::services::project_store::project_lifecycle;
 
-use super::create_world_entries::read_world_entries;
+use super::{create_world_entries::verified_entries, library_guard};
 
 /// Implements the create world category operation for Create world categories.
 pub fn create_world_category(
     request: CreateWorldCategoryRequest,
 ) -> Result<WorldCategoryResponse, String> {
+    create_world_category_guarded(request, None)
+}
+
+/// Compare the reviewed catalog under the same lock used to publish it.
+pub(crate) fn create_world_category_guarded(
+    request: CreateWorldCategoryRequest,
+    guard: Option<&SaveGuard>,
+) -> Result<WorldCategoryResponse, String> {
     let root = Path::new(&request.project_path);
-    let tx = SaveTransaction::begin(root)?;
+    let tx = library_guard::begin(root, guard)?;
     let manifest = read_manifest(root)?;
     let (mut categories, raw) = category_snapshot(root)?;
+    library_guard::check(guard, raw.as_deref())?;
+    validate_catalog(&categories, &manifest.id)?;
     let display_order = categories.len() as i32 + 1;
     let category = WorldCategory {
         id: unique_category_id(&categories, &request.name),
@@ -41,28 +52,40 @@ pub fn create_world_category(
         default_open: true,
     };
     categories.push(category.clone());
-    publish_categories(root, tx, raw, &categories)?;
-
-    Ok(WorldCategoryResponse { category, workspace: project_lifecycle::read_workspace(root)? })
+    let mut workspace = project_lifecycle::read_workspace(root)?;
+    workspace.world_categories_version = publish_categories(root, tx, raw, &categories)?;
+    workspace.world_categories = categories;
+    Ok(WorldCategoryResponse { category, workspace })
 }
 
 /// Implements the save world categories operation for Create world categories.
 pub fn save_world_categories(
     request: SaveWorldCategoriesRequest,
 ) -> Result<WorldCategoriesResponse, String> {
+    save_world_categories_guarded(request, None)
+}
+
+/// Compare the reviewed catalog under the same lock used to publish it.
+pub(crate) fn save_world_categories_guarded(
+    request: SaveWorldCategoriesRequest,
+    guard: Option<&SaveGuard>,
+) -> Result<WorldCategoriesResponse, String> {
     let root = Path::new(&request.project_path);
-    let tx = SaveTransaction::begin(root)?;
+    let tx = library_guard::begin(root, guard)?;
     let manifest = read_manifest(root)?;
     let (previous, raw) = category_snapshot(root)?;
+    library_guard::check(guard, raw.as_deref())?;
+    validate_catalog(&previous, &manifest.id)?;
     let mut categories = Vec::new();
 
     for (index, input) in request.categories.iter().enumerate() {
         categories.push(category_from_input(input, &previous, &manifest.id, index as i32 + 1)?);
     }
 
+    validate_catalog(&categories, &manifest.id)?;
     let category_ids =
         categories.iter().map(|category| category.id.as_str()).collect::<HashSet<_>>();
-    for entry in read_world_entries(root)? {
+    for entry in verified_entries(root, &manifest.id)? {
         if !category_ids.contains(entry.category_id.as_str()) {
             return Err(format!(
                 "Cannot remove category {} while world entry {} still uses it.",
@@ -71,8 +94,10 @@ pub fn save_world_categories(
         }
     }
 
-    publish_categories(root, tx, raw, &categories)?;
-    Ok(WorldCategoriesResponse { categories, workspace: project_lifecycle::read_workspace(root)? })
+    let mut workspace = project_lifecycle::read_workspace(root)?;
+    workspace.world_categories_version = publish_categories(root, tx, raw, &categories)?;
+    workspace.world_categories = categories.clone();
+    Ok(WorldCategoriesResponse { categories, workspace })
 }
 
 /// Implements the read world categories operation for Create world categories.
@@ -81,8 +106,10 @@ pub fn read_world_categories(root: impl AsRef<Path>) -> Result<Vec<WorldCategory
 }
 
 /// Preserve the exact snapshot alongside the display order for checked read-modify-write.
-fn category_snapshot(root: &Path) -> Result<(Vec<WorldCategory>, Option<String>), String> {
-    let raw = read_optional(&categories_path(root))?;
+pub(crate) fn category_snapshot(
+    root: &Path,
+) -> Result<(Vec<WorldCategory>, Option<String>), String> {
+    let raw = library_guard::read(root, "world/categories.json")?;
     let mut categories: Vec<WorldCategory> =
         serde_json::from_str(raw.as_deref().unwrap_or("[]")).map_err(|e| e.to_string())?;
     categories.sort_by_key(|category| category.display_order);
@@ -97,7 +124,29 @@ pub fn write_world_categories(
     let root = root.as_ref();
     let tx = SaveTransaction::begin(root)?;
     let (_, raw) = category_snapshot(root)?;
-    publish_categories(root, tx, raw, categories)
+    validate_catalog(categories, &read_manifest(root)?.id)?;
+    publish_categories(root, tx, raw, categories).map(|_| ())
+}
+
+/// Extension merging and reference checks require an unambiguous local owner per row.
+pub(super) fn validate_catalog(rows: &[WorldCategory], project: &str) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for row in rows {
+        let id = row.id.as_str();
+        if id.trim().is_empty()
+            || id.trim() != id
+            || matches!(id, "." | "..")
+            || id.contains(['/', '\\', ':'])
+            || id.chars().any(char::is_control)
+            || row.project_id != project
+            || !ids.insert(id)
+        {
+            return Err(
+                "Duplicate, invalid or foreign world category. Check the category list.".into()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Preserve extension fields on surviving rows. New rows must not inherit another owner's data.
@@ -106,7 +155,7 @@ fn publish_categories(
     mut tx: SaveTransaction<'_>,
     raw: Option<String>,
     categories: &[WorldCategory],
-) -> Result<(), String> {
+) -> Result<String, String> {
     ensure_folder(root, Path::new("world"))?;
     let prior: Vec<serde_json::Value> =
         serde_json::from_str(raw.as_deref().unwrap_or("[]")).map_err(|e| e.to_string())?;
@@ -124,8 +173,11 @@ fn publish_categories(
             .extend(fields.as_object().ok_or("Invalid category fields.")?.clone());
         updated.push(value);
     }
-    tx.stage(&categories_path(root), raw, pretty(&updated)?)?;
-    tx.commit()
+    let bytes = pretty(&updated)?;
+    let version = disk_version(&[Some(&bytes)]);
+    tx.stage(&categories_path(root), raw, bytes)?;
+    tx.commit()?;
+    Ok(version)
 }
 
 /// Implements the category from input operation for Create world categories.

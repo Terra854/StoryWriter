@@ -188,7 +188,7 @@ export async function eligibleFacts(
     )
   )
     throw new Error('Check the saved entry.');
-  const record = await readWorldEntry(workspace.root_path, entryId);
+  const record = await readWorldEntry(workspace.root_path, entryId, undefined, workspace);
   if (
     !record.disk_version ||
     record.entry.id !== entryId ||

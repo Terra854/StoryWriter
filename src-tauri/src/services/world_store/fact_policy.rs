@@ -200,8 +200,27 @@ pub fn classify_project_facts(
     facts: &[WorldFact],
     policy: Option<&ScenePolicy>,
 ) -> Vec<FactAssessment> {
+    classify_with_graph(facts, policy, super::fact_context::FactGraph::new(root))
+}
+
+/// Check a bounded author projection without expanding an omitted dependency from disk.
+pub(crate) fn classify_snapshot_facts(
+    facts: &[WorldFact],
+    policy: &ScenePolicy,
+    entries: std::collections::HashSet<String>,
+    inventory: Vec<WorldFact>,
+) -> Vec<FactAssessment> {
+    let graph = super::fact_context::FactGraph::from_snapshot(entries, inventory);
+    classify_with_graph(facts, Some(policy), graph)
+}
+
+/// Use a single authority policy for both live and preloaded graphs.
+fn classify_with_graph(
+    facts: &[WorldFact],
+    policy: Option<&ScenePolicy>,
+    mut graph: super::fact_context::FactGraph<'_>,
+) -> Vec<FactAssessment> {
     let mut states = classify_facts(facts, policy);
-    let mut graph = super::fact_context::FactGraph::new(root);
     for (fact, state) in facts.iter().zip(&mut states) {
         if fact.extra.contains_key("story_context")
             && (state.eligible || state.classification == "not_known")

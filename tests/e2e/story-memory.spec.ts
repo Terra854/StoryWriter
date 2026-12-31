@@ -128,6 +128,7 @@ async function memoryWorkspace(
     const workspace = {
       project_id: project.id,
       root_path: project.path,
+      resolved_root: 'original-project-root',
       project_name: project.name,
       stories,
       documents: drafts,
@@ -212,6 +213,7 @@ async function memoryWorkspace(
           command: string,
           args: {
             action?: string;
+            guard?: { expected_project_id: string; expected_root: string };
             storyId?: string;
             documentId?: string;
             request?: {
@@ -420,7 +422,13 @@ async function memoryWorkspace(
             case 'save_batch':
               return { records: [], damaged: 0 };
             case 'read_world_tab':
+              return details();
             case 'read_world_entry':
+              if (
+                args.guard?.expected_project_id !== project.id ||
+                args.guard?.expected_root !== workspace.resolved_root
+              )
+                throw Error('World entry read lost its opened owner');
               return details();
             case 'search_story_memory': {
               // A paraphrase has no literal hit. Return a real source quote only after opt-in.
@@ -456,6 +464,8 @@ async function memoryWorkspace(
               };
             case 'review_world_fact':
               if (
+                args.guard?.expected_project_id !== project.id ||
+                args.guard?.expected_root !== workspace.resolved_root ||
                 request?.action !== 'accept' ||
                 request.expected_disk_version !== 'proposed' ||
                 request.entry_id !== 'harbor' ||
@@ -577,6 +587,36 @@ test('follow a passage across stories, inspect and accept its proposed fact with
     .poll(() => page.evaluate(() => window.getSelection()?.toString()))
     .toBe('quartz compass');
   await expect(editor).toContainText('The quartz compass was lost.');
+});
+
+/** The evidence route unmounts the fact panel, but private fields belong to the open project. */
+test('returning from a manuscript quotation resumes the same world proposal', async ({ page }) => {
+  await memoryWorkspace(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).click();
+  await expect(page.locator('.cm-content').first()).toContainText('winter ferry');
+  const openFact = async () => {
+    await page.keyboard.press('Control+Shift+f');
+    const field = page.getByLabel('Search project', { exact: true });
+    await field.fill('quartz');
+    await page.getByRole('button', { name: /Fact Harbor/ }).click();
+    await expect(page.getByRole('article', { name: 'Cargo fact' })).toBeVisible();
+  };
+  await openFact();
+  const draft = page.getByLabel('Fact predicate', { exact: true });
+  await draft.pressSequentially('Port of origin');
+  await expect(draft).toBeFocused();
+  await page.getByLabel('Fact value', { exact: true }).fill('Cove');
+  await page
+    .getByRole('article', { name: 'Cargo fact' })
+    .getByRole('button', { name: /Open source/ })
+    .click();
+  await expect(page.locator('.cm-content').first()).toContainText('quartz compass');
+  await openFact();
+  await expect(draft).toHaveValue('Port of origin');
+  await expect(page.getByLabel('Fact value', { exact: true })).toHaveValue('Cove');
+  await page.getByRole('button', { name: 'Discard proposal draft' }).click();
+  await expect(draft).toHaveValue('');
 });
 
 /** A raw Windows newline consumes two source units but only one position in CodeMirror. */

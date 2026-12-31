@@ -56,12 +56,14 @@ import type {
 import { saveManuscriptText } from './features/editor/edit-manuscript-text.api';
 import { DirtyDocumentCloseDialog } from './features/editor/multiple-document-tabs';
 import { DraftSession, DraftSessionContext } from './features/workspace/private-drafts';
+import { factDraftIdentity, requireFinishedFactDrafts } from './features/world/fact-drafts';
 import { PrivateDraftDialog } from './features/workspace/leave-dialog';
 import { saveWorldCategories } from './features/world/create-world-categories.api';
 import type { WorldCategoryDraft } from './features/world/create-world-categories.types';
 import { createWorldEntry } from './features/world/create-world-entries.api';
 import type { CreateWorldEntryInput } from './features/world/create-world-entries.types';
 import { deleteWorldEntry } from './features/world/delete-world-entries.api';
+import { requireLibraryReview, reviewedLibrary, type WorldLibraryGuard } from './features/world/library-guard';
 import { updateCalendarConfiguration } from './features/world/calendar-configuration.api';
 import {
   createTimelineEvent,
@@ -668,8 +670,11 @@ function App() {
 
   // A deliberate new selection supersedes a missing tab's preferred selection, while
   // its saved position and retry action survive until the document can be opened.
+  const pendingDocumentOpen = useRef(0);
   const acknowledgeTabChoice = useCallback(
     (id: string) => {
+      // A delayed world read must never steal focus from a newer explicit selection.
+      pendingDocumentOpen.current++;
       setUnavailableTabs((missing) =>
         missing.length
           ? missing
@@ -820,12 +825,12 @@ function App() {
       setSavingDocument(false);
       setOpenDocumentTabs((currentTabs) => upsertOpenDocumentTab(currentTabs, input));
       setActiveDocumentTabId(tab.id);
-      setWorkspace({
-        ...details.workspace,
+      setWorkspace((current) => current && ({
+        ...current,
         active_story_id: null,
         active_document_id: null,
         active_tab_id: tab.id,
-      });
+      }));
     },
     [acknowledgeTabChoice, setOpenDocumentTabs],
   );
@@ -1455,20 +1460,28 @@ function App() {
   );
 
   const saveProjectCalendar = useCallback(
-    async (calendar: CalendarConfiguration) => {
-      if (!project) return null;
+    async (calendar: CalendarConfiguration, review: WorldLibraryGuard | null) => {
+      if (!project || useAppStore.getState().project !== project) {
+        throw new Error('Reopen the project before editing the world library.');
+      }
+      const guard = requireLibraryReview(project.id, workspace, review);
       try {
         setLaunchError(null);
-        const result = await updateCalendarConfiguration(project.path, calendar);
+        const result = await updateCalendarConfiguration(project.path, calendar, guard);
         if (useAppStore.getState().project !== project) return null;
-        setWorkspace(result.workspace);
+        setWorkspace((current) =>
+          current?.project_id === guard.expected_project_id &&
+          current.resolved_root === guard.expected_root
+            ? { ...current, calendar: result.calendar, calendar_version: result.workspace.calendar_version }
+            : current,
+        );
         return result;
       } catch (err: unknown) {
         if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
-    [project],
+    [project, workspace],
   );
 
   // A pending timeline response may arrive after an editor save or project switch.
@@ -1649,32 +1662,54 @@ function App() {
   );
 
   const saveProjectWorldCategories = useCallback(
-    async (categories: WorldCategoryDraft[]) => {
-      if (!project) return;
+    async (categories: WorldCategoryDraft[], review: WorldLibraryGuard | null) => {
+      if (!project || useAppStore.getState().project !== project) {
+        throw new Error('Reopen the project before editing the world library.');
+      }
+      const guard = requireLibraryReview(project.id, workspace, review);
 
       try {
         setLaunchError(null);
-        const result = await saveWorldCategories(project.path, categories);
+        const result = await saveWorldCategories(project.path, categories, guard);
         if (useAppStore.getState().project !== project) return;
-        setWorkspace(result.workspace);
+        setWorkspace((current) =>
+          current?.project_id === guard.expected_project_id &&
+          current.resolved_root === guard.expected_root
+            ? { ...current, world_categories: result.categories, world_categories_version: result.workspace.world_categories_version }
+            : current,
+        );
         void loadRecentProjects();
       } catch (err: unknown) {
         if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
-    [loadRecentProjects, project],
+    [loadRecentProjects, project, workspace],
   );
 
   const createProjectWorldEntry = useCallback(
-    async (input: CreateWorldEntryInput) => {
-      if (!project) return;
+    async (input: CreateWorldEntryInput, review: WorldLibraryGuard | null) => {
+      if (!project || useAppStore.getState().project !== project) {
+        throw new Error('Reopen the project before editing the world library.');
+      }
+      const guard = requireLibraryReview(project.id, workspace, review);
 
       try {
         setLaunchError(null);
-        const result = await createWorldEntry(project.path, input);
+        const result = await createWorldEntry(project.path, input, guard);
         if (useAppStore.getState().project !== project) return;
-        setWorkspace(result.workspace);
+        setWorkspace((current) =>
+          current?.project_id === guard.expected_project_id &&
+          current.resolved_root === guard.expected_root
+            ? {
+                ...current,
+                world_entries: [
+                  ...(current.world_entries ?? []).filter((row) => row.id !== result.entry.id),
+                  result.entry,
+                ],
+              }
+            : current,
+        );
         void loadRecentProjects();
         return result.entry;
       } catch (err: unknown) {
@@ -1682,12 +1717,38 @@ function App() {
         throw err;
       }
     },
-    [loadRecentProjects, project],
+    [loadRecentProjects, project, workspace],
+  );
+
+  // Bind confirmation to all three source files. A previously opened tab must agree too.
+  const previewWorldEntryDelete = useCallback(
+    async (entryId: string) => {
+      if (!project || useAppStore.getState().project !== project || !workspace?.resolved_root) {
+        throw new Error('Reopen the project before deleting this entry.');
+      }
+      const snapshot = await readWorldTab(project.path, entryId, project.id, workspace.resolved_root);
+      if (useAppStore.getState().project !== project) return null;
+      if (deletionBlocked(latestTabs.current, { entryId })) throw new Error(deletionWarning);
+      requireFinishedFactDrafts(draftSession, factDraftIdentity(workspace.root_path, workspace, entryId));
+      const tab = latestTabs.current.find((item) => item.entryId === entryId);
+      if (snapshot.entry.id !== entryId || (tab && tab.diskVersion !== snapshot.disk_version)) {
+        throw new Error('The entry changed. Reopen it and review the current version before deleting.');
+      }
+      const guard = requireLibraryReview(project.id, workspace, reviewedLibrary(workspace, snapshot.disk_version));
+      return { guard, title: snapshot.entry.name, factCount: snapshot.fact_count };
+    },
+    [draftSession, project, workspace],
   );
 
   const deleteProjectWorldEntry = useCallback(
-    (entryId: string) => deleteProjectItem({ entryId }, (path) => deleteWorldEntry(path, entryId)),
-    [deleteProjectItem],
+    (entryId: string, review: WorldLibraryGuard | null) => {
+      const guard = requireLibraryReview(project?.id ?? '', workspace, review);
+      return deleteProjectItem({ entryId }, (path) => {
+        requireFinishedFactDrafts(draftSession, factDraftIdentity(workspace?.root_path ?? path, workspace, entryId));
+        return deleteWorldEntry(path, entryId, guard);
+      });
+    },
+    [deleteProjectItem, draftSession, project, workspace],
   );
 
   const readProjectWorldEntry = useCallback(
@@ -1696,14 +1757,16 @@ function App() {
 
       try {
         setLaunchError(null);
-        const result = await readWorldEntry(project.path, entryId);
+        const result = await readWorldEntry(project.path, entryId, undefined, {
+          project_id: project.id, resolved_root: workspace?.resolved_root,
+        });
         return useAppStore.getState().project === project ? result : null;
       } catch (err: unknown) {
         if (useAppStore.getState().project === project) setLaunchError(String(err));
         throw err;
       }
     },
-    [project],
+    [project, workspace?.resolved_root],
   );
 
   const readProjectEntityPeekCard = useCallback(
@@ -1725,6 +1788,7 @@ function App() {
   const openProjectWorldEntryDocument = useCallback(
     async (entryId: string) => {
       if (!project) return;
+      const sequence = ++pendingDocumentOpen.current;
       const targetTabId = worldEntryTabId(entryId);
       const unavailable = unavailableTabs.find((row) => row.tab.id === targetTabId);
       if (unavailable) return retrySessionTab(unavailable, true);
@@ -1736,15 +1800,23 @@ function App() {
 
       try {
         setLaunchError(null);
-        const details = await readWorldEntry(project.path, entryId);
-        if (useAppStore.getState().project !== project) return;
+        const details = await readWorldEntry(project.path, entryId, undefined, {
+          project_id: project.id, resolved_root: workspace?.resolved_root,
+        });
+        if (sequence !== pendingDocumentOpen.current || useAppStore.getState().project !== project) return;
+        if (details.entry.id !== entryId || details.entry.project_id !== project.id)
+          throw new Error('The world entry changed while opening. Refresh the project.');
+        const opened = latestTabs.current.find((tab) => tab.id === targetTabId);
+        if (opened) return focusOpenTab(opened);
         activateLoadedWorldEntry(details);
         void loadRecentProjects();
       } catch (err: unknown) {
-        if (useAppStore.getState().project === project) setLaunchError(String(err));
+        if (sequence === pendingDocumentOpen.current && useAppStore.getState().project === project)
+          setLaunchError(String(err));
       }
     },
     [
+      workspace?.resolved_root,
       activateLoadedWorldEntry,
       focusOpenTab,
       loadRecentProjects,
@@ -1961,7 +2033,7 @@ function App() {
       if (!tab) {
         const input = manuscript
           ? documentInputFromContent(await readProjectDocument(project.path, storyId!, id))
-          : documentInputFromWorldEntryDetails(await readWorldEntry(project.path, id));
+          : documentInputFromWorldEntryDetails(await readWorldEntry(project.path, id, undefined, workspace));
         if (!current() || useAppStore.getState().project !== project) return false;
         tab = findTab();
         if (!tab) {
@@ -1993,7 +2065,7 @@ function App() {
       focusOpenTab(tab);
       return true;
     },
-    [focusOpenTab, project, setOpenDocumentTabs, workspace?.project_id],
+    [focusOpenTab, project, setOpenDocumentTabs, workspace],
   );
 
   /** A metadata acknowledgement must not discard typing or switch back to a closed tab. */
@@ -2044,6 +2116,7 @@ function App() {
       if (
         !project ||
         useAppStore.getState().project !== project ||
+        project.id !== saved.entry.project_id ||
         project.path !== saved.workspace.root_path
       )
         return;
@@ -2054,7 +2127,10 @@ function App() {
         (previous) =>
           previous && {
             ...previous,
-            world_entries: saved.workspace.world_entries,
+            // A receipt for one entry cannot supersede changes made to other entries meanwhile.
+            world_entries: previous.world_entries?.map((entry) =>
+              entry.id === saved.entry.id ? saved.entry : entry,
+            ),
           },
       );
       if (!tab) return;
@@ -2207,6 +2283,7 @@ function App() {
   const openProjectDocument = useCallback(
     async (storyId: string, documentId: string) => {
       if (!project) return;
+      const sequence = ++pendingDocumentOpen.current;
       const targetTabId = documentTabId(storyId, documentId);
       const unavailable = unavailableTabs.find((row) => row.tab.id === targetTabId);
       if (unavailable) return retrySessionTab(unavailable, true);
@@ -2219,7 +2296,10 @@ function App() {
       try {
         setLaunchError(null);
         const focusedDocument = await focusProjectDocument(project.path, storyId, documentId);
-        if (useAppStore.getState().project !== project) return;
+        if (sequence !== pendingDocumentOpen.current || useAppStore.getState().project !== project)
+          return;
+        const opened = latestTabs.current.find((tab) => tab.id === targetTabId);
+        if (opened) return focusOpenTab(opened);
         setActiveDocument(focusedDocument);
         setWorkspace((currentWorkspace) =>
           currentWorkspace
@@ -2234,7 +2314,8 @@ function App() {
         activateLoadedDocument(focusedDocument);
         void loadRecentProjects();
       } catch (err: unknown) {
-        if (useAppStore.getState().project === project) setLaunchError(String(err));
+        if (sequence === pendingDocumentOpen.current && useAppStore.getState().project === project)
+          setLaunchError(String(err));
       }
     },
     [
@@ -2691,6 +2772,7 @@ function App() {
         onRefreshTimelineEvents={refreshProjectTimelineEvents}
         onSaveWorldCategories={saveProjectWorldCategories}
         onCreateWorldEntry={createProjectWorldEntry}
+        onPreviewWorldEntryDelete={previewWorldEntryDelete}
         onDeleteWorldEntry={deleteProjectWorldEntry}
         onReadWorldEntry={readProjectWorldEntry}
         onReadEntityPeekCard={readProjectEntityPeekCard}

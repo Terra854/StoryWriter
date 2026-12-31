@@ -22,8 +22,17 @@ use crate::services::revisions::revision_history::{stage_world_revision, world_e
 
 use super::create_world_categories::read_world_categories;
 
+/// Guarded metadata-only changes, independent of facts and notes edits.
+pub mod metadata;
+
 /// Narrow reads and journaled notes or pin updates used by open editor tabs.
 pub mod tab;
+
+/// Single-record authority changes retain historical evidence even when its source moved.
+mod withdrawal;
+
+#[cfg(test)]
+mod withdrawal_tests;
 
 /// Read the exact notes, metadata and optional facts the editor is about to display.
 struct EntrySnapshot {
@@ -67,25 +76,38 @@ fn snapshot(root: &Path, id: &str) -> Result<EntrySnapshot, String> {
 pub fn read_world_entry(
     request: ReadWorldEntryRequest,
 ) -> Result<WorldEntryDetailsResponse, String> {
+    read_world_entry_bound(request, None, None)
+}
+
+/// Project the entry and its supporting workspace under the same verified read lock.
+pub(crate) fn read_world_entry_bound(
+    request: ReadWorldEntryRequest,
+    owner: Option<(&str, &Path)>,
+    temporal: Option<&crate::models::story_memory::ScenePolicy>,
+) -> Result<WorldEntryDetailsResponse, String> {
+    use crate::services::project_store::atomic_write::{read_consistent, read_consistent_bound};
     let root = Path::new(&request.project_path);
-    let current = crate::services::project_store::atomic_write::read_consistent(root, || {
+    let read = || {
         let current = snapshot(root, &request.entry_id)?;
         if current.entry.project_id != read_manifest(root)?.id {
             return Err("World entry belongs to a different project.".into());
         }
-        Ok(current)
-    })?;
+        Ok(WorldEntryDetailsResponse {
+            metadata_version: disk_version(&[Some(&current.metadata)]),
+            facts_version: disk_version(&[current.raw_facts.as_deref()]),
+            assessments: classify_project_facts(root, &current.facts, temporal),
+            entry: current.entry,
+            notes: current.notes,
+            facts: current.facts,
+            disk_version: current.version,
+            workspace: project_lifecycle::read_workspace(root)?,
+        })
+    };
 
-    Ok(WorldEntryDetailsResponse {
-        metadata_version: disk_version(&[Some(&current.metadata)]),
-        facts_version: disk_version(&[current.raw_facts.as_deref()]),
-        assessments: classify_project_facts(root, &current.facts, None),
-        entry: current.entry,
-        notes: current.notes,
-        facts: current.facts,
-        disk_version: current.version,
-        workspace: project_lifecycle::read_workspace(root)?,
-    })
+    match owner {
+        Some((id, resolved)) => read_consistent_bound(root, id, resolved, read),
+        None => read_consistent(root, read),
+    }
 }
 
 /// Implements the update world entry operation for Edit world entries.
@@ -383,8 +405,20 @@ pub fn review_world_fact_with_drafts(
     request: ReviewWorldFactRequest,
     drafts: &[crate::models::search_result::SearchLoadedDocument],
 ) -> Result<WorldEntryDetailsResponse, String> {
+    review_world_fact_bound(request, drafts, None)
+}
+
+/// Desktop callers supply the original workspace identity, even if a copy has identical files.
+pub(crate) fn review_world_fact_bound(
+    request: ReviewWorldFactRequest,
+    drafts: &[crate::models::search_result::SearchLoadedDocument],
+    owner: Option<(&str, &Path)>,
+) -> Result<WorldEntryDetailsResponse, String> {
     let root = Path::new(&request.project_path);
-    let tx = SaveTransaction::begin(root)?;
+    let tx = match owner {
+        Some((id, resolved)) => SaveTransaction::begin_review(root, id, resolved)?,
+        None => SaveTransaction::begin(root)?,
+    };
     let current = snapshot(root, &request.entry_id)?;
     check_version(Some(&request.expected_disk_version), &current.version)?;
     if current.entry.project_id != read_manifest(root)?.id {
@@ -397,6 +431,10 @@ pub fn review_world_fact_with_drafts(
         return Err("Review story context separately after accepting the fact.".into());
     }
     let summary = match request.action.as_str() {
+        "withdraw" => {
+            withdrawal::apply(&request, &mut facts)?;
+            "Withdrew an approved world fact"
+        }
         "context" => {
             annotate_fact(root, &request, &mut facts)?;
             "Reviewed fact knowledge, relationships and causes"
@@ -478,17 +516,9 @@ pub fn review_world_fact_with_drafts(
     };
     let metadata = current.metadata.clone();
     let notes = current.notes.clone();
-    publish_entry(
-        tx,
-        root,
-        current,
-        metadata,
-        notes,
-        Some(serialize_facts(&facts)?),
-        "manual",
-        summary,
-    )
-    .map(|(saved, _)| saved)
+    let reviewed = reviewed_lines(&current, &facts)?;
+    publish_entry(tx, root, current, metadata, notes, Some(reviewed), "manual", summary)
+        .map(|(saved, _)| saved)
 }
 
 /// Implements the propose world entry edit operation for Edit world entries.
@@ -739,13 +769,14 @@ pub fn append_extracted_world_facts(
         }
         let metadata = current.metadata.clone();
         let notes = current.notes.clone();
+        let reviewed = reviewed_lines(&current, &facts)?;
         publish_entry(
             tx,
             root,
             current,
             metadata,
             notes,
-            Some(serialize_facts(&facts)?),
+            Some(reviewed),
             "ai_assisted",
             "Proposed extracted facts",
         )?;
@@ -763,6 +794,50 @@ fn unique_fact_id(entry_id: &str, existing: &[WorldFact], mut index: usize) -> S
         }
         index += 1;
     }
+}
+
+/// Fact review and extraction only change existing rows in place or append proposals.
+/// Copy unrelated lines verbatim. In particular, a foreign row is classified as invalid
+/// in memory and must never have that synthetic classification written over its authority.
+fn reviewed_lines(current: &EntrySnapshot, facts: &[WorldFact]) -> Result<String, String> {
+    let mut result = String::new();
+    let mut index = 0;
+    let invalid = "Fact order changed during review.";
+    for line in current.raw_facts.as_deref().unwrap_or("").split_inclusive('\n') {
+        if line.trim().is_empty() {
+            result.push_str(line);
+            continue;
+        }
+        let old = current.facts.get(index).ok_or(invalid)?;
+        let next = facts.get(index).ok_or(invalid)?;
+        if next == old {
+            result.push_str(line);
+        } else {
+            if old.id != next.id
+                || old.entry_id != current.entry.id
+                || next.entry_id != old.entry_id
+            {
+                return Err(invalid.into());
+            }
+            result.push_str(&serde_json::to_string(next).map_err(|error| error.to_string())?);
+            if line.ends_with("\r\n") {
+                result.push_str("\r\n");
+            } else if line.ends_with('\n') {
+                result.push('\n');
+            }
+        }
+        index += 1;
+    }
+    if index != current.facts.len() {
+        return Err(invalid.into());
+    }
+    if facts.len() > index {
+        if !result.is_empty() && !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(&serialize_facts(&facts[index..])?);
+    }
+    Ok(result)
 }
 
 /// Preserve line boundaries when staging facts alongside the document body.

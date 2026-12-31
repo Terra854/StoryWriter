@@ -282,7 +282,14 @@ fn reviewed_timing_preserves_knowledge_and_requires_complete_input() {
         "project_path":path,"entry_id":owner,"expected_disk_version":before.disk_version,
         "fact_id":"cause","action":"timing","valid_from":5,"valid_to":null,"valid_from_order":3
     });
-    let write = |data| crate::cmd::world_store_edit_world_entries::review_world_fact(data, None);
+    let guard = crate::models::document_store_edit_manuscript_text::SaveGuard {
+        expected_project_id: Some(before.entry.project_id.clone()),
+        expected_root: Some(before.workspace.resolved_root.clone()),
+        ..Default::default()
+    };
+    let write = |data| {
+        crate::cmd::world_store_edit_world_entries::review_world_fact(data, guard.clone(), None)
+    };
     assert!(write(payload.clone()).unwrap_err().contains("both timing boundaries"));
     payload["valid_to_order"] = json!(null);
     assert!(write(payload.clone()).unwrap_err().contains("before its start"));
@@ -334,4 +341,54 @@ fn causes_cannot_postdate_their_effect_in_the_same_year() {
         fs::write(&file, serde_json::to_string(&cause).unwrap()).unwrap();
         assert_eq!(FactGraph::new(Path::new(&path)).verify(&effect).is_ok(), allowed);
     }
+}
+
+/// Matching entry bytes and project UUID are insufficient when another folder was opened.
+#[test]
+fn desktop_fact_reads_and_writes_require_the_opened_root() {
+    use crate::cmd::world_store_edit_world_entries as desktop;
+    use crate::models::document_store_edit_manuscript_text::SaveGuard;
+    let (_tmp, path, owner, _) = project();
+    let before = read(&path, &owner);
+    let other = tempfile::tempdir().unwrap();
+    let incorrect = SaveGuard {
+        expected_project_id: Some(before.entry.project_id.clone()),
+        expected_root: Some(other.path().to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let target = || ReadWorldEntryRequest { project_path: path.clone(), entry_id: owner.clone() };
+    let payload = json!({
+        "project_path":path, "entry_id":owner, "action":"propose",
+        "predicate":"arrival", "value":"Dusk", "source":"Ledger",
+        "expected_disk_version":before.disk_version,
+    });
+    for guard in [incorrect.clone(), SaveGuard::default()] {
+        assert!(desktop::read_world_entry_checked(target(), None, guard.clone()).is_err());
+        assert!(desktop::review_world_fact(payload.clone(), guard, None).is_err());
+    }
+    let guard = SaveGuard { expected_root: Some(before.workspace.resolved_root), ..incorrect };
+    let current = desktop::read_world_entry_checked(target(), None, guard.clone()).unwrap();
+    assert_eq!(current.disk_version, before.disk_version);
+    let after = desktop::review_world_fact(payload, guard, None).unwrap();
+    assert_eq!(after.facts.last().unwrap().status, "proposed");
+}
+
+/// A malformed owner must remain ineligible without overwriting the original line on disk.
+#[test]
+fn reviewing_one_fact_preserves_unrelated_legacy_bytes() {
+    let (_tmp, path, owner, other) = project();
+    let file = Path::new(&path).join(format!("world/entries/{owner}.facts.jsonl"));
+    let mut foreign = read(&path, &other).facts[0].clone();
+    foreign.id = "different".into();
+    let suffix = format!("\r\n \t{}\t ", serde_json::to_string(&foreign).unwrap());
+    let original = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{original}{suffix}")).unwrap();
+    let result = review_world_fact(request(
+        &path,
+        &owner,
+        json!({"known_by":[{"entry_id":other,"learned_year":7}]}),
+    ))
+    .unwrap();
+    assert!(!result.assessments[1].eligible);
+    assert!(fs::read_to_string(&file).unwrap().ends_with(&suffix));
 }

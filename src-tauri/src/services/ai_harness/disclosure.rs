@@ -46,6 +46,10 @@ pub struct Scope {
     /// Additional chapters must have verified dates. Free-form notes are withheld.
     #[serde(default)]
     pub strict_scene: bool,
+    /// Narrow supporting evidence to facts explicitly learned by this viewpoint.
+    /// Kept on this approval only, separate from search, planning and global scene defaults.
+    #[serde(default)]
+    pub confirmed_only: bool,
     /// A mixed or undated active document requires its own full-document decision.
     #[serde(default)]
     pub allow_full_target: bool,
@@ -231,6 +235,7 @@ pub struct Approved {
     pub expires_ms: u64,
     pub section_targets: usize,
     scene: ScenePolicy,
+    confirmed_only: bool,
     project_id: String,
     evidence: super::memory_scope::Evidence,
 }
@@ -287,6 +292,11 @@ pub fn approved_scene() -> ScenePolicy {
         .try_with(|a| a.scene.clone())
         .or_else(|_| PLANNING_SCENE.try_with(Clone::clone))
         .unwrap_or_default()
+}
+
+/// Keep the model instruction tied to the same single-use approval as the filtered facts.
+pub(super) fn confirmed_only() -> bool {
+    CURRENT.try_with(|approval| approval.confirmed_only).unwrap_or(false)
 }
 
 /// While a selection is open, budget and render precisely the excerpt that was approved.
@@ -362,6 +372,7 @@ pub(super) fn attach_evidence(metadata: &mut Value, candidates: &[ContextEntryCa
     }
     metadata["evidence"] = Value::Array(excerpts);
     metadata["evidence_dependencies"] = json!(dependencies);
+    metadata["confirmed_only"] = json!(confirmed_only());
 }
 
 /// Follow-ups may only continue when the rendered messages include every newly
@@ -568,7 +579,14 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     }
     // Preserve the local scope selector when an example needs another permission.
     // A blocked projection can neither send the prompt nor silently omit a guide.
-    let writing_guidance =
+    let writing_guidance = if request.scope.confirmed_only && request.scope.writing_guides.is_some()
+    {
+        blockers.push(
+            "Remove writing guides before using confirmed knowledge only, or turn that filter off."
+                .into(),
+        );
+        None
+    } else {
         match super::writing_guides::resolve(root, &workspace, &request.scope, &allowed, &input) {
             Ok(text) => (!text.is_empty()).then_some(text),
             Err(error) if matches!(error.as_str(), "cancelled" | "deadline_exceeded") => {
@@ -578,7 +596,13 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
                 blockers.push(super::writing_guides::blocker(&error).into());
                 None
             }
-        };
+        }
+    };
+    if request.scope.confirmed_only && !reuse.is_null() {
+        blockers.push(
+            "Start a request without reused output, or turn off confirmed knowledge only.".into(),
+        );
+    }
     let digest = fingerprint(&(
         &request.workflow,
         &request.session_id,
@@ -805,6 +829,7 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
         writing_guidance: view.writing_guidance,
         section_targets,
         scene,
+        confirmed_only: ticket.scope.confirmed_only,
         project_id: view.project_id,
         operation_id: token.operation_id,
         session_id: ticket.session_id,

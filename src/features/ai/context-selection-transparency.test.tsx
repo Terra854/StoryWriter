@@ -858,6 +858,79 @@ it.each([
   });
 });
 
+/** The new filter is per approval. Project-wide overlays disappear before IPC and
+ * an earlier full-text exception cannot be carried into the renewed permission. */
+it('renews the scene approval and withholds other drafts for confirmed knowledge only', async () => {
+  installBridge();
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} viewpoints={[{ id: 'pov', name: 'Reader' }]} />);
+  const binding = session.bind('tab-a', 'local', {
+    policy: { mode: 'scene', cutoff: 5, viewpoint_id: 'pov' },
+    mixed: false,
+    label: 'Scene 1',
+  });
+  binding.writingGuides = { version: 'one', ids: ['voice'] };
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = askAssistantChat('project', {
+      ...doc,
+      loadedDocument: doc,
+      loadedContextDocuments: [sibling],
+      question: 'Check',
+      aiOperation: binding,
+    }).catch((e) => e);
+  });
+  const label = 'Confirmed viewpoint knowledge only';
+  expect(screen.getByLabelText(label)).not.toBeChecked();
+  await act(async () => {
+    fireEvent.change(screen.getByLabelText('Allowed context'), { target: { value: 'project' } });
+  });
+  await act(async () => {
+    const previous = session.snapshot()!;
+    session.refresh(previous.id, { ...previous.scope, allow_full_target: true });
+  });
+  const first = session.snapshot()!;
+  expect(first.scope.allow_full_target).toBe(true);
+  await act(async () => {
+    fireEvent.click(screen.getByLabelText(label));
+  });
+  const renewed = session.snapshot()!;
+  expect(renewed.id).not.toBe(first.id);
+  expect(renewed.scope).toMatchObject({
+    strict_scene: true,
+    confirmed_only: true,
+    allow_full_target: false,
+    mode: 'project',
+  });
+  expect(screen.getByLabelText('Strict scene filtering')).toBeDisabled();
+  expect(screen.getByText(/Review your current text and instructions/)).toBeVisible();
+  const prepared = bridge.mock.calls.filter(([command]) => command === 'prepare_ai_operation');
+  expect(prepared[prepared.length - 2]?.[1]?.request).toMatchObject({
+    input: { loaded_context_documents: [expect.objectContaining({ content: sibling.content })] },
+  });
+  expect(prepared[prepared.length - 1]?.[1]?.request).toMatchObject({
+    scope: { confirmed_only: true, temporal: { viewpoint_id: 'pov' } },
+    input: { loaded_context_documents: [] },
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: /Remove writing guides/ }));
+  });
+  expect(session.snapshot()?.scope.writing_guides).toBeUndefined();
+  expect(session.snapshot()?.scope.confirmed_only).toBe(true);
+  fireEvent.change(screen.getByLabelText('Evidence mode'), { target: { value: 'research' } });
+  expect(screen.getByText(/Applying research mode turns off/)).toBeVisible();
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Apply research mode' }));
+  });
+  expect(session.snapshot()?.scope.confirmed_only).toBe(false);
+  expect(screen.queryByLabelText(label)).toBeNull();
+  expect(bridge.mock.calls.some(([command]) => command === 'ask_assistant_chat')).toBe(false);
+  await act(async () => {
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await pending;
+  });
+});
+
 /** Whole-chapter review must not silently apply a flashback cutoff to later scenes. */
 it('explains mixed dates in preview and allows an explicit scene choice without dispatch', async () => {
   installBridge();

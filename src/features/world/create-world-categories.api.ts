@@ -3,6 +3,7 @@
  * makes payload changes visible and keeps React components free of command names.
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
+import type { WorldLibraryGuard } from './library-guard';
 
 import type {
   CreateWorldCategoryInput,
@@ -17,8 +18,10 @@ import type {
 export function createWorldCategory(
   projectPath: string,
   input: CreateWorldCategoryInput,
+  guard: WorldLibraryGuard,
 ): Promise<CreateWorldCategoryResult> {
   return invokeCommand<CreateWorldCategoryResult>('create_world_category', {
+    guard,
     request: {
       project_path: projectPath,
       name: input.name,
@@ -35,8 +38,10 @@ export function createWorldCategory(
 export function saveWorldCategories(
   projectPath: string,
   categories: WorldCategoryDraft[],
+  guard: WorldLibraryGuard,
 ): Promise<SaveWorldCategoriesResult> {
   return invokeCommand<SaveWorldCategoriesResult>('save_world_categories', {
+    guard,
     request: {
       project_path: projectPath,
       categories,

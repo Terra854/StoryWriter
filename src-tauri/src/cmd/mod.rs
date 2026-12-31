@@ -15,6 +15,8 @@ pub mod planning;
 pub mod storyboard;
 /// Inspect author-approved relationships and dated facts.
 pub mod planning_insights;
+/// Inspect bounded, source-backed knowledge at an authored cutoff.
+pub mod world_state_lanes;
 /// Approve advice on one explicit reader disclosure.
 pub mod reader_advice;
 /// Groups ai backend code under the Mod module.

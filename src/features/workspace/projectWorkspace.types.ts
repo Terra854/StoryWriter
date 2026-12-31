@@ -140,8 +140,12 @@ export interface ProjectWorkspace {
   stories: WorkspaceStory[];
   documents: WorkspaceDocument[];
   world_categories?: WorkspaceWorldCategory[];
+  /** Snapshot the category editor and new-entry form were opened against. */
+  world_categories_version?: string;
   world_entries?: WorkspaceWorldEntry[];
   calendar?: WorkspaceProjectCalendar;
+  /** Exact saved calendar bytes or the absence marker for an older project. */
+  calendar_version?: string;
   timeline_events?: WorkspaceTimelineEvent[];
 }
 

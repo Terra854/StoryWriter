@@ -249,6 +249,13 @@ export function AiOperationReview({
   const choices = [...(preview?.included ?? []), ...(preview?.omitted ?? [])].filter((item) => {
     const source = item.source;
     if (!source) return false;
+    // Keep conflicting pins and exclusions removable. An excluded parent note would
+    // otherwise silently keep its confirmed facts unavailable in this mode.
+    if (scope.confirmed_only && source.kind !== 'world_fact') {
+      return [scope.pinned_sources, scope.excluded_sources].some((list) =>
+        list.some((key) => sourceIdentity(key) === sourceIdentity(source)),
+      );
+    }
     const isWorld = review.targetStoryId === 'world-entry';
     return !(
       source.document_id === review.targetId &&
@@ -558,7 +565,7 @@ export function AiOperationReview({
                   <input
                     type="checkbox"
                     checked={!!scope.strict_scene}
-                    disabled={!!draft}
+                    disabled={!!draft || !!scope.confirmed_only}
                     onChange={(event) =>
                       session.refresh(id, {
                         ...scope,
@@ -569,11 +576,62 @@ export function AiOperationReview({
                   />
                   Strict scene filtering
                 </label>
-                <p>
-                  {scope.strict_scene
-                    ? 'Supporting notes and unsaved prose are withheld. Supporting passages need a verified date by the cutoff and the chosen viewpoint.'
-                    : 'Supporting chapters and notes can include undated or future events.'}
-                </p>
+                {review.targetStoryId !== 'world-entry' && !review.askSelection && (
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={!!scope.confirmed_only}
+                      disabled={!!draft}
+                      onChange={(event) =>
+                        session.refresh(id, {
+                          ...scope,
+                          strict_scene: true,
+                          confirmed_only: event.target.checked,
+                        })
+                      }
+                    />
+                    Confirmed viewpoint knowledge only
+                  </label>
+                )}
+                {scope.confirmed_only && (
+                  <>
+                    <p>
+                      Only eligible facts this viewpoint learned by the cutoff can support the
+                      current text. Notes, other chapters, timeline events and chat history stay
+                      out. Fact pins include only confirmed facts. Remove conflicting pins, writing
+                      guides or reused output before sending.
+                    </p>
+                    {scope.writing_guides && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={!!draft}
+                        onClick={() => session.refresh(id, { ...scope, writing_guides: undefined })}
+                      >
+                        Remove writing guides for this request
+                      </button>
+                    )}
+                    <p>
+                      Review your current text and instructions for spoilers. This filter cannot
+                      remove details you supply or guarantee what the model will infer.
+                    </p>
+                    {(scope.mode === 'active' || scope.mode === 'story') && (
+                      <p>
+                        Choose selected documents or the entire project to allow supporting facts.
+                      </p>
+                    )}
+                    {draft?.mode === 'research' && (
+                      <p role="alert">Applying research mode turns off confirmed knowledge only.</p>
+                    )}
+                  </>
+                )}
+                {!scope.confirmed_only && (
+                  <p>
+                    {scope.strict_scene
+                      ? 'Supporting notes and unsaved prose are withheld. Supporting passages need a verified date by the cutoff and the chosen viewpoint.'
+                      : 'Supporting chapters and notes can include undated or future events.'}
+                  </p>
+                )}
                 {preview.active_text != null && (
                   <details>
                     <summary>Review full current document</summary>
@@ -600,31 +658,33 @@ export function AiOperationReview({
                 )}
               </div>
             )}
-            {scope.temporal.mode === 'scene' && review.targetStoryId !== 'world-entry' && (
-              <div className="scene-policy-notice">
-                <p>
-                  Scene dates and recorded knowledge filter structured facts. Prose and notes can
-                  reveal later events or details the viewpoint character has yet to learn.
-                </p>
-                {scope.mode !== 'active' && !factsOnly && sceneFacts.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    disabled={!!draft}
-                    onClick={() =>
-                      session.refresh(id, {
-                        ...scope,
-                        mode: 'selected',
-                        document_ids: [],
-                        source_keys: sceneFacts,
-                      })
-                    }
-                  >
-                    Keep current chapter and included facts only
-                  </button>
-                )}
-              </div>
-            )}
+            {scope.temporal.mode === 'scene' &&
+              !scope.confirmed_only &&
+              review.targetStoryId !== 'world-entry' && (
+                <div className="scene-policy-notice">
+                  <p>
+                    Scene dates and recorded knowledge filter structured facts. Prose and notes can
+                    reveal later events or details the viewpoint character has yet to learn.
+                  </p>
+                  {scope.mode !== 'active' && !factsOnly && sceneFacts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={!!draft}
+                      onClick={() =>
+                        session.refresh(id, {
+                          ...scope,
+                          mode: 'selected',
+                          document_ids: [],
+                          source_keys: sceneFacts,
+                        })
+                      }
+                    >
+                      Keep current chapter and included facts only
+                    </button>
+                  )}
+                </div>
+              )}
             {scope.mode !== 'active' && choices.length > 0 && (
               <fieldset className="story-memory-sources" disabled={!!draft}>
                 <legend>Additional sources</legend>
@@ -643,6 +703,13 @@ export function AiOperationReview({
                         <span>{label}</span>
                         {(['source_keys', 'pinned_sources', 'excluded_sources'] as const).map(
                           (list) => {
+                            if (
+                              scope.confirmed_only &&
+                              source.kind !== 'world_fact' &&
+                              (list === 'source_keys' ||
+                                !scope[list].some((key) => sourceIdentity(key) === identity))
+                            )
+                              return null;
                             if (list === 'source_keys' && scope.mode !== 'selected') return null;
                             const action =
                               list === 'source_keys'
@@ -685,7 +752,7 @@ export function AiOperationReview({
                   : undefined
               }
             />
-            {!review.askSelection && (
+            {!review.askSelection && !scope.confirmed_only && (
               <p>
                 Available sources can be requested later. Excluding a note also excludes its facts.
                 Include required pins or unpin them before sending.

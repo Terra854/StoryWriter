@@ -35,6 +35,7 @@ fn excerpt(text: &str, attachment: &AskSelectionAttachment) -> Result<SelectionP
     let needs_choice = bounds.is_none();
     let bounds = bounds.unwrap_or(start..end);
     Ok(SelectionPreview {
+        raw_range: bounds.clone(),
         selected: selected.into(),
         before_bytes: start - bounds.start,
         after_bytes: bounds.end - end,
@@ -100,6 +101,7 @@ pub(super) fn freeze(
     }
     if !matches!(scope.mode.as_str(), "" | "active")
         || scope.excluded_sources.contains(&source)
+        || scope.confirmed_only
         || scope.writing_guides.is_some()
     {
         return Err("invalid_selection_scope".into());

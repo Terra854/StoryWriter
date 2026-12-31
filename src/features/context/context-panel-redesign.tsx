@@ -20,6 +20,8 @@ interface DerivedContextPanelViewProps {
   model: DerivedContextPanelModel;
   actions?: DerivedContextPanelActions;
   children?: ReactNode;
+  /** Saved usage is fetched on demand and kept outside the synchronous context model. */
+  worldUsage?: ReactNode;
 }
 
 /**
@@ -29,6 +31,7 @@ export function DerivedContextPanelView({
   model,
   actions = {},
   children,
+  worldUsage,
 }: DerivedContextPanelViewProps) {
   return (
     <aside className="context derived-context-panel" aria-label="Context panel">
@@ -41,9 +44,16 @@ export function DerivedContextPanelView({
       <div className="ctx-body project-context-panel derived-context-body">
         <ContextHero item={model.hero} actions={actions} />
         {children}
-        {model.sections.map((section) => (
-          <ContextSection key={section.id} section={section} actions={actions} />
-        ))}
+        {model.sections.map((section) =>
+          section.id === 'story-usage' && model.mode === 'world_entry' && worldUsage ? (
+            <section key={section.id} className="ctx-section">
+              <h4>{section.title}</h4>
+              {worldUsage}
+            </section>
+          ) : (
+            <ContextSection key={section.id} section={section} actions={actions} />
+          ),
+        )}
       </div>
     </aside>
   );

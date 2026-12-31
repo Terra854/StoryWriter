@@ -1,7 +1,17 @@
 /** Local world knowledge review. A proposal and an author decision are separate guarded writes. */
 import { useEffect, useMemo, useRef, useState, type ComponentRef, type FormEvent } from 'react';
 import { orderedYear, readFactTiming } from './chronology';
+import { useDraftSession, usePrivateDraft } from '../workspace/private-drafts';
+import {
+  dateInputs,
+  describeFactEdit,
+  factDraftIdentity,
+  type FactEdit,
+  type ProposalInputs,
+} from './fact-drafts';
 import { FactDateFields, FactTimingEditor } from './fact-timing';
+import { useFactSupport } from './fact-authority';
+import { FactDecision } from './fact-decision';
 import type { EvidenceAnchor, ScenePolicy } from '../search/story-memory.types';
 import { readWorldEntry, reviewWorldFact } from './edit-world-entries.api';
 import type { WorldEntryDetails } from './edit-world-entries.types';
@@ -10,6 +20,7 @@ import { entryLabels, readConnections } from './fact-connections.store';
 
 /** The shell owns editor dirty state and source navigation, while this panel owns the loaded review. */
 interface WorldFactReviewProps {
+  owner?: import('./edit-world-entries.api').WorldOwner;
   projectPath: string;
   entryId: string;
   dirty: boolean;
@@ -29,6 +40,7 @@ export function WorldFactReview(props: WorldFactReviewProps) {
 
 /** Read current metadata on demand. A stale response cannot replace a newer decision or dirty editor. */
 function FactSession({
+  owner,
   projectPath,
   entryId,
   dirty,
@@ -41,21 +53,34 @@ function FactSession({
   scene,
 }: WorldFactReviewProps) {
   const [details, setDetails] = useState<WorldEntryDetails | null>(null);
+  const supportFor = useFactSupport(projectPath, details, loadedDocuments);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const [attach, setAttach] = useState(false);
-  const [selection, setSelection] = useState<{
-    id: string;
-    version: string;
-    kind: 'context' | 'timing';
-  } | null>(null);
+  const session = useDraftSession();
+  const identity = factDraftIdentity(projectPath, owner, entryId);
+  const [proposal, setProposal, clearProposal] = usePrivateDraft<ProposalInputs>(
+    'proposal:' + identity,
+    'World fact proposal',
+  );
+  const [selection, setSelection, clearEdit] = usePrivateDraft<FactEdit>(
+    'fact-edit:' + identity,
+    'World fact timing or connections',
+  );
+  const citation = proposal?.attached ?? sourceAnchor;
+  const proposalForm = useRef<ComponentRef<'form'>>(null);
+  useEffect(() => {
+    // Keep the same DOM while typing, including during a concurrent save acknowledgement.
+    if (!proposal) proposalForm.current?.reset();
+  }, [proposal]);
   const editing = selection && selection.version === details?.disk_version ? selection.id : null;
   const [dateError, setDateError] = useState('');
   const [assessed, setAssessed] = useState('');
   const target = useRef<HTMLElement | null>(null);
   const sequence = useRef({ version: 0 });
+  const projectId = owner?.project_id;
+  const resolvedRoot = owner?.resolved_root;
   const mode = scene?.mode;
   const cutoff = scene?.cutoff;
   const cutoffOrder = scene?.cutoff_order;
@@ -75,7 +100,17 @@ function FactSession({
     }
     return repeated;
   }, [details]);
-  const form = useRef<ComponentRef<'form'>>(null);
+  /** Keep raw strings for incomplete inputs. A checked attachment captures the reviewed source. */
+  function capture(form: ComponentRef<'form'>) {
+    const data = new window.FormData(form);
+    setProposal({
+      predicate: String(data.get('predicate') ?? ''),
+      value: String(data.get('value') ?? ''),
+      source: String(data.get('source') ?? ''),
+      attached: data.has('attach') ? (citation ?? null) : null,
+      ...dateInputs(data),
+    });
+  }
 
   useEffect(() => {
     const token = sequence.current;
@@ -91,10 +126,12 @@ function FactSession({
             viewpoint_id: viewpoint,
           }
         : undefined,
+      projectId ? { project_id: projectId, resolved_root: resolvedRoot } : undefined,
     )
       .then((record) => {
         if (current !== token.version) return;
-        if (record.entry.id !== entryId) throw new Error('The selected world entry changed.');
+        if (record.entry.id !== entryId || (projectId && record.entry.project_id !== projectId))
+          throw new Error('The selected world entry changed.');
         setDetails(record);
         setAssessed(policy);
         setError('');
@@ -109,7 +146,19 @@ function FactSession({
     return () => {
       token.version++;
     };
-  }, [projectPath, entryId, diskVersion, refresh, mode, cutoff, cutoffOrder, viewpoint, policy]);
+  }, [
+    projectPath,
+    projectId,
+    resolvedRoot,
+    entryId,
+    diskVersion,
+    refresh,
+    mode,
+    cutoff,
+    cutoffOrder,
+    viewpoint,
+    policy,
+  ]);
 
   const anchor =
     focusAnchor?.source.kind === 'world_fact' && focusAnchor.source.document_id === entryId
@@ -132,7 +181,13 @@ function FactSession({
   );
   const stale = Boolean(diskVersion && details && diskVersion !== details.disk_version);
   const disabled =
-    busy || dirty || stale || !details?.disk_version || Boolean(error) || policy !== assessed;
+    busy ||
+    dirty ||
+    stale ||
+    !!(selection && !editing) ||
+    !details?.disk_version ||
+    Boolean(error) ||
+    policy !== assessed;
   const mutate = async (decision: Parameters<typeof reviewWorldFact>[3]) => {
     if (disabled || !details?.disk_version) return;
     if (editing && (decision.action !== selection?.kind || decision.fact_id !== editing)) return;
@@ -141,6 +196,7 @@ function FactSession({
     setBusy(true);
     setError('');
     setNotice('');
+    const finish = session.beginWrite();
     try {
       const saved = await reviewWorldFact(
         projectPath,
@@ -148,18 +204,18 @@ function FactSession({
         details.disk_version,
         decision,
         loadedDocuments,
+        owner,
       );
-      if (saved.entry.id !== entryId) throw new Error('The world entry changed. Refresh facts.');
+      if (saved.entry.id !== entryId || (projectId && saved.entry.project_id !== projectId))
+        throw new Error('The world entry changed. Refresh facts.');
+      // Only the exact submitted draft is acknowledged, even across an unmount and return.
+      if (decision.action === 'propose') clearProposal();
+      if (decision.action === 'context' || decision.action === 'timing') clearEdit();
       // The shell checks owner and submitted version. It still needs a committed acknowledgement
       // after a tab switch or scene refresh, while late panel updates must remain suppressed.
       onSaved(saved);
       if (current !== token.version) return;
       setDetails(saved);
-      setSelection(null);
-      if (decision.action === 'propose') {
-        form.current?.reset();
-        setAttach(false);
-      }
       setNotice(
         decision.action === 'context'
           ? 'Fact connections saved.'
@@ -169,7 +225,9 @@ function FactSession({
               ? 'Proposed for review.'
               : decision.action === 'accept'
                 ? 'Fact accepted.'
-                : 'Fact rejected.',
+                : decision.action === 'withdraw'
+                  ? 'Fact withdrawn. The record remains in revision history.'
+                  : 'Fact rejected.',
       );
       // A save responds with author research. Wait for a fresh scene assessment before
       // displaying knowledge or eligibility at the selected year and viewpoint.
@@ -180,6 +238,7 @@ function FactSession({
     } catch (err: unknown) {
       if (current === token.version) setError(String(err));
     } finally {
+      finish();
       if (current === token.version) setBusy(false);
     }
   };
@@ -199,7 +258,7 @@ function FactSession({
       value: text('value'),
       source: text('source'),
       ...timing,
-      provenance: attach ? sourceAnchor : null,
+      provenance: proposal?.attached ?? null,
     });
   };
   return (
@@ -230,13 +289,23 @@ function FactSession({
         className="rev-act"
         disabled={busy || (!!editing && !error)}
         onClick={() => {
-          setSelection(null);
           setBusy(true);
           setRefresh((r) => r + 1);
         }}
       >
         Refresh facts
       </button>
+      {selection && details && !editing && (
+        <div role="alert">
+          <p>The saved entry changed. Copy these unsaved details before starting a new review.</p>
+          <p>
+            {selection.id} · {describeFactEdit(selection)}
+          </p>
+          <button type="button" className="rev-act" onClick={clearEdit}>
+            Discard previous fact edit
+          </button>
+        </div>
+      )}
       <p role="status">{busy ? 'Updating facts…' : notice}</p>
       {!details && !error && <p>Loading facts…</p>}
       {details && (
@@ -256,6 +325,7 @@ function FactSession({
               ['accepted', 'canon'].includes(fact.status ?? '');
             const authority = assessment?.classification ?? fact.status ?? 'invalid';
             const provenance = fact.provenance;
+            const support = canEdit && provenance ? supportFor(provenance) : null;
             const selected = verified && matching === fact;
             return (
               <article
@@ -277,7 +347,7 @@ function FactSession({
                   )}
                 </strong>
                 <div>
-                  {authority.replace(/_/g, ' ')} ·{' '}
+                  {authority === 'deprecated' ? 'Withdrawn' : authority.replace(/_/g, ' ')} ·{' '}
                   {orderedYear(fact.valid_from, fact.valid_from_order)} to{' '}
                   {orderedYear(fact.valid_to, fact.valid_to_order, 'unknown')}
                 </div>
@@ -310,7 +380,9 @@ function FactSession({
                 {connections &&
                   (canEdit && editing === fact.id && selection?.kind === 'timing' ? (
                     <FactTimingEditor
-                      key={details.disk_version}
+                      inputs={selection.dates}
+                      onEdit={(dates) => setSelection({ ...selection, dates })}
+                      key={'edit:' + details.disk_version}
                       fact={fact}
                       busy={busy}
                       disabled={disabled}
@@ -319,9 +391,11 @@ function FactSession({
                         void mutate({ action: 'timing', fact_id: fact.id!, ...timing })
                       }
                     />
-                  ) : canEdit && editing === fact.id ? (
+                  ) : canEdit && editing === fact.id && selection?.kind === 'context' ? (
                     <FactConnectionEditor
-                      key={details.disk_version}
+                      inputs={selection.connections}
+                      setDraft={(connections) => setSelection({ ...selection, connections })}
+                      key={'edit:' + details.disk_version}
                       projectPath={projectPath}
                       details={details}
                       original={connections}
@@ -378,6 +452,12 @@ function FactSession({
                 {provenance && (
                   <>
                     <blockquote>{provenance.quote}</blockquote>
+                    {support && (
+                      <>
+                        <div>Saved citation · {support.saved}</div>
+                        {support.draft && <div>Open draft · {support.draft}</div>}
+                      </>
+                    )}
                     <button
                       type="button"
                       className="rev-act"
@@ -387,53 +467,64 @@ function FactSession({
                     </button>
                   </>
                 )}
-                {authority === 'proposed' && fact.id && (
-                  <div>
-                    {(['accept', 'reject'] as const).map((action) => (
-                      <button
-                        key={action}
-                        className="rev-act"
-                        type="button"
-                        disabled={disabled || !!editing}
-                        aria-label={(action === 'accept' ? 'Accept ' : 'Reject ') + fact.predicate}
-                        onClick={() => void mutate({ action, fact_id: fact.id! })}
-                      >
-                        {action === 'accept' ? 'Accept' : 'Reject'}
-                      </button>
-                    ))}
-                  </div>
+                {(canEdit || authority === 'proposed') && fact.id && !ambiguous.has(fact.id) && (
+                  <FactDecision
+                    key={'decision-' + details.disk_version}
+                    fact={fact}
+                    facts={details.facts}
+                    disabled={disabled || !!editing}
+                    decide={(action) => void mutate({ action, fact_id: fact.id! })}
+                  />
                 )}
               </article>
             );
           })}
-          <form ref={form} aria-label="Propose a world fact" onSubmit={propose}>
+          <form
+            aria-label="Propose a world fact"
+            ref={proposalForm}
+            onChange={(event) => capture(event.currentTarget)}
+            onSubmit={propose}
+          >
             <label className="field">
               Fact predicate
-              <input name="predicate" required />
+              <input name="predicate" required defaultValue={proposal?.predicate ?? ''} />
             </label>
             <label className="field">
               Fact value
-              <input name="value" required />
+              <input name="value" required defaultValue={proposal?.value ?? ''} />
             </label>
             <label className="field">
               Named source
-              <input name="source" required defaultValue={sourceAnchor?.title ?? ''} />
+              <input
+                name="source"
+                required
+                defaultValue={proposal?.source ?? sourceAnchor?.title ?? ''}
+              />
             </label>
-            {sourceAnchor && (
+            {citation && (
               <label>
-                <input
-                  type="checkbox"
-                  checked={attach}
-                  onChange={(e) => setAttach(e.target.checked)}
-                />
-                Attach source quotation · {sourceAnchor.quote}
+                <input type="checkbox" name="attach" defaultChecked={!!proposal?.attached} />
+                Attach source quotation · {citation.quote}
               </label>
             )}
-            <FactDateFields />
+            <FactDateFields inputs={proposal ?? undefined} />
             {dateError && <p role="alert">{dateError}</p>}
             <button type="submit" className="rev-act" disabled={disabled || !!editing}>
               Propose fact
             </button>
+            {proposal && (
+              <button
+                className="rev-act"
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  clearProposal();
+                  setDateError('');
+                }}
+              >
+                Discard proposal draft
+              </button>
+            )}
           </form>
         </>
       )}

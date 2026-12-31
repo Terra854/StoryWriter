@@ -3,6 +3,7 @@
  * payload changes visible and keeps React components free of command names.
  */
 import { invokeCommand } from '../../shared/api/tauriClient';
+import type { WorldLibraryGuard } from './library-guard';
 import type { ProjectWorkspace } from '../workspace/projectWorkspace.types';
 
 /**
@@ -16,8 +17,10 @@ interface DeleteWorldEntryResponse {
 export async function deleteWorldEntry(
   projectPath: string,
   entryId: string,
+  guard: WorldLibraryGuard,
 ): Promise<ProjectWorkspace> {
   const response = await invokeCommand<DeleteWorldEntryResponse>('delete_world_entry', {
+    guard,
     request: {
       project_path: projectPath,
       entry_id: entryId,

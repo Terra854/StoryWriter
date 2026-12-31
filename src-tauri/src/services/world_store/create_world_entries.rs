@@ -14,7 +14,9 @@ use crate::services::project_store::json_store::{read_json, read_metadata_folder
 use crate::services::project_store::manifest_repository::read_manifest;
 use crate::services::project_store::project_lifecycle;
 
-use super::create_world_categories::{read_world_categories, slugify, unique_id};
+use super::create_world_categories::{category_snapshot, slugify, unique_id, validate_catalog};
+use super::library_guard;
+use crate::models::document_store_edit_manuscript_text::SaveGuard;
 
 /// Implements the create world entry operation for Create world entries.
 pub fn create_world_entry(request: CreateWorldEntryRequest) -> Result<WorldEntryResponse, String> {
@@ -26,21 +28,41 @@ pub(crate) fn create_world_entry_with_content(
     request: CreateWorldEntryRequest,
     notes: &str,
 ) -> Result<WorldEntryResponse, String> {
+    create_world_entry_guarded(request, notes, None)
+}
+
+/// The selected category must still belong to the exact catalog shown at creation.
+pub(crate) fn create_world_entry_guarded(
+    request: CreateWorldEntryRequest,
+    notes: &str,
+    guard: Option<&SaveGuard>,
+) -> Result<WorldEntryResponse, String> {
     let mut request = request;
     let root = Path::new(&request.project_path);
-    let mut tx = crate::services::project_store::atomic_write::SaveTransaction::begin(root)?;
+    let mut tx = library_guard::begin(root, guard)?;
     let manifest = read_manifest(root)?;
-    let categories = read_world_categories(root)?;
+    let (categories, raw) = category_snapshot(root)?;
+    library_guard::check(guard, raw.as_deref())?;
+    validate_catalog(&categories, &manifest.id)?;
     if !categories.iter().any(|category| category.id == request.category_id) {
         return Err("Choose an existing world category before creating an entry.".to_string());
     }
 
-    let reserved = read_world_entries(root)?.into_iter().map(|entry| entry.id).collect();
+    let reserved =
+        verified_entries(root, &manifest.id)?.into_iter().map(|entry| entry.id).collect();
+    let mut workspace = project_lifecycle::read_workspace(root)?;
     request.summary = request.summary.trim().to_owned();
     let entry = stage_entry(&mut tx, root, &manifest.id, &request, notes, &reserved)?;
+    // A category can also change through an external editor while projecting the workspace.
+    if category_snapshot(root)?.1 != raw {
+        return Err("World categories changed. Reopen the project and review them again.".into());
+    }
     tx.commit()?;
-
-    Ok(WorldEntryResponse { entry, workspace: project_lifecycle::read_workspace(root)? })
+    workspace.world_entries.push(entry.clone());
+    workspace
+        .world_entries
+        .sort_by_cached_key(|entry| (slugify(&entry.category_id), slugify(&entry.name)));
+    Ok(WorldEntryResponse { entry, workspace })
 }
 
 /// Share all identity, sidecar and retirement checks with the journaled intake path.
@@ -88,6 +110,40 @@ pub(crate) fn stage_entry(
     tx.stage(&entries_root.join(format!("{id}.facts.jsonl")), None, String::new())?;
     tx.stage(&entries_root.join(format!("{id}.json")), None, pretty(&entry)?)?;
     Ok(entry)
+}
+
+/// A damaged or redirected descriptor is not evidence that its category is unreferenced.
+/// Keep the ordinary, tolerant display projection separate from this structural preflight.
+pub(super) fn verified_entries(root: &Path, project: &str) -> Result<Vec<WorldEntry>, String> {
+    let folder = root.join("world/entries");
+    let invalid = "Cannot verify every world entry. Repair invalid entry metadata before editing the library.";
+    if root.join("world").is_symlink() || folder.is_symlink() {
+        return Err(invalid.into());
+    }
+    if !folder.try_exists().map_err(|_| invalid)? {
+        return Ok(Vec::new());
+    }
+    if folder.canonicalize().map_err(|_| invalid)?
+        != root.canonicalize().map_err(|_| invalid)?.join("world/entries")
+    {
+        return Err(invalid.into());
+    }
+    read_metadata_folder(&folder, &|| Ok(()), |path| {
+        if path.is_symlink() || !path.is_file() {
+            return Err(invalid.into());
+        }
+        let entry: WorldEntry = read_json(path).map_err(|_| invalid)?;
+        let id = &entry.id;
+        if id.trim().is_empty()
+            || id.contains(['/', '\\', ':'])
+            || entry.project_id != project
+            || path.file_stem().and_then(|s| s.to_str()) != Some(id.as_str())
+            || Path::new(&entry.notes_path) != Path::new(&format!("world/entries/{id}.md"))
+        {
+            return Err(invalid.into());
+        }
+        Ok(Some(entry))
+    })
 }
 
 /// Implements the read world entries operation for Create world entries.

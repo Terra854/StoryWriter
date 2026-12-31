@@ -49,8 +49,14 @@ pub struct ProjectWorkspace {
     pub stories: Vec<Story>,
     pub documents: Vec<ManuscriptDocument>,
     pub world_categories: Vec<WorldCategory>,
+    /// Exact category file the author reviewed, including omitted or unknown fields.
+    #[serde(default)]
+    pub world_categories_version: String,
     pub world_entries: Vec<WorldEntry>,
     pub calendar: ProjectCalendar,
+    /// A projected default for a missing calendar has its own absent-file version.
+    #[serde(default)]
+    pub calendar_version: String,
     pub timeline_events: Vec<TimelineEvent>,
 }
 

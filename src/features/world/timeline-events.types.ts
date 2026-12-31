@@ -3,6 +3,7 @@
  * project files, or shared UI state used by the world code.
  */
 import type { ProjectWorkspace, WorkspaceTimelineEvent } from '../workspace/projectWorkspace.types';
+import type { EvidenceAnchor } from '../search/story-memory.types';
 
 /**
  * Names the Timeline Event Record contract so related code can share one typed shape.
@@ -44,4 +45,23 @@ export interface TimelineRemovalImpact {
   references: string[];
   blockers: string[];
   impact_version: string;
+}
+
+/** Calendar labels are already adapted to the shell. Source navigation rechecks saved evidence. */
+export interface TimelineModeProps {
+  workspace?: ProjectWorkspace | null;
+  viewYear: number;
+  setViewYear: (year: number) => void;
+  calendar?: { eraName: string; yearPrefix: string; yearSuffix: string; presentYear: number };
+  stories?: ProjectWorkspace['stories'];
+  events?: TimelineEventRecord[];
+  focusAnchor?: EvidenceAnchor | null;
+  onOpenCitation?: ((anchor: EvidenceAnchor) => Promise<boolean | undefined>) | null;
+  onCreateEvent?: ((draft: TimelineEventDraft) => Promise<unknown>) | null;
+  onUpdateEvent?:
+    | ((event: TimelineEventRecord, original: TimelineEventRecord) => Promise<unknown>)
+    | null;
+  onDeleteEvent?: ((event: TimelineEventRecord, version: string) => Promise<unknown>) | null;
+  onPreviewEventRemoval?: ((event: TimelineEventRecord) => Promise<TimelineRemovalImpact>) | null;
+  onRefreshEvents?: (() => Promise<unknown>) | null;
 }

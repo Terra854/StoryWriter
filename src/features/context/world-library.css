@@ -1,0 +1,68 @@
+/* Local metadata discovery and bounded saved-usage results in the existing workspace panels. */
+.world-discovery,
+.world-usage {
+  padding: 6px 8px;
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  color: var(--text-md);
+  font-size: calc(11.5px * var(--ui-scale, 1));
+}
+.world-discovery input,
+.world-paging button,
+.world-usage-hit {
+  min-width: 0;
+  max-width: 100%;
+  border-radius: 4px;
+  background: var(--chrome-1);
+  border: 1px solid var(--border);
+  color: var(--text-hi);
+  font: inherit;
+  padding: 5px 7px;
+}
+.world-discovery input::placeholder {
+  color: var(--text-lo);
+}
+.world-discovery [role='status']:empty {
+  display: none;
+}
+.world-discovery [role='status'],
+.world-paging {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: space-between;
+  align-items: center;
+}
+.world-paging {
+  padding: 4px;
+  font-size: calc(11px * var(--ui-scale, 1));
+}
+.world-paging button:not(:disabled),
+.world-usage-hit:not(:disabled) {
+  cursor: pointer;
+}
+.world-paging button:disabled {
+  color: var(--text-lo);
+}
+.world-usage-hit {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.world-usage p {
+  margin: 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.world-usage-hit mark {
+  background: var(--accent-soft);
+  color: var(--text-hi);
+  font-weight: 600;
+}
+.world-match {
+  color: var(--text-lo);
+  margin-inline-start: 5px;
+  font-size: 0.94em;
+}

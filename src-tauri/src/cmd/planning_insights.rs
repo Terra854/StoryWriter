@@ -58,7 +58,7 @@ fn bounded(path: &Path, left: &mut usize, cap: usize) -> Result<String, ()> {
 }
 
 /// Only real world entries with the expected notes path can own a relationship.
-fn owner(dir: &Path, project: &str, id: &str, left: &mut usize) -> Result<String, ()> {
+pub(super) fn owner(dir: &Path, project: &str, id: &str, left: &mut usize) -> Result<String, ()> {
     if id.trim().is_empty()
         || id.len() > 256
         || id.contains(['/', '\\', ':'])
@@ -80,7 +80,7 @@ fn owner(dir: &Path, project: &str, id: &str, left: &mut usize) -> Result<String
 }
 
 /// Refuse a partial owner. A late, unread conflicting claim could change the first row's authority.
-fn read_facts(
+pub(super) fn read_facts(
     dir: &Path,
     id: &str,
     left: &mut usize,

@@ -77,15 +77,28 @@ export function saveWorldNotes(
   });
 }
 
-/**
- * Performs the read World Entry operation used by the Edit world entries workflow.
- */
+/** Desktop reads and reviews require the original project identity, even for identical copies. */
+export interface WorldOwner {
+  project_id: string;
+  resolved_root?: string;
+}
+
+/** The native command rejects missing identities. Standalone component tests can omit a host. */
+function ownership(owner?: WorldOwner) {
+  return owner
+    ? { guard: { expected_project_id: owner.project_id, expected_root: owner.resolved_root } }
+    : {};
+}
+
+/** Read the reviewed entry and its workspace under the same native lock. */
 export function readWorldEntry(
   projectPath: string,
   entryId: string,
   temporal?: import('../search/story-memory.types').ScenePolicy,
+  owner?: WorldOwner,
 ): Promise<WorldEntryDetails> {
   return invokeCommand<WorldEntryDetails>('read_world_entry', {
+    ...ownership(owner),
     ...(temporal ? { temporal } : {}),
     request: {
       project_path: projectPath,
@@ -100,7 +113,7 @@ export function reviewWorldFact(
   entryId: string,
   version: string,
   decision:
-    | { action: 'accept' | 'reject'; fact_id: string }
+    | { action: 'accept' | 'reject' | 'withdraw'; fact_id: string }
     | ({ action: 'timing'; fact_id: string } & import('./chronology').FactTiming)
     | {
         action: 'context';
@@ -120,8 +133,10 @@ export function reviewWorldFact(
         provenance?: import('../search/story-memory.types').EvidenceAnchor | null;
       },
   loadedDocuments?: import('../search/project-search.types').SearchLoadedDocument[],
+  owner?: WorldOwner,
 ): Promise<WorldEntryDetails> {
   return invokeCommand<WorldEntryDetails>('review_world_fact', {
+    ...ownership(owner),
     ...(loadedDocuments?.length
       ? {
           loadedDocuments: loadedDocuments.map((d) => ({

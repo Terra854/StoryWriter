@@ -6,6 +6,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 
 import { StoryWriterWorkspace } from '../../src/app/StoryWriterUI';
+import * as client from '../../src/shared/api/tauriClient';
 import { renderApp } from './renderApp';
 
 vi.mock('../../src/shared/components/ManuscriptEditor', () => ({
@@ -203,6 +204,63 @@ it('edits an active world entry tab through the main manuscript editor controls'
   expect(onSaveDocument).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('Save entry')).not.toBeInTheDocument();
   expect(screen.queryByLabelText('Category')).not.toBeInTheDocument();
+});
+
+/** Both entry points share the original tab version and acknowledge only the reviewed identity. */
+it('reviews entry details from the context panel and Story menu without opening a second tab', async () => {
+  const owner = { ...workspace, resolved_root: '/resolved/project' };
+  const entry = owner.world_entries[0];
+  const tab = { ...openDocumentTabs[0], dirty: false, diskVersion: 'original' };
+  const saved = vi.fn();
+  const read = client.invokeCommand;
+  const record = {
+    entry: { ...entry, aliases: ['Harbour'] },
+    workspace: owner,
+    disk_version: 'next',
+    notes: tab.content,
+    facts: [],
+  };
+  const spy = vi.spyOn(client, 'invokeCommand').mockImplementation(async (command, args) => {
+    if (command === 'read_world_tab')
+      return { entry, disk_version: 'original', notes: tab.content };
+    if (command === 'save_world_metadata') return { state: 'saved', record };
+    return read(command, args);
+  });
+  try {
+    renderApp(
+      <StoryWriterWorkspace
+        project={{ id: owner.project_id, name: owner.project_name, path: owner.root_path }}
+        workspace={owner}
+        activeDocument={{
+          story_id: 'world-entry',
+          document_id: entry.id,
+          title: entry.name,
+          content: tab.content,
+          word_count: 5,
+          scene_count: 1,
+          last_saved_at: null,
+        }}
+        documentTitle={entry.name}
+        documentContent={tab.content}
+        openDocumentTabs={[tab]}
+        activeDocumentTabId={tab.id}
+        onWorldMemorySaved={saved}
+      />,
+    );
+    fireEvent.click(await screen.findByText('Edit entry details'));
+    expect(await screen.findByLabelText('Entry name')).toHaveValue('Home');
+    fireEvent.click(screen.getByLabelText('Close entry details'));
+    fireEvent.click(screen.getByText('Story'));
+    expect(screen.queryByText('Ask AI to propose entry edits…')).toBeNull();
+    fireEvent.click(screen.getByText('Edit world entry details…'));
+    fireEvent.click(await screen.findByText('Add alias'));
+    fireEvent.change(screen.getByLabelText('Alias 1'), { target: { value: 'Harbour' } });
+    fireEvent.click(screen.getByText('Save details'));
+    await waitFor(() => expect(saved).toHaveBeenCalledWith(record, 'original'));
+    expect(screen.queryByLabelText('Entry name')).toBeNull();
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 /**

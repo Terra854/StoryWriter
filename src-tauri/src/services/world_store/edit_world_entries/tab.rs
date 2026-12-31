@@ -58,7 +58,7 @@ fn verify_citations(
     let anchors: Vec<_> = current
         .facts
         .iter()
-        .filter(|fact| !matches!(fact.status.as_str(), "rejected" | "superseded"))
+        .filter(|fact| !matches!(fact.status.as_str(), "rejected" | "superseded" | "deprecated"))
         .filter_map(|fact| fact.provenance.clone())
         .collect();
     if anchors.is_empty() {

@@ -1,10 +1,17 @@
 /** Review a fact's validity interval without changing the statement, links or provenance. */
 import { useState } from 'react';
+import { dateInputs, type DateInputs } from './fact-drafts';
 import type { WorldEntryFactDraft } from './edit-world-entries.types';
 import { earlier, orderedYear, readFactTiming, type FactTiming } from './chronology';
 
 /** Use the same optional boundaries on new proposals and existing accepted facts. */
-export function FactDateFields({ fact }: { fact?: WorldEntryFactDraft }) {
+export function FactDateFields({
+  fact,
+  inputs,
+}: {
+  fact?: WorldEntryFactDraft;
+  inputs?: DateInputs;
+}) {
   return (
     <>
       <label className="field">
@@ -15,7 +22,7 @@ export function FactDateFields({ fact }: { fact?: WorldEntryFactDraft }) {
           step="1"
           min="-2147483648"
           max="2147483647"
-          defaultValue={fact?.valid_from ?? ''}
+          defaultValue={inputs?.from ?? fact?.valid_from ?? ''}
         />
       </label>
       <label className="field">
@@ -26,7 +33,7 @@ export function FactDateFields({ fact }: { fact?: WorldEntryFactDraft }) {
           step="1"
           min="0"
           max="2147483647"
-          defaultValue={fact?.valid_from_order ?? ''}
+          defaultValue={inputs?.fromOrder ?? fact?.valid_from_order ?? ''}
           placeholder="Unknown"
         />
       </label>
@@ -38,7 +45,7 @@ export function FactDateFields({ fact }: { fact?: WorldEntryFactDraft }) {
           step="1"
           min="-2147483648"
           max="2147483647"
-          defaultValue={fact?.valid_to ?? ''}
+          defaultValue={inputs?.to ?? fact?.valid_to ?? ''}
         />
       </label>
       <label className="field">
@@ -49,7 +56,7 @@ export function FactDateFields({ fact }: { fact?: WorldEntryFactDraft }) {
           step="1"
           min="0"
           max="2147483647"
-          defaultValue={fact?.valid_to_order ?? ''}
+          defaultValue={inputs?.toOrder ?? fact?.valid_to_order ?? ''}
           placeholder="Unknown"
         />
       </label>
@@ -62,12 +69,16 @@ export function FactDateFields({ fact }: { fact?: WorldEntryFactDraft }) {
 
 /** Retain the typed draft on Back and submit the exact four fields reviewed by the author. */
 export function FactTimingEditor({
+  inputs,
+  onEdit,
   fact,
   disabled,
   busy,
   onSave,
   onCancel,
 }: {
+  inputs?: DateInputs;
+  onEdit: (dates: DateInputs) => void;
   fact: WorldEntryFactDraft;
   disabled: boolean;
   busy: boolean;
@@ -80,6 +91,7 @@ export function FactTimingEditor({
     <form
       className="fact-connections"
       aria-label="Edit fact timing"
+      onChange={(event) => onEdit(dateInputs(new window.FormData(event.currentTarget)))}
       onSubmit={(e) => {
         e.preventDefault();
         if (disabled) return;
@@ -107,7 +119,7 @@ export function FactTimingEditor({
       }}
     >
       <div hidden={!!review} onChange={() => setError('')}>
-        <FactDateFields fact={fact} />
+        <FactDateFields fact={fact} inputs={inputs} />
       </div>
       {error && <p role="alert">{error}</p>}
       {review && (

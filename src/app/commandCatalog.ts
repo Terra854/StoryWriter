@@ -202,12 +202,7 @@ export const commandCatalog: AppCommand[] = [
   },
   {
     id: 'world.entry.edit',
-    title: 'Edit Selected World Entry',
-    availability: 'available',
-  },
-  {
-    id: 'world.entry.proposeEdit',
-    title: 'Ask AI To Propose World Entry Edits',
+    title: 'Edit World Entry Details',
     availability: 'available',
   },
   {

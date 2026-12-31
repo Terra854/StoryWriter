@@ -18,7 +18,7 @@ use crate::models::project_workspace::{
 };
 use crate::models::story::Story;
 use crate::services::revisions::revision_history::{manuscript_target, stage_revision};
-use crate::services::world_store::create_world_categories::read_world_categories;
+use crate::services::world_store::create_world_categories::category_snapshot;
 use crate::services::world_store::create_world_entries::read_world_entries;
 
 use super::json_store::{read_json, write_json};
@@ -150,7 +150,7 @@ pub(crate) fn read_workspace_with_check(
         }
     }
     let stories_done = timing.map(|t| t.elapsed());
-    let world_categories = read_world_categories(root)?;
+    let (world_categories, category_bytes) = category_snapshot(root)?;
     let world_entries =
         crate::services::world_store::create_world_entries::read_entries_with_check(root, check)?;
     let world_done = timing.map(|t| t.elapsed());
@@ -173,7 +173,8 @@ pub(crate) fn read_workspace_with_check(
             }
         }
     }
-    let calendar = crate::services::world_store::calendar_configuration::read_calendar(root)?;
+    let (calendar, calendar_bytes) =
+        crate::services::world_store::calendar_configuration::calendar_snapshot(root)?;
     let timeline_events =
         crate::services::world_store::timeline_events::read_timeline_events(root)?;
     // Session state is a convenience. Keep structural operations strict, but allow a safe
@@ -217,8 +218,10 @@ pub(crate) fn read_workspace_with_check(
         stories,
         documents,
         world_categories,
+        world_categories_version: disk_version(&[category_bytes.as_deref()]),
         world_entries,
         calendar,
+        calendar_version: disk_version(&[calendar_bytes.as_deref()]),
         timeline_events,
     })
 }

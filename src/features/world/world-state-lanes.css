@@ -1,0 +1,51 @@
+/* Keep long source names and quotations readable in the narrow timeline sidebar. */
+.world-lanes {
+  font-size: 12px;
+  color: var(--text-md);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.world-lanes strong {
+  color: var(--text-hi);
+}
+.world-lanes .field {
+  display: block;
+  min-width: 0;
+}
+.world-lanes p {
+  margin: 6px 0 9px;
+}
+.world-lanes details {
+  margin-top: 10px;
+}
+.world-lanes summary {
+  cursor: pointer;
+}
+.world-lanes .lane-selection {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.world-lanes .btn-ghost {
+  white-space: normal;
+  height: auto;
+  text-align: left;
+}
+.world-lanes article {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.world-lanes .lane-fact {
+  border-left: 2px solid var(--accent);
+  margin: 8px 0;
+  padding-left: 8px;
+}
+.world-lanes .lane-fact span,
+.world-lanes .lane-warning {
+  color: var(--accent);
+}
+.world-lanes .lane-fact small {
+  display: block;
+}

@@ -2,11 +2,14 @@
 // documents remain editable project files while derived views are rebuilt from them.
 use std::path::{Path, PathBuf};
 
+use super::library_guard;
+use crate::models::document_store_edit_manuscript_text::SaveGuard;
 use crate::models::timeline::ProjectCalendar;
 use crate::models::world_store_calendar_configuration::{
     CalendarConfigurationRequest, CalendarConfigurationResponse, UpdateCalendarConfigurationRequest,
 };
-use crate::services::project_store::json_store::{read_json, write_json};
+use crate::services::document_store::structural::pretty;
+use crate::services::project_store::atomic_write::disk_version;
 use crate::services::project_store::project_lifecycle::read_workspace;
 
 /// Implements the get calendar configuration operation for Calendar configuration.
@@ -14,9 +17,9 @@ pub fn get_calendar_configuration(
     request: CalendarConfigurationRequest,
 ) -> Result<CalendarConfigurationResponse, String> {
     let root = Path::new(&request.project_path);
-    let calendar = read_calendar(root)?;
-    let display_label = format_year_label(calendar.present_year, &calendar);
     let workspace = read_workspace(root)?;
+    let calendar = workspace.calendar.clone();
+    let display_label = format_year_label(calendar.present_year, &calendar);
     Ok(CalendarConfigurationResponse { calendar, display_label, workspace })
 }
 
@@ -24,26 +27,52 @@ pub fn get_calendar_configuration(
 pub fn update_calendar_configuration(
     request: UpdateCalendarConfigurationRequest,
 ) -> Result<CalendarConfigurationResponse, String> {
+    update_calendar_configuration_guarded(request, None)
+}
+
+/// Publish the reviewed calendar and retain any project-specific extension fields.
+pub(crate) fn update_calendar_configuration_guarded(
+    request: UpdateCalendarConfigurationRequest,
+    guard: Option<&SaveGuard>,
+) -> Result<CalendarConfigurationResponse, String> {
     let root = Path::new(&request.project_path);
+    let mut tx = library_guard::begin(root, guard)?;
+    let (_, raw) = calendar_snapshot(root)?;
+    library_guard::check(guard, raw.as_deref())?;
+    let mut workspace = read_workspace(root)?;
     let calendar = normalize_calendar(request.calendar);
-    write_json(calendar_path(root), &calendar)?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw.as_deref().unwrap_or("{}")).map_err(|e| e.to_string())?;
+    let fields = serde_json::to_value(&calendar).map_err(|e| e.to_string())?;
+    value
+        .as_object_mut()
+        .ok_or("Invalid calendar.")?
+        .extend(fields.as_object().ok_or("Invalid calendar fields.")?.clone());
+    let bytes = pretty(&value)?;
+    workspace.calendar_version = disk_version(&[Some(&bytes)]);
+    workspace.calendar = calendar.clone();
+    tx.stage(&calendar_path(root), raw, bytes)?;
+    tx.commit()?;
     let display_label = format_year_label(calendar.present_year, &calendar);
-    let workspace = read_workspace(root)?;
     Ok(CalendarConfigurationResponse { calendar, display_label, workspace })
 }
 
 /// Implements the read calendar operation for Calendar configuration.
 pub fn read_calendar(root: impl AsRef<Path>) -> Result<ProjectCalendar, String> {
-    let root = root.as_ref();
-    let path = calendar_path(root);
-    if !path.exists() {
-        let calendar = ProjectCalendar::default();
-        write_json(&path, &calendar)?;
-        return Ok(calendar);
-    }
+    Ok(calendar_snapshot(root.as_ref())?.0)
+}
 
-    let calendar: ProjectCalendar = read_json(&path)?;
-    Ok(normalize_calendar(calendar))
+/// Missing configuration is an in-memory default with a distinct absent-file version.
+pub(crate) fn calendar_snapshot(root: &Path) -> Result<(ProjectCalendar, Option<String>), String> {
+    let raw = library_guard::read(root, "calendar.json")?;
+    let calendar = match raw.as_deref() {
+        None => ProjectCalendar::default(),
+        Some(bytes) if bytes.trim_start().starts_with('{') => {
+            serde_json::from_str(bytes).map_err(|e| e.to_string())?
+        }
+        _ => return Err("Invalid calendar. Repair calendar.json before editing.".into()),
+    };
+    Ok((normalize_calendar(calendar), raw))
 }
 
 /// Implements the normalize calendar operation for Calendar configuration.

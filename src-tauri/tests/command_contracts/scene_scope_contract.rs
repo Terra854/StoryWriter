@@ -296,6 +296,89 @@ pub(super) async fn check() {
         .any(|row| row["reason"].as_str().unwrap().contains("2038")));
     assert!(v["evidence"].to_string().contains("NOTE_SECRET"));
     ordered_excerpt(root, &second, &entry.id, &chat, &key).await;
+
+    // A requirement on the fact group cannot promote an unrestricted sibling or a
+    // fact learned too late. Confirm the final model wire as well as the local preview.
+    let fact_key = json!({"kind":"world_fact","project_id":p,"document_id":entry.id});
+    let mut confirmed = json!({"mode":"project","strict_scene":true,"temporal":policy,
+        "allow_full_target":true,"confirmed_only":true,"pinned_sources":[fact_key]});
+    let (blocked, ticket) = preview("chat", &chat, &confirmed);
+    assert!(blocked["blockers"].to_string().contains("Unpin unavailable"));
+    assert!(authorize("scene", "chat", chat.clone(), Some(ticket)).is_err());
+    let known = json!({"entry_id":entry.id,"id":"arrival","predicate":"compass arrival",
+        "value":"LEARNED_MARK","source":"author","status":"accepted","valid_from":1,"confidence":1.0,
+        "story_context":{"known_by":[{"entry_id":entry.id,"learned_year":5}]}});
+    let file = root.join("world/entries").join(format!("{}.facts.jsonl", entry.id));
+    fs::write(&file, format!("{claim}\n{restricted}\n{known}\n")).unwrap();
+    let (view, ticket) = preview("chat", &chat, &confirmed);
+    assert_eq!(view["blockers"], json!([]));
+    assert_eq!(view["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(view["evidence"][0]["anchor"]["title"], "World fact");
+    let (wire, metadata) =
+        capture(authorize("scene", "chat", chat.clone(), Some(ticket)).unwrap(), None).await;
+    assert_eq!(metadata["confirmed_only"], true);
+    assert!(wire[0].contains("Confirmed viewpoint knowledge only"));
+    assert!(wire[0].contains("LEARNED_MARK"));
+    for hidden in ["Sailor", "compass: open", "NOTE_SECRET", "MID_MARK", "Harbor"] {
+        assert!(!wire[0].contains(hidden), "Unexpected disclosure of {hidden}");
+    }
+    confirmed["pinned_sources"] = json!([key]);
+    assert!(preview("chat", &chat, &confirmed).0["blockers"].to_string().contains("Unpin"));
+    confirmed["pinned_sources"] = json!([]);
+    let (_, stale) = preview("chat", &chat, &confirmed);
+    fs::write(&file, format!("{claim}\n{restricted}\n")).unwrap();
+    assert!(authorize("scene", "chat", chat.clone(), Some(stale)).is_err());
+    confirmed["temporal"]["viewpoint_id"] = Value::Null;
+    assert!(preview("chat", &chat, &confirmed).0["blockers"]
+        .to_string()
+        .contains("Choose an existing viewpoint"));
+    approved_mentions(root, &category.id, &edit).await;
+}
+
+/// Two identically named owners require a verified link. An earlier unapproved
+/// mention must not supply a hint, even when its body and title are otherwise allowed.
+async fn approved_mentions(root: &Path, category: &str, edit: &Value) {
+    use storytelling_ai_canvas_lib::services::context::inline_entity_links::bind_entity_link;
+    let make =
+        |name: &str, note: &str| {
+            let entry = create_world_entry(serde_json::from_value(json!({
+            "project_path":root,"category_id":category,"name":name,"status":"canon","summary":""
+        })).unwrap()).unwrap().entry;
+            fs::write(root.join(&entry.notes_path), note).unwrap();
+            entry.id
+        };
+    make("Beforeland", "OUTSIDE_HINT");
+    let twin = make("Twin", "INSIDE_HINT");
+    make("Twin", "WRONG_HINT");
+    let body = "🌊 Beforeland.\r\n\r\n***\r\n\r\n🌊 Quiet. Twin.";
+    let saved = save_document(root, "story-main", "chapter-1", body).unwrap();
+    let offset = |word: &str| body[..body.find(word).unwrap()].encode_utf16().count();
+    let pos = offset("Twin");
+    bind_entity_link(
+        serde_json::from_value(json!({
+            "expected_disk_version":saved.disk_version,
+            "project_path":root,"story_id":"story-main","document_id":"chapter-1",
+            "range_start":pos,"range_end":pos+4,"text":"Twin","entry_id":twin
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut input = edit.clone();
+    input["loaded_document"]["content"] = json!(body);
+    let start = offset("Quiet");
+    input["selection"] = json!({"start":start,"end":start+5,"text":"Quiet"});
+    let mut scope = json!({"mode":"project","selection_context":"selection"});
+    let limited = preview("rewrite", &input, &scope).0;
+    assert!(!limited["evidence"].to_string().contains("_HINT"));
+    scope["selection_context"] = json!("scene");
+    let (v, ticket) = preview("rewrite", &input, &scope);
+    let evidence = v["evidence"].to_string();
+    assert!(evidence.contains("INSIDE_HINT"), "{evidence}");
+    assert!(!evidence.contains("OUTSIDE_HINT") && !evidence.contains("WRONG_HINT"));
+    let (wire, _) =
+        capture(authorize("scene", "rewrite", input, Some(ticket)).unwrap(), None).await;
+    assert!(wire[0].contains("INSIDE_HINT"));
+    assert!(!wire[0].contains("OUTSIDE_HINT") && !wire[0].contains("WRONG_HINT"));
 }
 
 /// Only the middle scene is permitted. A flashback appears after a future scene,

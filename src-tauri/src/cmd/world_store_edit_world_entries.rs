@@ -8,6 +8,17 @@ use crate::models::world_store_edit_world_entries::{
 };
 use crate::services::world_store::edit_world_entries::tab;
 
+/// Read competing identities and publish the reviewed metadata off the UI thread.
+#[tauri::command]
+pub async fn save_world_metadata(
+    request: crate::services::world_store::edit_world_entries::metadata::Request,
+) -> Result<crate::services::world_store::edit_world_entries::metadata::Outcome, String> {
+    super::project::project_io(move || {
+        crate::services::world_store::edit_world_entries::metadata::save(request)
+    })
+    .await
+}
+
 /// Read only a single tab. An explicit review also validates its cited sources.
 #[tauri::command]
 pub fn read_world_tab(
@@ -40,17 +51,13 @@ pub fn read_world_entry(
 pub fn read_world_entry_checked(
     request: ReadWorldEntryRequest,
     temporal: Option<crate::models::story_memory::ScenePolicy>,
+    guard: SaveGuard,
 ) -> Result<WorldEntryDetailsResponse, String> {
-    let path = request.project_path.clone();
-    let mut details = read_world_entry(request)?;
-    if temporal.is_some() {
-        details.assessments = crate::services::world_store::fact_policy::classify_project_facts(
-            std::path::Path::new(&path),
-            &details.facts,
-            temporal.as_ref(),
-        );
-    }
-    Ok(details)
+    crate::services::world_store::edit_world_entries::read_world_entry_bound(
+        request,
+        Some(tab::owner(&guard)?),
+        temporal.as_ref(),
+    )
 }
 
 /// Handles the update world entry Tauri command by validating inputs and delegating to backend
@@ -92,6 +99,7 @@ pub fn reject_world_entry_edit_proposal(
 #[tauri::command]
 pub fn review_world_fact(
     request: serde_json::Value,
+    guard: SaveGuard,
     loaded_documents: Option<Vec<crate::models::search_result::SearchLoadedDocument>>,
 ) -> Result<WorldEntryDetailsResponse, String> {
     if request["action"] == "timing"
@@ -102,9 +110,10 @@ pub fn review_world_fact(
         return Err("Review both timing boundaries before saving.".into());
     }
     let request = serde_json::from_value(request).map_err(|_| "Invalid fact review request.")?;
-    crate::services::world_store::edit_world_entries::review_world_fact_with_drafts(
+    crate::services::world_store::edit_world_entries::review_world_fact_bound(
         request,
         loaded_documents.as_deref().unwrap_or(&[]),
+        Some(tab::owner(&guard)?),
     )
 }
 

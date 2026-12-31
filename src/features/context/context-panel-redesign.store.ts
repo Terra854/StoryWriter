@@ -221,7 +221,6 @@ function buildWorldEntryContextModel(
   const entry = input.entry!;
   const category =
     input.category ?? categories.find((item) => item.id === entry.category_id) ?? null;
-  const relatedManuscripts = worldEntryUsageItems(input.workspace, entry);
   const relatedEntries = relatedEntryItems(entry, worldEntries, categories);
   const contextCandidateItems = contextCandidatePanelItems(
     input.automaticContextCandidates ?? [],
@@ -250,9 +249,8 @@ function buildWorldEntryContextModel(
       section('related-entries', 'Related Entries', relatedEntries, {
         empty: 'No related entries inferred yet.',
       }),
-      section('story-usage', 'Scene And Story Usage', relatedManuscripts, {
-        meta: relatedManuscripts.length ? `${relatedManuscripts.length}` : undefined,
-        empty: 'No manuscript usage found for this entry.',
+      section('story-usage', 'Scene And Story Usage', [], {
+        empty: 'Open a saved world entry to check manuscript usage.',
       }),
       section(
         'timeline',
@@ -390,31 +388,6 @@ function relatedEntryItems(
     .filter((candidate) => candidate.id !== entry.id && mentions.has(candidate.id))
     .slice(0, 6)
     .map((candidate) => entryPanelItem(candidate, categories));
-}
-
-/**
- * Performs the world Entry Usage Items operation used by the Context panel redesign workflow.
- */
-function worldEntryUsageItems(
-  workspace: ProjectWorkspace | null | undefined,
-  entry: WorkspaceWorldEntry,
-): DerivedContextPanelItem[] {
-  const documents = workspace?.documents ?? [];
-  return documents
-    .filter((document) =>
-      (document.entity_links || []).some(
-        (link) => link.status === 'verified' && link.entry_id === entry.id,
-      ),
-    )
-    .slice(0, 8)
-    .map((document) => ({
-      id: `${document.story_id}:${document.id}`,
-      title: document.title,
-      subtitle: `${document.kind || 'document'} · ${document.status || 'draft'}`,
-      detail: `${document.word_count || 0} words`,
-      icon: 'doc',
-      documentKey: `${document.story_id}:${document.id}`,
-    }));
 }
 
 /**

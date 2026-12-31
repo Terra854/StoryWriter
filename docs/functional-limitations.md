@@ -47,3 +47,10 @@ This is a guide to the boundaries that remain after the reliability improvements
 - Position restoration is local and limited to 128 saved versions. Wide panel preferences cover 12 projects and sidebar destinations cover 24. Layout keys can contain local project paths. Restricted storage can prevent remembering preferences. Previous search input stays in the current workspace session only.
 - Original-match repair is limited to a unique unassigned passage in the original chapter with verified evidence. It will not choose among duplicate passages or overwrite an existing identity. The author must review uncertain changes independently.
 - Chapter Find is a literal search without replacement. Performance varies with scene density and display scheduling. [Timing checks](editor-scheduling.md) still show occasional long frame gaps. The accessibility guide describes available controls and is not a certification.
+
+## Worldbuilding research
+
+- [Usage checks](author-workflows.md#worldbuilding) inspect eight saved chapters per page and show up to eight examples per chapter. Chapters over 1.1 million UTF-16 units or 2,000 links can be skipped. Library limits are 25,000 labels and two million label units. Open drafts are outside the scan. Unassigned entries still need an existing category for repair.
+- World-state lanes show up to 24 eligible excerpts for each of four selected entries. The scan allows 256 facts per entry, 2,048 facts and 128 owners including dependencies, within 8 MiB. A withheld count gives no information about the missing text. Inspect the saved entry in author research to review its sources.
+- A claim can remain approved after a citation changes. Confirmed knowledge checks author records, not the truth of a statement. The active request and manuscript can contain spoilers. A model can also infer information. A fact-group pin covers every eligible claim in that group.
+- Reviewing or retiring a claim does not automatically repair references from other entries. Review dependent claims after changes. See the [worldbuilding audit](advanced-worldbuilding-audit.md) for remaining limitations.

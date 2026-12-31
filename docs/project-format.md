@@ -43,6 +43,8 @@ Each entry uses:
 
 Optional claims live in `world/entries/<entry-id>.facts.jsonl`. Each record identifies its owning entry, predicate, value, source, authority, confidence and optional validity years. A proposed claim may also have a versioned source quotation. An accepted claim can have a limited validity period. Competing values with overlapping dates for the same predicate require review.
 
+Withdrawing an approved fact sets its existing status to `deprecated`. It stays in the same file with its identity, source, timing, connections and other fields. Do not remove the row to resolve a dispute. A changed source quotation does not update the fact. Category and calendar version checks use file contents at review time. Reading a project without a calendar provides in-memory defaults until an explicit save.
+
 Optional within-year positions use integers from 0 through 2,147,483,647. Scene plans and timeline events use `time_order`, fact boundaries use `valid_from_order` and `valid_to_order`, and character knowledge uses `learned_order`. Each position requires its corresponding year or scene event. Missing positions mean unknown. Whole-year requests retain the earlier behavior. These optional fields require no migration from format 1.0.0.
 
 An accepted fact may include an optional `story_context` object. This is an additive field in format `1.0.0`. Each list can contain up to 64 items.

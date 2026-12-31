@@ -181,9 +181,9 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
   {
     id: 'world.entry.edit',
     group: 'World',
-    title: 'Edit Selected World Entry',
+    title: 'Edit World Entry Details',
     action: 'editWorldEntry',
-    keywords: 'lore details notes facts',
+    keywords: 'lore name rename aliases category summary status draft proposed canon',
   },
   {
     id: 'world.entry.peek',
@@ -205,13 +205,6 @@ const commandSeeds: Array<Omit<CommandPaletteItem, 'enabled' | 'disabledReason'>
     title: 'Delete Selected World Entry',
     action: 'deleteWorldEntry',
     keywords: 'remove lore destructive',
-  },
-  {
-    id: 'world.entry.proposeEdit',
-    group: 'World',
-    title: 'Ask AI To Propose World Entry Edits',
-    action: 'proposeWorldEntryEdit',
-    keywords: 'lore ai proposal review',
   },
   {
     id: 'context.pinSelected',

@@ -15,6 +15,8 @@ const workspace = {
   project_id: 'project-1',
   project_name: 'World Project',
   root_path: '/tmp/world-project',
+  resolved_root: '/physical/world-project',
+  world_categories_version: 'catalog-before',
   active_story_id: 'story-main',
   active_document_id: 'chapter-1',
   stories: [
@@ -91,69 +93,101 @@ it('creates world entries from a real project category', async () => {
   fireEvent.click(screen.getByRole('button', { name: /create entry/i }));
 
   await waitFor(() => {
-    expect(onCreateWorldEntry).toHaveBeenCalledWith({
-      categoryId: 'cat_character',
-      name: 'Lyra',
-      status: 'draft',
-      summary: 'Bell listener.',
-    });
+    expect(onCreateWorldEntry).toHaveBeenCalledWith(
+      {
+        categoryId: 'cat_character',
+        name: 'Lyra',
+        status: 'draft',
+        summary: 'Bell listener.',
+      },
+      {
+        expected_project_id: 'project-1',
+        expected_root: '/physical/world-project',
+        expected_disk_version: 'catalog-before',
+      },
+    );
   });
 });
 
 /**
  * Covers the behavior where the app confirms before deleting a world entry from the sidebar.
  */
-it.each([true, false])('protects the current world notes before deleting (dirty = %s)', (dirty) => {
-  const onDeleteWorldEntry = vi.fn();
-  const workspaceWithEntry = {
-    ...workspace,
-    world_entries: [
-      {
-        id: 'entry_lyra',
-        project_id: 'project-1',
-        category_id: 'cat_character',
-        name: 'Lyra',
-        aliases: [],
-        status: 'draft',
-        summary: '',
-        notes_path: 'world/entries/entry_lyra.md',
-        pinned: false,
-      },
-    ],
-  };
+it.each([
+  { dirty: true, title: 'Lyra' },
+  { dirty: false, title: 'Renamed elsewhere' },
+  { dirty: false, title: 'Lyra' },
+])(
+  'checks notes and current identity before deleting (dirty = $dirty, title = $title)',
+  async ({ dirty, title }) => {
+    const onDeleteWorldEntry = vi.fn();
+    const guard = {
+      expected_project_id: 'project-1',
+      expected_root: '/physical/world-project',
+      expected_disk_version: 'three-files',
+    };
+    const preview = vi.fn().mockResolvedValue({ title, guard, factCount: 3 });
+    const workspaceWithEntry = {
+      ...workspace,
+      world_entries: [
+        {
+          id: 'entry_lyra',
+          project_id: 'project-1',
+          category_id: 'cat_character',
+          name: 'Lyra',
+          aliases: [],
+          status: 'draft',
+          summary: '',
+          notes_path: 'world/entries/entry_lyra.md',
+          pinned: false,
+        },
+      ],
+    };
 
-  renderApp(
-    <StoryWriterWorkspace
-      project={{ id: 'project-1', name: 'World Project', path: '/tmp/world-project' }}
-      workspace={workspaceWithEntry}
-      activeDocument={{
-        story_id: 'world-entry',
-        document_id: 'entry_lyra',
-        title: 'Lyra',
-        content: '',
-        word_count: 0,
-        scene_count: 0,
-        last_saved_at: null,
-      }}
-      documentContent=""
-      documentDirty={dirty}
-      onDeleteWorldEntry={onDeleteWorldEntry}
-    />,
-  );
+    renderApp(
+      <StoryWriterWorkspace
+        project={{ id: 'project-1', name: 'World Project', path: '/tmp/world-project' }}
+        workspace={workspaceWithEntry}
+        activeDocument={{
+          story_id: 'world-entry',
+          document_id: 'entry_lyra',
+          title: 'Lyra',
+          content: '',
+          word_count: 0,
+          scene_count: 0,
+          last_saved_at: null,
+        }}
+        documentContent=""
+        documentDirty={dirty}
+        onPreviewWorldEntryDelete={preview}
+        onDeleteWorldEntry={onDeleteWorldEntry}
+      />,
+    );
 
-  fireEvent.click(screen.getByLabelText('Delete Lyra'));
+    fireEvent.click(screen.getByLabelText('Delete Lyra'));
 
-  if (dirty) {
-    expect(screen.getByText(/Save your changes or close the edited tabs/)).toBeInTheDocument();
-    expect(screen.queryByRole('dialog', { name: 'Delete world entry?' })).not.toBeInTheDocument();
+    if (dirty) {
+      expect(preview).not.toHaveBeenCalled();
+      expect(screen.getByText(/Save your changes or close the edited tabs/)).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: 'Delete world entry?' })).not.toBeInTheDocument();
+      expect(onDeleteWorldEntry).not.toHaveBeenCalled();
+      return;
+    }
+
+    if (title !== 'Lyra') {
+      expect(await screen.findByText(/Refresh the world library/)).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: 'Delete world entry?' })).not.toBeInTheDocument();
+      expect(onDeleteWorldEntry).not.toHaveBeenCalled();
+      return;
+    }
+
+    const dialog = await screen.findByRole('dialog', { name: 'Delete world entry?' });
+    expect(preview).toHaveBeenCalledWith('entry_lyra');
+    expect(dialog).toHaveTextContent('3 saved facts');
+    expect(dialog).toHaveTextContent(
+      'Delete "Lyra"? Recover the saved copy from Story → Restore deleted work.',
+    );
     expect(onDeleteWorldEntry).not.toHaveBeenCalled();
-    return;
-  }
-
-  expect(screen.getByRole('dialog', { name: 'Delete world entry?' })).toHaveTextContent(
-    'Delete "Lyra"? Recover the saved copy from Story → Restore deleted work.',
-  );
-  expect(onDeleteWorldEntry).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole('button', { name: 'Delete entry' }));
-  expect(onDeleteWorldEntry).toHaveBeenCalledWith('entry_lyra');
-});
+    fireEvent.click(screen.getByRole('button', { name: 'Delete entry' }));
+    expect(onDeleteWorldEntry).toHaveBeenCalledWith('entry_lyra', guard);
+  },
+);

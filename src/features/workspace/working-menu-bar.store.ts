@@ -29,9 +29,6 @@ const unsupportedReasons = new Map<string, string>([
   ['shrinkSelection', 'Selection shrinking is not implemented yet.'],
   ['moveLineUp', 'Line movement is not implemented yet.'],
   ['moveLineDown', 'Line movement is not implemented yet.'],
-  ['promoteCanon', 'Canon promotion is not implemented for prose world entries yet.'],
-  ['demoteDraft', 'Canon demotion is not implemented for prose world entries yet.'],
-  ['markProposed', 'Proposed state changes are not implemented for prose world entries yet.'],
   ['extractEntities', 'Entity extraction requires the AI workflow.'],
   ['sceneSummary', 'Scene summaries require the AI workflow.'],
   ['minimize', 'Native window commands are not wired in this phase.'],
@@ -190,16 +187,6 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if (
-    (key === 'editWorldEntry' || key === 'peekWorldEntry' || key === 'proposeWorldEntryEdit') &&
-    !context.projectOpen
-  ) {
-    return {
-      enabled: false,
-      disabledReason: 'Open a project before editing worldbuilding content.',
-    };
-  }
-
   if (key === 'deleteStory' && !context.projectOpen) {
     return {
       enabled: false,
@@ -215,10 +202,7 @@ export function getWorkingMenuCommandStatus(
   }
 
   if (
-    (key === 'editWorldEntry' ||
-      key === 'peekWorldEntry' ||
-      key === 'proposeWorldEntryEdit' ||
-      key === 'deleteWorldEntry') &&
+    (key === 'editWorldEntry' || key === 'peekWorldEntry' || key === 'deleteWorldEntry') &&
     !context.projectOpen
   ) {
     return {
@@ -228,10 +212,7 @@ export function getWorkingMenuCommandStatus(
   }
 
   if (
-    (key === 'editWorldEntry' ||
-      key === 'peekWorldEntry' ||
-      key === 'proposeWorldEntryEdit' ||
-      key === 'deleteWorldEntry') &&
+    (key === 'editWorldEntry' || key === 'peekWorldEntry' || key === 'deleteWorldEntry') &&
     !context.activeWorldEntry
   ) {
     return {

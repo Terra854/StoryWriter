@@ -120,6 +120,8 @@ function EntryPicker({
 
 /** The fact card owns the disk version. Remount this form whenever that version changes. */
 export function FactConnectionEditor({
+  inputs,
+  setDraft,
   projectPath,
   details,
   fact,
@@ -135,12 +137,14 @@ export function FactConnectionEditor({
   fact: WorldEntryFactDraft;
   entries: Map<string, string>;
   original: FactStoryContext;
+  inputs?: FactStoryContext;
+  setDraft: (draft: FactStoryContext) => void;
   disabled: boolean;
   busy: boolean;
   onSave: (change: ContextChange) => void;
   onCancel: () => void;
 }) {
-  const [draft, setDraft] = useState(original);
+  const draft = inputs ?? original;
   const [review, setReview] = useState<ContextChange | null>(null);
   const [error, setError] = useState('');
   const [external, setExternal] = useState<CauseSources>(new Map());
@@ -166,7 +170,7 @@ export function FactConnectionEditor({
         if (external.has(id)) continue;
         let result: CauseSource | string;
         try {
-          const response = await readWorldEntry(projectPath, id);
+          const response = await readWorldEntry(projectPath, id, undefined, details.workspace);
           if (
             response.entry.id !== id ||
             response.entry.project_id !== details.entry.project_id ||
@@ -188,7 +192,7 @@ export function FactConnectionEditor({
     return () => {
       active = false;
     };
-  }, [projectPath, details.entry.project_id, sourceIds, external]);
+  }, [projectPath, details.entry.project_id, details.workspace, sourceIds, external]);
 
   /** Empty lists are intentional removals. Only the second action submits the reviewed data. */
   function prepare() {

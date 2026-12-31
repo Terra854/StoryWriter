@@ -113,7 +113,7 @@ pub fn story_context(fact: &WorldFact) -> Result<StoryContext, String> {
 /// Keep only verified facts for graph traversal. Duplicate or disputed IDs cannot resolve.
 /// Cache entry checks only for this operation, never between author decisions.
 pub(super) struct FactGraph<'a> {
-    root: &'a Path,
+    root: Option<&'a Path>,
     project: Option<String>,
     entries: HashSet<String>,
     sources: HashMap<String, HashMap<String, WorldFact>>,
@@ -122,29 +122,43 @@ pub(super) struct FactGraph<'a> {
 impl<'a> FactGraph<'a> {
     /// Ordinary projects with no annotations never need a manifest or linked-source read.
     pub(super) fn new(root: &'a Path) -> Self {
-        Self { root, project: None, entries: HashSet::new(), sources: HashMap::new() }
+        Self { root: Some(root), project: None, entries: HashSet::new(), sources: HashMap::new() }
+    }
+
+    /// A bounded projection must never fall back to reading missing or over-budget owners.
+    /// Include every sibling before deciding which facts can prove a cause.
+    pub(super) fn from_snapshot(entries: HashSet<String>, facts: Vec<WorldFact>) -> Self {
+        let mut sources = HashMap::<String, HashMap<String, WorldFact>>::new();
+        let states = classify_facts(&facts, None);
+        for (fact, state) in facts.into_iter().zip(states) {
+            if state.eligible {
+                sources.entry(fact.entry_id.clone()).or_default().insert(fact.id.clone(), fact);
+            }
+        }
+        Self { root: None, project: None, entries, sources }
     }
 
     /// Verify identity and canonical file ownership. A deleted viewpoint or redirect cannot
     /// validate knowledge even if a caller still holds the old entry ID.
     fn entry(&mut self, id: &str) -> Result<(), String> {
-        if self.entries.contains(id) {
-            return Ok(());
-        }
         if !valid_id(id) {
             return Err(MISSING.into());
         }
+        if self.entries.contains(id) {
+            return Ok(());
+        }
+        let root = self.root.ok_or(MISSING)?;
         if self.entries.len() >= MAX_OWNERS {
             return Err(LIMIT.into());
         }
         if self.project.is_none() {
-            self.project = Some(read_manifest(self.root)?.id);
+            self.project = Some(read_manifest(root)?.id);
         }
-        let metadata = read_source_text(self.root, &format!("world/entries/{id}.json"))
-            .map_err(|_| MISSING)?;
+        let metadata =
+            read_source_text(root, &format!("world/entries/{id}.json")).map_err(|_| MISSING)?;
         let entry: WorldEntry = serde_json::from_str(&metadata).map_err(|_| MISSING)?;
         let notes = format!("world/entries/{id}.md");
-        let expected = self.root.canonicalize().map_err(|_| MISSING)?.join(&notes);
+        let expected = root.canonicalize().map_err(|_| MISSING)?.join(&notes);
         if entry.id != id
             || Some(&entry.project_id) != self.project.as_ref()
             || Path::new(&entry.notes_path) != Path::new(&notes)
@@ -161,7 +175,8 @@ impl<'a> FactGraph<'a> {
     fn cause(&mut self, key: &FactCause) -> Result<&WorldFact, String> {
         self.entry(&key.entry_id)?;
         if !self.sources.contains_key(&key.entry_id) {
-            let facts = read_world_facts(self.root, &key.entry_id).map_err(|_| BAD_CAUSE)?;
+            let facts = read_world_facts(self.root.ok_or(BAD_CAUSE)?, &key.entry_id)
+                .map_err(|_| BAD_CAUSE)?;
             if facts.len() > MAX_CHAIN {
                 return Err(LIMIT.into());
             }

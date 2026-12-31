@@ -306,9 +306,9 @@ fn collect(
                 }
                 add("title", title.clone(), 125);
                 add("status", entry.status.clone(), 50);
-                if draft.is_none() {
-                    add("summary", entry.summary.clone(), 95);
-                }
+                // A note overlay replaces only the title and prose. The saved metadata,
+                // including its summary, remains authoritative while a note is open.
+                add("summary", entry.summary.clone(), 95);
                 for (i, label) in entry.aliases.iter().enumerate() {
                     add(&format!("alias:{i}"), label.clone(), 115);
                 }

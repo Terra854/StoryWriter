@@ -583,17 +583,25 @@ fn world_and_timeline_evidence_obey_filters_and_typed_owners() {
     assert_eq!(allowed.results[0].anchor.source.kind, "world_fact");
     assert!(!serde_json::to_string(&allowed).unwrap().contains("Bay"));
     assert_eq!(strict("Goldrush").total, 1);
-    for term in ["HiddenNote", "secretSummary"] {
-        let mut search = query(&project.path, term);
+    // Empty drafts suppress old notes, but never saved metadata. An open note must
+    // behave just like a closed one for summary matches, even after editing the title.
+    for content in ["", "HiddenNote", "New private text"] {
+        let mut search = query(&project.path, "secretSummary");
         search.loaded_documents = vec![SearchLoadedDocument {
             story_id: "world-entry".into(),
             document_id: entry.id.clone(),
-            title: "Bay".into(),
-            content: "".into(),
+            title: "Bay (draft)".into(),
+            content: content.into(),
             target_type: Some("world_entry".into()),
         }];
-        assert_eq!(search_story_memory(search).unwrap().total, 0);
+        let page = search_story_memory(search.clone()).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.results[0].anchor.field, "summary");
+        assert_eq!(page.results[0].anchor.source.document_id, entry.id);
+        search.query = "HiddenNote".into();
+        assert_eq!(search_story_memory(search).unwrap().total, usize::from(content == "HiddenNote"));
     }
+    assert_eq!(strict("secretSummary").total, 0);
     // Explicit viewpoint restrictions must run before both literal and semantic matching.
     // A fact can be true for years before a character learns it.
     let mut restricted = fact.clone();

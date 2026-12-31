@@ -1,4 +1,5 @@
 //! Durable project-local deleted work, with owner validation before restoring bytes.
+use crate::models::document_store_edit_manuscript_text::SaveGuard;
 use crate::models::{project_manifest::ProjectManifest, project_workspace::ProjectWorkspace};
 use crate::services::project_store::{
     atomic_write::{read_optional, write_atomic, write_new_atomic, SaveTransaction},
@@ -6,6 +7,7 @@ use crate::services::project_store::{
     project_lifecycle::{now_rfc3339, read_workspace},
     workspace_state::{WorkspaceState, WorkspaceStateTab},
 };
+use crate::services::world_store::edit_world_entries::tab::{owner, review_locked};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -209,16 +211,48 @@ pub(crate) struct Deletion<'a> {
     _lock: SaveTransaction<'a>,
     manifest: String,
     session: Option<String>,
+    world_guard: Option<SaveGuard>,
 }
 
 impl<'a> Deletion<'a> {
     /// Take the same writer lock as manuscript saves before looking up any source.
     pub(crate) fn begin(root: &'a Path) -> Result<Self, String> {
-        let lock = SaveTransaction::begin(root)?;
+        Self::locked(root, SaveTransaction::begin(root)?, None)
+    }
+
+    /// Acquire the original owner's lock before inspecting a reviewed world entry.
+    pub(crate) fn begin_reviewed_world(root: &'a Path, guard: &SaveGuard) -> Result<Self, String> {
+        let (id, resolved) = owner(guard)?;
+        let lock = SaveTransaction::begin_review(root, id, resolved)?;
+        Self::locked(root, lock, Some(guard.clone()))
+    }
+
+    /// The session and manifest are read only after the appropriate lock is acquired.
+    fn locked(
+        root: &'a Path,
+        lock: SaveTransaction<'a>,
+        world_guard: Option<SaveGuard>,
+    ) -> Result<Self, String> {
         let manifest =
             read_optional(&local(root, MANIFEST)?)?.ok_or("Missing project manifest.")?;
         let session = read_optional(&local(root, SESSION)?)?;
-        Ok(Self { root, _lock: lock, manifest, session })
+        Ok(Self { root, _lock: lock, manifest, session, world_guard })
+    }
+
+    /// Recheck the three-file snapshot immediately before granting removal authority.
+    fn check_world(&self, target: &str) -> Result<(), String> {
+        use crate::services::project_store::atomic_write::{check_version, verify_project};
+        if let Some(guard) = &self.world_guard {
+            let (id, resolved) = owner(guard)?;
+            let expected = guard
+                .expected_disk_version
+                .as_deref()
+                .ok_or("Review the entry before deleting it.")?;
+            verify_project(self.root, id, resolved)?;
+            let snapshot = review_locked(self.root, id, target)?;
+            check_version(Some(expected), &snapshot.disk_version)?;
+        }
+        Ok(())
     }
 
     /// Return the exact manifest version the journal will protect.
@@ -248,6 +282,7 @@ impl<'a> Deletion<'a> {
         state: &WorkspaceState,
     ) -> Result<(), String> {
         let root = self.root;
+        self.check_world(target)?;
         let mut item = DeletedItem {
             id: Uuid::new_v4().to_string(),
             project_id: manifest.id.clone(),
@@ -300,6 +335,7 @@ impl<'a> Deletion<'a> {
         ledger.push(item.clone());
         changes.push(control(LEDGER, before, &ledger)?);
         let pending = Pending { restoring: false, item, changes };
+        self.check_world(target)?;
         start(root, &pending)?;
         #[cfg(test)]
         recovery_tests::boundary();

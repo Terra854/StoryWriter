@@ -43,16 +43,17 @@ export interface Source {
   reason: string;
 }
 
-/** A rendered phase counts the actual first messages. Other workflows still describe
- * the projected sources and may use section processing when the full target is too large. */
-interface PreviewBudget {
+/** First rendered call for the chosen route. Later calls and retries have separate budgets. */
+export interface PreviewBudget {
   input_tokens: number;
   output_tokens: number;
   margin: number;
   shortfall: number;
   estimated: boolean;
-  phase?: 'chat' | 'contract' | 'sections';
-  target?: { title: string; story_id: string; document_id: string };
+  phase?: 'chat' | 'contract' | 'sections' | 'continuity' | 'continuity_section'
+    | 'continue' | 'rewrite' | 'expand' | 'condense';
+  section_count?: number;
+  target?: { title: string; story_id: string; document_id: string } | null;
   minimum_output?: number;
   preferred_output?: number;
   instruction_tokens?: number;

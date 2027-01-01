@@ -33,8 +33,6 @@ pub mod app_shell_keyboard_shortcuts;
 pub mod app_shell_platform_neutral_title_bar;
 /// Groups app shell project title and breadcrumbs backend code under the Mod module.
 pub mod app_shell_project_title_and_breadcrumbs;
-/// Groups app shell working menu bar backend code under the Mod module.
-pub mod app_shell_working_menu_bar;
 /// Groups command backend code under the Mod module.
 pub mod command;
 /// Groups context backend code under the Mod module.

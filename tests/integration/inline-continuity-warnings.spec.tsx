@@ -212,10 +212,12 @@ it('selects a continuity finding and shows supporting world context', async () =
       anchors: [manuscript],
     }),
   });
-  await screen.findByText('Selected Warning');
+  await screen.findByRole('region', { name: 'Selected continuity warning' });
 
   const contextPanel = container.querySelector('.derived-context-panel') as HTMLElement;
-  expect(within(contextPanel).getByText('Selected Warning')).toBeInTheDocument();
+  const selected = within(contextPanel).getByRole('region', { name: 'Selected continuity warning' });
+  expect(within(selected).getByText('Continuity check')).toBeInTheDocument();
+  expect(within(selected).getByText('Model interpretation')).toBeInTheDocument();
   expect(
     within(contextPanel).getAllByText('Lyra leaves despite canon context.').length,
   ).toBeGreaterThan(0);

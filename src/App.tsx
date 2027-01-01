@@ -111,6 +111,7 @@ import {
   runContinuityAudit,
   updateContinuityIssueState,
 } from './features/continuity/continuity-audit.api';
+import { continuityReviewNote } from './features/continuity/continuity-proof';
 import type {
   ContinuityAuditInput,
   ContinuityAuditResponse,
@@ -532,10 +533,16 @@ function App() {
   const applyModelCapabilitiesResult = useCallback((result: ModelCapabilityDetectionResult) => {
     setModelProfiles(result.profiles);
     setActiveModelProfileId(result.active_profile_id ?? null);
+    // A completed connection failure carries the refreshed profile, just like a successful
+    // check. Apply both together so the composer cannot keep showing an earlier passing test.
+    const failure = result.capability_result.status === 'failed'
+      ? result.capability_result.warnings[0] || 'Connection test failed. Check the model profile.'
+      : null;
+    setModelProfileError(failure);
     setModelProfileTestResult({
       profile_id: result.capability_result.model_profile_id,
       status: result.capability_result.status,
-      message: `Capabilities recorded: structured ${result.capability_result.structured_output_reliability}; long-form ${result.capability_result.long_form_suitability}.`,
+      message: failure ?? `Capabilities recorded: structured ${result.capability_result.structured_output_reliability}; long-form ${result.capability_result.long_form_suitability}.`,
       tested_at: result.capability_result.tested_at,
       model_count: 0,
       warnings: result.capability_result.warnings,
@@ -2161,7 +2168,7 @@ function App() {
           project.path,
           documentId,
           issue,
-          issue.suggested_action ?? issue.message,
+          continuityReviewNote(issue),
           loadedDocuments,
         );
       }

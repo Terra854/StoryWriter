@@ -109,9 +109,9 @@ const workspace = {
 };
 
 /**
- * Covers the behavior where the app executes available menu actions and exposes reasons for unavailable actions.
+ * Revision history opens a review panel and never silently reverts the current text.
  */
-it('executes available menu actions and exposes reasons for unavailable actions', () => {
+it('saves a document and opens the current revision workflow from File', () => {
   const onSaveDocument = vi.fn();
 
   renderApp(
@@ -138,9 +138,10 @@ it('executes available menu actions and exposes reasons for unavailable actions'
   expect(onSaveDocument).toHaveBeenCalledTimes(1);
 
   fireEvent.click(screen.getByText('File'));
-  const revertChapter = screen.getByText('Revert chapter').closest('.mbar-item');
-  expect(revertChapter).toHaveAttribute('aria-disabled', 'true');
-  expect(revertChapter).toHaveAttribute('title', 'Document snapshots are not implemented yet.');
+  expect(screen.queryByText('Revert chapter')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('Revision history…'));
+  expect(screen.getByRole('button', { name: 'Revisions' })).toHaveClass('active');
+  expect(onSaveDocument).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('The Sun Shard Chronicles')).not.toBeInTheDocument();
 });
 

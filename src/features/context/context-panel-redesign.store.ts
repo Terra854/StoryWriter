@@ -3,6 +3,7 @@
  * loading, selection, and dirty-state decisions remain centralized.
  */
 import type { ContinuityIssue } from '../continuity/continuity-audit.types';
+import { continuityReviewNote } from '../continuity/continuity-proof';
 import type { AssistantActiveDocumentInput } from '../ai/assistant-chat.types';
 import type {
   ProjectWorkspace,
@@ -435,9 +436,10 @@ function continuityIssueItems(
         .join(', ');
       return {
         id: issue.id,
-        title: issue.message,
-        subtitle: related ? `Related: ${related}` : issue.severity,
-        detail: issue.suggested_action || undefined,
+        title: continuityReviewNote(issue),
+        subtitle: related ? `Related: ${related}` : `Audit rating · ${issue.severity}`,
+        // A compact card cannot capture the choice of account required by the audit.
+        detail: 'Check the passages in Continuity.',
         icon: 'shield',
         issueId: issue.id,
         severity: issue.severity,

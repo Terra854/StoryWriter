@@ -138,6 +138,9 @@ function PrivateFormProbe() {
 
 vi.mock('./app/StoryWriterUI', () => ({
   StoryWriterWorkspace: (props: {
+    modelProfiles: Array<{ id: string; compatibility_status: string }>;
+    modelProfileError: string | null;
+    onTestModelProfile: (id: string) => Promise<void>;
     documentContent: string;
     dirtyDocumentCount: number;
     onDocumentTitleChange: (title: string) => void;
@@ -165,6 +168,12 @@ vi.mock('./app/StoryWriterUI', () => ({
   }) => (
     <section>
       <h1>Workspace</h1>
+      {props.modelProfiles.map((profile) => (
+        <button key={profile.id} type="button" onClick={() => void props.onTestModelProfile(profile.id)}>
+          Check {profile.id} · {profile.compatibility_status}
+        </button>
+      ))}
+      {props.modelProfileError && <p>{props.modelProfileError}</p>}
       <PrivateFormProbe />
       {props.recoveryStatus}
       <button
@@ -432,6 +441,28 @@ beforeEach(() => {
   mocks.askAssistantChat.mockResolvedValue({});
   mocks.recoverEditorDraft.mockResolvedValue(null);
   mocks.confirmRecovery.mockResolvedValue(false);
+});
+
+/** Settings returns the updated list with a completed failure. Both views must lose the old pass. */
+it('replaces passed profile evidence when the Settings connection check fails', async () => {
+  const profile = { id: 'local', compatibility_status: 'passed' };
+  mocks.listModelProfiles.mockResolvedValue({ profiles: [profile], active_profile_id: profile.id });
+  mocks.detectModelCapabilities.mockResolvedValueOnce({
+    active_profile_id: profile.id,
+    profiles: [{ ...profile, compatibility_status: 'failed' }],
+    capability_result: {
+      model_profile_id: profile.id,
+      status: 'failed',
+      tested_at: '2027-01-01T00:00:00Z',
+      warnings: ['Connection test failed. Check the service.'],
+    },
+  });
+  render(<App />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open Project' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Check local · passed' }));
+  expect(await screen.findByRole('button', { name: 'Check local · failed' })).toBeInTheDocument();
+  expect(screen.getByText('Connection test failed. Check the service.')).toBeInTheDocument();
+  expect(mocks.detectModelCapabilities).toHaveBeenCalledWith(profile.id);
 });
 
 /**

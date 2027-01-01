@@ -9,6 +9,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 
 import { ContinuityAuditView } from './continuity-audit';
+import { continuityReviewNote } from './continuity-proof';
 import {
   buildContinuityAuditInput,
   continuityAuditCanRun,
@@ -275,7 +276,9 @@ it('renders issues and model-requested source trace', () => {
   expect(screen.queryByText('Entry')).not.toBeInTheDocument();
   expect(screen.queryByText('Fact')).not.toBeInTheDocument();
   expect(screen.getByText('Findings')).toBeInTheDocument();
-  expect(screen.getByText('2 issues')).toBeInTheDocument();
+  expect(screen.getByText('2 to review')).toBeInTheDocument();
+  expect(screen.getAllByText('Model interpretation')).toHaveLength(2);
+  expect(screen.getByText(/Quotations match the sources/)).toBeVisible();
   expect(screen.getAllByText('High').length).toBeGreaterThanOrEqual(1);
   expect(screen.getByText('Warning')).toBeInTheDocument();
   expect(screen.getByText('Clarify the exception.')).toBeInTheDocument();
@@ -294,11 +297,35 @@ it('renders issues and model-requested source trace', () => {
   expect(onUpdateIssueState).toHaveBeenCalledWith(verified, 'ignored');
   fireEvent.click(screen.getAllByRole('button', { name: 'Plan revision' })[0]);
   expect(onUpdateIssueState).toHaveBeenCalledWith(verified, 'planned_revision');
+  expect(continuityReviewNote(verified)).toBe('Model interpretation for review — ' + verified.message);
+  expect(continuityReviewNote(verified)).not.toContain(verified.suggested_action);
   expect(screen.queryByText('Lyra stays within the Citadel.')).not.toBeInTheDocument();
   expect(requestedContinuityDocumentCount(auditResponse)).toBe(1);
 
   fireEvent.click(screen.getByRole('button', { name: 'Run audit' }));
   expect(onRun).toHaveBeenCalled();
+});
+
+/** The shell may refresh the selected model without losing the current audit view. */
+it('offers a direct model check and prevents an audit until the profile is ready', () => {
+  const onRun = vi.fn();
+  const onCheckModel = vi.fn();
+  const props = { activeDocument, onRun, onCheckModel, modelLabel: 'Local model' };
+  const view = render(
+    <ContinuityAuditView {...props} readinessMessage="Test this model before running an audit." />,
+  );
+  expect(screen.getByText('Model · Local model')).toBeVisible();
+  expect(screen.getByRole('status')).toHaveTextContent('Test this model');
+  const run = screen.getByRole('button', { name: 'Run audit' });
+  expect(run).toBeDisabled();
+  fireEvent.click(run);
+  fireEvent.click(screen.getByRole('button', { name: 'Check model profile' }));
+  expect(onCheckModel).toHaveBeenCalledOnce();
+  expect(onRun).not.toHaveBeenCalled();
+  view.rerender(<ContinuityAuditView {...props} />);
+  expect(screen.queryByRole('button', { name: 'Check model profile' })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Run audit' }));
+  expect(onRun).toHaveBeenCalledOnce();
 });
 
 /**
@@ -535,7 +562,79 @@ it.each(['verified', 'disputed', 'unverified'] as const)(
   },
 );
 
-/** Use the exact unsafe claims seen in manual evaluation without requiring a model. */
+/** Replay the two ferry interpretations from manual evaluation without contacting a model. */
+it.each(['direct', 'decomposed'])(
+  'keeps both ferry passages reviewable when the %s audit changes its interpretation',
+  (route_mode) => {
+    const current = 'At nine Mara took the key from her pocket and unlocked the iron gate.';
+    const stored = 'At dawn Mara locked the only key in the vault, sealed until noon.';
+    const carried = 'At dawn Mara pocketed the only key and sealed the empty vault until noon.';
+    const account = (quote: string, start: number) => ({
+      source: {
+        project_id: 'p',
+        kind: 'manuscript' as const,
+        story_id: activeDocument.story_id,
+        document_id: activeDocument.document_id,
+      },
+      title: 'Ferry',
+      story_name: 'Harbor',
+      field: 'body',
+      version: 'v',
+      start,
+      end: start + quote.length,
+      quote,
+      before: '',
+      after: '',
+    });
+    const onPlan = vi.fn();
+    const onOpen = vi.fn();
+    const show = (earlier: string) => {
+      const target = account(current, earlier.length + 2);
+      const range = { start: target.start, end: target.end };
+      return (
+        <ContinuityAuditView
+          activeDocument={{ ...activeDocument, content: earlier + '\n\n' + current }}
+          onRun={vi.fn()}
+          onOpenCitation={onOpen}
+          onUpdateIssueState={onPlan}
+          onStageAllIssueEdits={vi.fn()}
+          result={{
+            ...auditResponse,
+            route_mode,
+            issues: [{
+              id: 'key',
+              story_id: activeDocument.story_id,
+              document_id: activeDocument.document_id,
+              range,
+              verification: 'verified',
+              claim_kind: 'internal_contradiction',
+              severity: earlier === stored ? 'High' : 'Info',
+              message: earlier === stored ? 'The key cannot be in both places.' : 'Are the vault and gate different objects?',
+              related_fact_ids: [],
+              status: 'open',
+              evidence: [target, account(earlier, 0)],
+            }],
+          }}
+        />
+      );
+    };
+    const view = render(show(stored));
+    expect(screen.getByText('Model interpretation')).toBeVisible();
+    expect(screen.getByText('The key cannot be in both places.')).toBeVisible();
+    expect(screen.getAllByText('Verified passage')).toHaveLength(2);
+    view.rerender(show(carried));
+    expect(screen.queryByText('The key cannot be in both places.')).toBeNull();
+    expect(screen.getByText('Are the vault and gate different objects?')).toBeVisible();
+    expect(screen.getAllByText('Verified passage')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: /Open source 2/ }));
+    expect(onOpen).toHaveBeenCalledWith(account(carried, 0));
+    expect(screen.queryByRole('button', { name: 'View diff in manuscript' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Preview all diffs' })).toBeDisabled();
+    expect(onPlan).not.toHaveBeenCalled();
+  },
+);
+
+/** Even a supported change needs a fresh decision after each rerun. */
 it('requires a fresh choice for both preview routes and rejects invented wording', () => {
   const show = vi.fn(),
     all = vi.fn();

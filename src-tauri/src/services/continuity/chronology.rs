@@ -3,6 +3,8 @@ use crate::models::continuity_issue::ContinuityIssue;
 use regex::Regex;
 use std::sync::LazyLock;
 
+mod interpretation;
+
 // A year must have a time cue. A serial number or a quantity is not a date.
 static DATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:in|during|year|winter of|summer of|spring of|autumn of|fall of)\s+([1-9][0-9]{3})\b").unwrap()
@@ -40,17 +42,25 @@ fn question(boundary: &str, event: &str) -> Option<String> {
     }
 }
 
-/// The model can locate both quotes correctly while reversing story time.
-/// Do not apply this heuristic to records, extra witnesses or ambiguous ownership.
+/// A verified source location does not establish that the two accounts conflict.
+/// Keep all anchors available for review, without actionable advice on a weak inference.
 pub(super) fn review(issue: &mut ContinuityIssue) {
-    if issue.claim_kind != "internal_contradiction" || issue.verification != "verified" {
+    if issue.claim_kind != "internal_contradiction"
+        || issue.evidence.iter().any(|a| a.source.kind != "manuscript")
+    {
         return;
     }
-    let [a, b] = issue.evidence.as_slice() else { return };
-    if a.source != b.source || a.source.kind != "manuscript" {
-        return;
-    }
-    if let Some(message) = question(&a.quote, &b.quote).or_else(|| question(&b.quote, &a.quote)) {
+    let dated = match issue.evidence.as_slice() {
+        _ if issue.verification != "verified" || issue.evidence.len() < 2 => Some(
+            "Which two passages establish this conflict? The supplied quotations could not establish both sides.".into(),
+        ),
+        [a, b] => question(&a.quote, &b.quote).or_else(|| question(&b.quote, &a.quote)),
+        _ => None,
+    };
+    let message = dated.or_else(|| {
+        interpretation::question(&issue.evidence, issue.severity == "High").map(str::to_owned)
+    });
+    if let Some(message) = message {
         issue.message = message;
         issue.severity = "Info".into();
         issue.suggested_action = None;

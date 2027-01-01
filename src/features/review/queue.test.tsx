@@ -138,6 +138,7 @@ it('requires explicit import of earlier plans, then routes to the existing item 
   const screenView = render(<ReviewQueue {...props} />);
   expect(library.save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('Review earlier plan'));
+  expect(screen.getByText(/open task at normal priority/)).toBeVisible();
   expect(library.save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('Import plan'));
   await waitFor(() =>
@@ -183,8 +184,8 @@ it('blocks ambiguous legacy owners and keeps foreign or unverified decisions out
   expect(screen.getByText(/cannot identify one chapter/i)).toBeVisible();
   expect(library.save).not.toHaveBeenCalled();
 });
-it('rechecks every quote and creates only a task bound to the verified primary draft', async () => {
-  const candidate = continuityCandidate(issue)!;
+it('rechecks the quotes and saves a high-rated model interpretation at normal priority', async () => {
+  const candidate = continuityCandidate({ ...issue, severity: 'High' })!;
   expect(candidate.anchor).toBe(anchor);
   expect(continuityCandidate({ ...issue, dependencies: [] })).toBeNull();
   expect(continuityCandidate({ ...issue, verification: 'disputed' })).toBeNull();
@@ -195,6 +196,9 @@ it('rechecks every quote and creates only a task bound to the verified primary d
   });
   render(<QueueImport review={props} candidate={candidate} />);
   fireEvent.click(screen.getByText('Add to review queue'));
+  expect(screen.getByLabelText('Task priority')).toHaveValue('normal');
+  expect(screen.getByText(/You decide whether these passages conflict/)).toBeVisible();
+  expect(screen.queryByText(/Verified continuity finding/)).toBeNull();
   expect(library.save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('Create review task'));
   await waitFor(() =>
@@ -207,6 +211,9 @@ it('rechecks every quote and creates only a task bound to the verified primary d
           document_id: 'c',
           origin: 'continuity',
           origin_key: 'finding_abc',
+          priority: 'normal',
+          body: 'Model interpretation for review — ' + issue.message,
+          provenance: 'Continuity review · Quotations matched · Model interpretation',
           evidence: [other],
           dependencies: issue.dependencies,
         }),
@@ -223,6 +230,22 @@ it('rechecks every quote and creates only a task bound to the verified primary d
     ),
   );
   expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+/** Only the author can promote an item, even when the model ranks it as informational. */
+it('keeps the author’s priority choice while editing a task note', async () => {
+  invoke.mockResolvedValueOnce({
+    dependencies_current: true,
+    results: [anchor, other].map((a) => ({ status: 'current', anchor: a })),
+  });
+  render(<QueueImport review={props} candidate={continuityCandidate({ ...issue, severity: 'Info' })!} />);
+  fireEvent.click(screen.getByText('Add to review queue'));
+  fireEvent.change(screen.getByLabelText('Task priority'), { target: { value: 'high' } });
+  fireEvent.change(screen.getByLabelText('Task note'), { target: { value: 'I want to check this.' } });
+  fireEvent.click(screen.getByText('Create review task'));
+  await waitFor(() => expect(library.save).toHaveBeenCalledWith(expect.objectContaining({
+    item: expect.objectContaining({ priority: 'high', body: 'I want to check this.' }),
+  })));
 });
 it('rejects a changed supporting quote and a tab switch during validation', async () => {
   const candidate = craftCandidate(
@@ -307,19 +330,22 @@ it('filters author items and reader feedback, and opens each with its own story'
   fireEvent.click(screen.getByText('Open annotation'));
   expect(props.onOpenItem).toHaveBeenCalledWith('author', 's');
 });
-it('reveals a verified planned finding without silently updating its original decision', () => {
+it('reviews a planned interpretation without silently updating its original decision', () => {
   const result = {
     workspace,
-    parsed_response: { status: 'success' },
+    parsed_response: { status: 'success', user_visible_text: 'The gate proves a conflict.' },
     prepared_request: {},
     retrieval_steps: [],
-    issues: [{ ...issue, status: 'planned_revision' }],
+    issues: [{ ...issue, status: 'planned_revision', severity: 'High' }],
   } as unknown as ContinuityAuditResponse;
   const view = render(
     <ContinuityAuditView review={props} result={result} activeDocument={null} onRun={vi.fn()} />,
   );
   fireEvent.click(screen.getByText(/Planned revisions in this audit/));
+  expect(screen.getByText('Model interpretation')).toBeVisible();
+  expect(screen.queryByText('The gate proves a conflict.')).toBeNull();
   fireEvent.click(screen.getByText('Add to review queue'));
+  expect(screen.getByLabelText('Task priority')).toHaveValue('normal');
   expect(screen.getByText('Create review task')).toBeVisible();
   expect(invoke).not.toHaveBeenCalled();
   expect(library.save).not.toHaveBeenCalled();
@@ -396,6 +422,7 @@ it('shows a stale dependency without preventing inspection of the historical tas
     id: 'captured',
     title: 'Captured',
     origin: 'continuity',
+    provenance: 'Verified continuity finding · High',
     origin_key: issue.id,
     document_id: 'c',
     anchor,
@@ -407,6 +434,8 @@ it('shows a stale dependency without preventing inspection of the historical tas
     results: [anchor, other].map((a) => ({ status: 'current', anchor: a })),
   });
   render(<ReviewQueue {...props} library={{ ...library, data: { ...data, items: [item] } }} />);
+  expect(screen.getByText(/Earlier model interpretation/)).toBeVisible();
+  expect(screen.queryByText(/Verified continuity finding/)).toBeNull();
   fireEvent.click(screen.getByText('Details and sources'));
   fireEvent.click(screen.getByText('Check sources'));
   expect(await screen.findByText(/A source changed/)).toBeVisible();

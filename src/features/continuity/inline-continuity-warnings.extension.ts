@@ -95,8 +95,8 @@ function buildWarningDecorations(
           'data-passage-start': String(warning.sourceStart ?? warning.range.start),
           role: 'button',
           tabindex: '0',
-          title: warning.message,
-          'aria-label': `Continuity warning: ${warning.message}`,
+          title: `Model interpretation — ${warning.message}`,
+          'aria-label': `Continuity check — model interpretation — ${warning.message}`,
         },
       }).range(warning.range.start, warning.range.end),
     );

@@ -15,6 +15,7 @@ import {
   manageCapture,
   sourceIdentity,
   type AiOperationSession,
+  type PreviewBudget,
   type AiScope,
   type Source,
   type CaptureStatus,
@@ -32,6 +33,19 @@ import type {
   ContextAssemblyItem,
   ContextAssemblyPlan,
 } from './context-assembly-from-worldbuilding.types';
+
+/** A label for each native request planner. Section counts describe targets, not a call limit. */
+const phaseLabels: Record<NonNullable<PreviewBudget['phase']>, string> = {
+  chat: 'Chat',
+  contract: 'Rewrite plan',
+  sections: 'Section plan',
+  continuity: 'Continuity audit',
+  continuity_section: 'Continuity section',
+  continue: 'Continue from cursor',
+  rewrite: 'Rewrite selection',
+  expand: 'Expand selection',
+  condense: 'Condense selection',
+};
 
 /**
  * Describes the Context Selection Transparency View Props shape used by the Context selection
@@ -395,9 +409,11 @@ export function AiOperationReview({
               {preview.budget.phase && (
                 <>
                   <h4>
-                    First request · {preview.budget.phase === 'chat' ? 'Chat' :
-                      preview.budget.phase === 'contract' ? 'Rewrite plan' : 'Section plan'}
+                    First request · {phaseLabels[preview.budget.phase]}
                   </h4>
+                  {preview.budget.phase === 'continuity_section' && !!preview.budget.section_count && (
+                    <p>Section 1 of {preview.budget.section_count} planned for this audit.</p>
+                  )}
                   {preview.budget.target && (
                     <p style={{ overflowWrap: 'anywhere' }}>
                       Target · {preview.budget.target.title} · {preview.budget.target.story_id}/
@@ -407,7 +423,8 @@ export function AiOperationReview({
                   <p>
                     The estimate counts one token per UTF-8 byte plus message framing. It includes
                     the system instructions ({preview.budget.instruction_tokens} tokens).
-                    Later requests are checked separately.
+                    Later requests are checked separately. The total for all sections, follow-ups
+                    and retries is unknown.
                   </p>
                 </>
               )}
@@ -437,7 +454,7 @@ export function AiOperationReview({
               {preview.budget.shortfall > 0 && (
                 <p role="alert">
                   Short by {preview.budget.shortfall} tokens.
-                  {!preview.budget.phase && ' Narrow the scope or choose a larger window.'}
+                  {' '}Narrow the scope or choose a larger window.
                 </p>
               )}
             </section>

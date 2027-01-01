@@ -123,6 +123,8 @@ it('highlights only the exact local quote for an unsupported correction', () => 
   const summary = render(
     <InlineContinuityWarningSummary warning={inspect('Blue red')[0]} issue={diagnostic} />,
   );
+  expect(summary.getByText('Model interpretation')).toBeVisible();
+  expect(summary.getByText('Audit rating · Warning')).toBeVisible();
   expect(summary.queryByText(diagnostic.suggested_action!)).not.toBeInTheDocument();
   expect(inspect('Blue sky')).toEqual([]);
 });

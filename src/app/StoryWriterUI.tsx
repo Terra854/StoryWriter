@@ -23,7 +23,8 @@ import { useEvidenceNavigation } from './use-evidence-navigation';
 import { bindEditEvidence, checkEditEvidence } from './edit-evidence';
 import { useAuditFreshness } from './use-audit-freshness';
 import { EditorView } from '@codemirror/view';
-import { getWorkingMenuCommandStatus } from '../features/workspace/working-menu-bar.store';
+import { documentTabId as projectDocumentKey } from '../features/editor/multiple-document-tabs.store';
+import { MenuBar } from './storywriter-ui/menu-bar';
 import {
   buildCommandPaletteItems,
   searchCommandPaletteItems,
@@ -135,6 +136,7 @@ import { UnsavedChangeIndicatorView } from '../features/editor/unsaved-change-in
 import { DeletedWorkDialog } from '../features/editor/deleted-work';
 import { deletionBlocked, deletionWarning } from '../features/editor/deleted-work.store';
 import { buildUnsavedChangeIndicator } from '../features/editor/unsaved-change-indicators.store';
+import { useDraftSession } from '../features/workspace/private-drafts';
 import { shortcutLabel } from '../shared/platformShortcuts';
 import { Icon } from './storywriter-ui/icons';
 import { HomeScreen } from './storywriter-ui/home';
@@ -161,10 +163,7 @@ import {
   updateStoredSettingsValues,
 } from './storywriter-ui/settings';
 import { ACCENT_OPTIONS, PALETTE_OPTIONS, applyTweaks } from './storywriter-ui/workspaceTheme';
-import {
-  hasUsableModelProfile,
-  modelProfileIsUsable,
-} from '../features/ai/model-connection-profiles.store';
+import { modelReadiness } from '../features/ai/model-readiness';
 import {
   ProjectContentExportDialog,
   ProjectContentImportDialog,
@@ -1047,13 +1046,6 @@ function TimeScope({
       </div>
     </div>
   );
-}
-
-/**
- * Renders or coordinates project Document Key for the Story Writer UI UI flow.
- */
-function projectDocumentKey(storyId, documentId) {
-  return `${storyId || 'story'}:${documentId || 'document'}`;
 }
 
 /**
@@ -3991,669 +3983,6 @@ function DeleteConfirmationModal({
   );
 }
 
-// ----- menubar.jsx -----
-const MENUS = [
-  {
-    id: 'file',
-    label: 'File',
-    items: [
-      {
-        label: 'New story…',
-        shortcut: shortcutLabel('newStory'),
-        icon: 'book',
-        action: 'newStory',
-      },
-      {
-        label: 'New chapter',
-        shortcut: shortcutLabel('newChapter'),
-        icon: 'new-file',
-        action: 'newChapter',
-      },
-      {
-        label: 'New world entry',
-        icon: 'plus',
-        sub: [
-          { role: 'worldCategories' },
-          { divider: true },
-          { label: 'Manage categories…', icon: 'folder', action: 'manageCategories' },
-        ],
-      },
-      { divider: true },
-      {
-        label: 'Open project…',
-        shortcut: shortcutLabel('openProject'),
-        icon: 'folder',
-        action: 'openProject',
-      },
-      { label: 'Open recent', icon: 'history', sub: [{ role: 'recentProjects' }] },
-      { divider: true },
-      { label: 'Save', shortcut: shortcutLabel('save'), icon: 'check', action: 'save' },
-      { label: 'Save all', shortcut: shortcutLabel('saveAll'), action: 'saveAll' },
-      { label: 'Revert chapter', action: 'revert' },
-      { label: 'Delete document…', icon: 'x', action: 'deleteDocument' },
-      { divider: true },
-      {
-        label: 'Import clean files…',
-        icon: 'files',
-        action: 'importProjectContent',
-      },
-      { label: 'Back up or restore…', icon: 'folder', action: 'projectBackup' },
-      { label: 'Compile manuscript…', icon: 'doc', action: 'compileManuscript' },
-      {
-        label: 'Export project content…',
-        icon: 'doc',
-        action: 'exportProjectContent',
-      },
-      { divider: true },
-      { label: 'Close project', action: 'closeProject' },
-      { divider: true },
-      {
-        label: 'Settings…',
-        shortcut: shortcutLabel('settings'),
-        icon: 'gear',
-        action: 'openSettings',
-      },
-      { label: 'Quit StoryWriter', shortcut: shortcutLabel('quit'), action: 'quit' },
-    ],
-  },
-  {
-    id: 'edit',
-    label: 'Edit',
-    items: [
-      { label: 'Undo', shortcut: shortcutLabel('undo'), action: 'undo' },
-      { label: 'Redo', shortcut: shortcutLabel('redo'), action: 'redo' },
-      { divider: true },
-      { label: 'Cut', shortcut: shortcutLabel('cut'), action: 'cut' },
-      { label: 'Copy', shortcut: shortcutLabel('copy'), action: 'copy' },
-      { label: 'Paste', shortcut: shortcutLabel('paste'), action: 'paste' },
-      { label: 'Paste & match style', shortcut: shortcutLabel('pasteMatch'), action: 'pasteMatch' },
-      { divider: true },
-      { label: 'Find in chapter', shortcut: shortcutLabel('find'), icon: 'search', action: 'find' },
-      { label: 'Find in project', shortcut: shortcutLabel('findProject'), action: 'findProject' },
-      { label: 'Replace…', shortcut: shortcutLabel('replace'), action: 'replace' },
-      { divider: true },
-      { label: 'Smart quotes', check: true, action: 'toggleSmartQuotes' },
-      { label: "Em-dash on '--'", check: true, action: 'toggleEmDash' },
-      { label: 'Auto-link [[wiki]]', check: true, action: 'toggleAutoLink' },
-    ],
-  },
-  {
-    id: 'view',
-    label: 'View',
-    items: [
-      {
-        label: 'Command palette…',
-        shortcut: shortcutLabel('commandPalette'),
-        icon: 'command',
-        action: 'openPalette',
-      },
-      { divider: true },
-      {
-        label: 'Toggle sidebar',
-        shortcut: shortcutLabel('toggleSidebar'),
-        icon: 'files',
-        action: 'toggleSidebar',
-      },
-      {
-        label: 'Toggle context panel',
-        shortcut: shortcutLabel('toggleContext'),
-        action: 'toggleContext',
-      },
-      { label: 'Reset workspace panels', action: 'resetWorkspacePanels' },
-      { label: 'Toggle status bar', action: 'toggleStatusBar' },
-      {
-        label: 'Split editor',
-        shortcut: shortcutLabel('splitEditor'),
-        icon: 'split',
-        action: 'splitEditor',
-      },
-      { divider: true },
-      { label: 'Show line numbers', check: true, action: 'toggleLineNumbers' },
-      { label: 'Show scene markers', check: true, action: 'toggleSceneMarkers' },
-      { label: 'Show invisibles', action: 'toggleInvisibles' },
-      { label: 'Show manuscript outline', icon: 'doc', action: 'showOutline' },
-      {
-        label: 'Focus mode',
-        shortcut: shortcutLabel('focusMode'),
-        icon: 'feather',
-        action: 'focusMode',
-      },
-      { label: 'Typewriter scrolling', action: 'typewriter' },
-      { divider: true },
-      {
-        label: 'Appearance…',
-        icon: 'gear',
-        sub: [
-          { label: 'Light theme', action: 'theme:light' },
-          { label: 'Dark theme', check: true, action: 'theme:dark' },
-          { label: 'Match system', action: 'theme:system' },
-          { divider: true },
-          { label: 'Compact density', action: 'density:compact' },
-          { label: 'Comfortable density', check: true, action: 'density:comfortable' },
-          { label: 'Spacious density', action: 'density:spacious' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'selection',
-    label: 'Selection',
-    items: [
-      { label: 'Select all', shortcut: shortcutLabel('selectAll'), action: 'selectAll' },
-      {
-        label: 'Select sentence',
-        shortcut: shortcutLabel('selectSentence'),
-        action: 'selectSentence',
-      },
-      {
-        label: 'Select paragraph',
-        shortcut: shortcutLabel('selectParagraph'),
-        action: 'selectParagraph',
-      },
-      { label: 'Select scene', action: 'selectScene' },
-      { divider: true },
-      {
-        label: 'Expand selection',
-        shortcut: shortcutLabel('expandSelection'),
-        action: 'expandSelection',
-      },
-      {
-        label: 'Shrink selection',
-        shortcut: shortcutLabel('shrinkSelection'),
-        action: 'shrinkSelection',
-      },
-      { divider: true },
-      { label: 'Move line up', shortcut: shortcutLabel('moveLineUp'), action: 'moveLineUp' },
-      { label: 'Move line down', shortcut: shortcutLabel('moveLineDown'), action: 'moveLineDown' },
-    ],
-  },
-  {
-    id: 'story',
-    label: 'Story',
-    items: [
-      { label: 'Edit story metadata…', icon: 'edit', action: 'editStory' },
-      { label: 'Rename chapter…', icon: 'edit', action: 'renameChapter' },
-      { label: 'Move chapter up', icon: 'move-up', action: 'moveChapterUp' },
-      { label: 'Move chapter down', icon: 'move-down', action: 'moveChapterDown' },
-      { divider: true },
-      {
-        label: 'Pin selected entry to AI context',
-        shortcut: shortcutLabel('pinContext'),
-        icon: 'pin-outline',
-        action: 'pin',
-      },
-      { label: 'Unpin selected entry', icon: 'pin', action: 'unpin' },
-      { label: 'Unpin all', icon: 'pin', action: 'unpinAll' },
-      { divider: true },
-      {
-        label: 'View world as of…',
-        icon: 'timeline',
-        sub: [
-          { label: "Active story's era", check: true, action: 'viewEra:active' },
-          { divider: true },
-          { label: 'Project start', action: 'viewEra:start' },
-          { label: 'Project present', action: 'viewEra:present' },
-          { divider: true },
-          { label: 'Custom year…', action: 'viewEra:custom' },
-        ],
-      },
-      { label: 'Edit world timeline…', icon: 'timeline', action: 'editTimeline' },
-      { label: 'Manage categories…', icon: 'folder', action: 'manageCategories' },
-      { label: 'Peek selected world entry', icon: 'search', action: 'peekWorldEntry' },
-      { label: 'Edit world entry details…', icon: 'doc', action: 'editWorldEntry' },
-      { label: 'Delete selected world entry…', icon: 'x', action: 'deleteWorldEntry' },
-      { label: 'Delete active story…', icon: 'x', action: 'deleteStory' },
-      { label: 'Narrative planning…', icon: 'book', action: 'openPlanning' },
-      { label: 'Editorial workspace', icon: 'feather', action: 'openEditorial' },
-      { label: 'Manuscript milestones…', icon: 'history', action: 'openMilestones' },
-      { label: 'Restore deleted work…', icon: 'history', action: 'restoreDeletedWork' },
-      { label: 'Calendar settings…', icon: 'globe', action: 'openCalendar' },
-      { divider: true },
-      {
-        label: 'Run continuity audit',
-        shortcut: shortcutLabel('runAudit'),
-        icon: 'shield',
-        action: 'runAudit',
-      },
-      { label: 'Generate scene summary', action: 'sceneSummary' },
-    ],
-  },
-  {
-    id: 'ai',
-    label: 'AI',
-    items: [
-      { label: 'Ask assistant...', icon: 'sparkles', action: 'aiAsk' },
-      { label: 'Review story craft…', action: 'craftReview', icon: 'feather' },
-      { label: 'Custom revision…', action: 'aiCustom', icon: 'sparkles' },
-      {
-        label: 'Continue from cursor',
-        shortcut: shortcutLabel('aiContinue'),
-        icon: 'sparkles',
-        action: 'aiContinue',
-      },
-      { label: 'Rewrite selection…', shortcut: shortcutLabel('aiRewrite'), action: 'aiRewrite' },
-      { label: 'Expand selection', icon: 'plus', action: 'aiExpand' },
-      { label: 'Condense selection', icon: 'min', action: 'aiCondense' },
-      { divider: true },
-      { label: 'Model profiles…', icon: 'sparkles', action: 'openModelProfiles' },
-    ],
-  },
-  {
-    id: 'window',
-    label: 'Window',
-    items: [
-      { label: 'Minimize', shortcut: shortcutLabel('minimize'), action: 'minimize' },
-      { label: 'Zoom', action: 'zoom' },
-      { divider: true },
-      { label: 'Next tab', shortcut: shortcutLabel('nextTab'), action: 'nextTab' },
-      { label: 'Previous tab', shortcut: shortcutLabel('previousTab'), action: 'prevTab' },
-      { label: 'Close tab', shortcut: shortcutLabel('closeTab'), action: 'closeTab' },
-      { divider: true },
-      { label: 'Bring all to front', action: 'bringToFront' },
-      { divider: true },
-      { role: 'workspaceTabs' },
-    ],
-  },
-  {
-    id: 'help',
-    label: 'Help',
-    items: [
-      { label: 'Getting started', icon: 'book', action: 'help:docs' },
-      {
-        label: 'Keyboard shortcuts',
-        shortcut: shortcutLabel('helpShortcuts'),
-        action: 'help:shortcuts',
-      },
-      { label: 'Accessibility basics', icon: 'info', action: 'showAccessibilityBasics' },
-      { label: 'Markdown cheatsheet', action: 'help:markdown' },
-      { label: 'World entry links', action: 'help:mentions' },
-      { divider: true },
-      { label: 'Release notes', action: 'help:release' },
-      { label: 'Report an issue…', action: 'help:issue' },
-      { divider: true },
-      { label: 'About StoryWriter', action: 'help:about' },
-    ],
-  },
-];
-
-/**
- * Renders or coordinates Menu Item for the Story Writer UI UI flow.
- */
-function MenuItem({ item, onClose, onAction, onDisabled }) {
-  const [subOpen, setSubOpen] = useState(false);
-  if (item.divider) return <div className="mbar-divider" role="separator" />;
-  const hasSub = !!item.sub;
-  const disabled = !!item.disabled || !!item.disabledReason;
-  const activateItem = (element) => {
-    if (disabled) {
-      if (item.disabledReason) onDisabled && onDisabled(item.disabledReason);
-      return;
-    }
-    if (!hasSub) {
-      // The submenu disappears before a dialog captures its return target.
-      // Use the stable Help trigger for pointer and keyboard activation.
-      if (guidePageFor(item.action || '')) element.closest('.mbar-root')?.focus();
-      if (item.action) onAction && onAction(item.action);
-      onClose();
-    } else {
-      setSubOpen(true);
-    }
-  };
-  return (
-    <div
-      className={'mbar-item' + (subOpen ? ' hover' : '') + (disabled ? ' disabled' : '')}
-      role="menuitem"
-      aria-disabled={disabled ? 'true' : 'false'}
-      aria-haspopup={hasSub ? 'menu' : undefined}
-      aria-expanded={hasSub ? subOpen : undefined}
-      tabIndex={disabled ? -1 : 0}
-      title={item.disabledReason || item.label}
-      onMouseEnter={() => setSubOpen(true)}
-      onMouseLeave={() => setSubOpen(false)}
-      onClick={(e) => {
-        e.stopPropagation();
-        activateItem(e.currentTarget);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activateItem(e.currentTarget);
-        } else if (e.key === 'ArrowRight' && hasSub) {
-          e.preventDefault();
-          setSubOpen(true);
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          setSubOpen(false);
-          onClose();
-        }
-      }}
-    >
-      <span className="mbar-check">{item.check && <Icon name="check" size={11} />}</span>
-      <span className="mbar-icon">{item.icon && <Icon name={item.icon} size={12} />}</span>
-      <span className="mbar-label">{item.label}</span>
-      {item.shortcut && <span className="mbar-shortcut">{item.shortcut}</span>}
-      {!item.shortcut && item.disabledReason && <span className="mbar-shortcut">Unavailable</span>}
-      {hasSub && (
-        <span className="mbar-arrow">
-          <Icon name="chevron" size={10} style={{ transform: 'rotate(-90deg)' }} />
-        </span>
-      )}
-      {hasSub && subOpen && (
-        <div className="mbar-dropdown mbar-submenu" role="menu" aria-label={item.label}>
-          {item.sub.map((it, i) => (
-            <MenuItem
-              key={i}
-              item={it}
-              onClose={onClose}
-              onAction={onAction}
-              onDisabled={onDisabled}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
- * Renders or coordinates Menu Bar for the Story Writer UI UI flow.
- */
-function MenuBar({
-  onAction,
-  onDisabled,
-  mode,
-  recentProjects = [],
-  recentProjectsError = false,
-  workspace = null,
-  activeDocument = null,
-  activeWorldEntry = null,
-  pinnedContextEntryCount = 0,
-  documentDirty = false,
-  openDocumentTabs = [],
-  dirtyDocumentCount = 0,
-  projectOpen = false,
-  aiConfigured = false,
-}) {
-  const [openId, setOpenId] = useState(null);
-  const ref = useRef(null);
-  const menuContext = {
-    projectOpen,
-    activeDocument: !!activeDocument,
-    aiConfigured,
-    unsavedChanges: dirtyDocumentCount > 0 || !!documentDirty,
-    recentProjectCount: recentProjects.filter((project) => !project.missing).length,
-    alternateDocumentCount: openDocumentTabs.length || workspace?.documents?.length || 0,
-    openDocumentCount: openDocumentTabs.length || workspace?.documents?.length || 0,
-    worldCategoryCount: workspace?.world_categories?.length || 0,
-    activeWorldEntry: !!activeWorldEntry,
-    activeWorldEntryPinned: !!activeWorldEntry?.pinned,
-    pinnedContextEntryCount,
-  };
-  const menus = buildMenus(mode === 'home' ? HOME_MENUS : MENUS, {
-    recentProjects,
-    recentProjectsError,
-    workspace,
-    activeDocument,
-    openDocumentTabs,
-    menuContext,
-  });
-  useEffect(() => {
-    const onDown = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) setOpenId(null);
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, []);
-  return (
-    <nav className="mbar" ref={ref} role="menubar" aria-label="Application menu">
-      {menus.map((m, menuIndex) => (
-        <div
-          key={m.id}
-          className={'mbar-root' + (openId === m.id ? ' on' : '')}
-          role="menuitem"
-          tabIndex={0}
-          aria-haspopup="menu"
-          aria-expanded={openId === m.id}
-          onClick={() => setOpenId((o) => (o === m.id ? null : m.id))}
-          onMouseEnter={() => {
-            if (openId) setOpenId(m.id);
-          }}
-          onKeyDown={(e) => {
-            // A submenu command already handled Enter. Do not reopen its menu behind a dialog.
-            if (e.defaultPrevented) return;
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              setOpenId((o) => (o === m.id ? null : m.id));
-            } else if (e.key === 'ArrowRight') {
-              e.preventDefault();
-              setOpenId(menus[(menuIndex + 1) % menus.length].id);
-            } else if (e.key === 'ArrowLeft') {
-              e.preventDefault();
-              setOpenId(menus[(menuIndex - 1 + menus.length) % menus.length].id);
-            } else if (e.key === 'Escape') {
-              e.preventDefault();
-              setOpenId(null);
-            }
-          }}
-        >
-          <span className="mbar-root-label">{m.label}</span>
-          {openId === m.id && (
-            <div className="mbar-dropdown" role="menu" aria-label={m.label}>
-              {m.items.map((it, i) => (
-                <MenuItem
-                  key={i}
-                  item={it}
-                  onClose={() => setOpenId(null)}
-                  onAction={onAction}
-                  onDisabled={onDisabled}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      ))}
-    </nav>
-  );
-}
-
-/**
- * Stores the HOME MENUS value used by the Story Writer UI workflow.
- */
-const HOME_MENUS = [
-  {
-    id: 'file',
-    label: 'File',
-    items: [
-      {
-        label: 'New story…',
-        shortcut: shortcutLabel('newStory'),
-        icon: 'book',
-        action: 'newStory',
-      },
-      {
-        label: 'Open project…',
-        shortcut: shortcutLabel('openProject'),
-        icon: 'folder',
-        action: 'openProject',
-      },
-      { label: 'Open recent', icon: 'history', sub: [{ role: 'recentProjects' }] },
-      { label: 'Clone from Git…', icon: 'globe', action: 'cloneGit' },
-      { label: 'Restore project backup…', icon: 'folder', action: 'restoreProjectBackup' },
-      { divider: true },
-      {
-        label: 'Settings…',
-        shortcut: shortcutLabel('settings'),
-        icon: 'gear',
-        action: 'openSettings',
-      },
-      { label: 'Quit StoryWriter', shortcut: shortcutLabel('quit'), action: 'quit' },
-    ],
-  },
-  {
-    id: 'view',
-    label: 'View',
-    items: [
-      {
-        label: 'Command palette…',
-        shortcut: shortcutLabel('commandPalette'),
-        icon: 'command',
-        action: 'openPalette',
-      },
-      { divider: true },
-      {
-        label: 'Appearance…',
-        icon: 'gear',
-        sub: [
-          { label: 'Light theme', action: 'theme:light' },
-          { label: 'Dark theme', check: true, action: 'theme:dark' },
-          { label: 'Match system', action: 'theme:system' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'help',
-    label: 'Help',
-    items: [
-      { label: 'Getting started', icon: 'book', action: 'help:docs' },
-      {
-        label: 'Keyboard shortcuts',
-        shortcut: shortcutLabel('helpShortcuts'),
-        action: 'help:shortcuts',
-      },
-      { label: 'Accessibility basics', icon: 'info', action: 'showAccessibilityBasics' },
-      { label: 'Markdown cheatsheet', action: 'help:markdown' },
-      { divider: true },
-      { label: 'Release notes', action: 'help:release' },
-      { label: 'Report an issue…', action: 'help:issue' },
-      { divider: true },
-      { label: 'About StoryWriter', action: 'help:about' },
-    ],
-  },
-];
-
-/**
- * Renders or coordinates build Menus for the Story Writer UI UI flow.
- */
-function buildMenus(menus, context) {
-  return menus.map((menu) => ({
-    ...menu,
-    items: buildMenuItems(menu.items, context),
-  }));
-}
-
-/**
- * Renders or coordinates build Menu Items for the Story Writer UI UI flow.
- */
-function buildMenuItems(items, context) {
-  return items.flatMap((item) => {
-    if (item.role === 'recentProjects') {
-      return buildMenuItems(
-        buildRecentProjectItems(context.recentProjects, context.recentProjectsError),
-        context,
-      );
-    }
-    if (item.role === 'workspaceTabs') {
-      return buildMenuItems(
-        buildWorkspaceTabItems(context.workspace, context.activeDocument, context.openDocumentTabs),
-        context,
-      );
-    }
-    if (item.role === 'worldCategories') {
-      return buildMenuItems(buildWorldCategoryMenuItems(context.workspace), context);
-    }
-    if (item.divider) return [item];
-
-    const next = { ...item };
-    if (next.sub) next.sub = buildMenuItems(next.sub, context);
-    if (next.action) {
-      const status = getWorkingMenuCommandStatus(next.action, context.menuContext);
-      const disabledReason = next.disabledReason || status.disabledReason;
-      next.disabledReason = disabledReason;
-      next.disabled = next.disabled || status.enabled === false || !!disabledReason;
-    }
-    return [next];
-  });
-}
-
-/**
- * Renders or coordinates build Recent Project Items for the Story Writer UI UI flow.
- */
-function buildRecentProjectItems(recentProjects, recentProjectsError) {
-  const recents = (recentProjects || []).filter((project) => !project.missing).slice(0, 8);
-  if (recents.length === 0) {
-    if (recentProjectsError) {
-      return [{
-        label: 'Recent list unavailable',
-        disabledReason: 'Retry recent projects on Home or open a folder directly.',
-      }];
-    }
-    return [{ label: 'No recent projects', action: 'openRecent:none' }];
-  }
-
-  return [
-    ...recents.map((project) => ({
-      label: project.name || project.root_path,
-      icon: 'folder',
-      action: 'openRecent:' + project.root_path,
-      disabledReason: project.missing ? 'Project folder is missing.' : undefined,
-    })),
-    { divider: true },
-    { label: 'Clear recent', action: 'clearRecent' },
-  ];
-}
-
-/**
- * Renders or coordinates build Workspace Tab Items for the Story Writer UI UI flow.
- */
-function buildWorkspaceTabItems(workspace, activeDocument, openDocumentTabs = []) {
-  const activeKey = activeDocument
-    ? activeDocument.story_id === 'world-entry'
-      ? 'world-entry:' + activeDocument.document_id
-      : projectDocumentKey(activeDocument.story_id, activeDocument.document_id)
-    : null;
-  const documents =
-    openDocumentTabs.length > 0
-      ? openDocumentTabs.map((tab) => ({
-          key: tab.id,
-          kind: tab.kind,
-          story_id: tab.storyId,
-          id: tab.documentId,
-          title: tab.title + (tab.dirty ? ' *' : ''),
-        }))
-      : (workspace?.documents || []).map((document) => ({
-          ...document,
-          key: projectDocumentKey(document.story_id, document.id),
-          kind: 'manuscript',
-        }));
-  if (documents.length === 0) {
-    return [{ label: 'No open documents', action: 'focusTab:none' }];
-  }
-
-  return documents.map((document) => ({
-    label: document.title,
-    icon: 'doc',
-    check: document.key === activeKey,
-    action: 'focusTab:' + document.key,
-  }));
-}
-
-/**
- * Renders or coordinates build World Category Menu Items for the Story Writer UI UI flow.
- */
-function buildWorldCategoryMenuItems(workspace) {
-  const categories = workspace?.world_categories || [];
-  if (categories.length === 0) {
-    return [{ label: 'Create category first…', icon: 'folder', action: 'manageCategories' }];
-  }
-
-  return categories.map((category) => ({
-    label: category.name,
-    icon: category.icon_key || 'folder',
-    action: 'newEntry:' + category.id,
-  }));
-}
-
 // ----- modes.jsx -----
 // ============================================================
 // 1) SEARCH MODE
@@ -4735,133 +4064,6 @@ function SearchMode() {
             {r.note && <div className="result-note">{r.note}</div>}
           </div>
         ))}
-      </div>
-    </div>
-  );
-}
-
-// ============================================================
-// 2) WORLD ENTRIES MODE — flat filterable view
-// ============================================================
-function WorldEntriesMode({ viewYear }) {
-  const [catSel, setCatSel] = useState(() => new Set(CATEGORIES.map((c) => c.id)));
-  const [stat, setStat] = useState('all');
-  const [aliveOnly, setAliveOnly] = useState(false);
-  const [sort, setSort] = useState('name');
-
-  const toggleCat = (id) =>
-    setCatSel((s) => {
-      const n = new Set(s);
-      if (n.has(id)) n.delete(id);
-      else n.add(id);
-      return n;
-    });
-
-  const items = useMemo(() => {
-    let arr = ENTRIES.filter((e) => catSel.has(e.categoryId));
-    if (stat !== 'all') arr = arr.filter((e) => e.status === stat);
-    if (aliveOnly) arr = arr.filter((e) => existsAt(e, viewYear) && isAliveAt(e, viewYear));
-    if (sort === 'name') arr = arr.slice().sort((a, b) => a.name.localeCompare(b.name));
-    if (sort === 'year') arr = arr.slice().sort((a, b) => (a.born ?? 0) - (b.born ?? 0));
-    return arr;
-  }, [catSel, stat, aliveOnly, sort, viewYear]);
-
-  return (
-    <div className="mode-panel">
-      <div className="mode-head">
-        <h3>World entries</h3>
-        <span className="mode-sub">
-          {items.length} of {ENTRIES.length} · viewing {PROJECT.calendar.yearPrefix} {viewYear}
-        </span>
-      </div>
-
-      <div className="filter-row wrap">
-        {CATEGORIES.map((c) => (
-          <button
-            key={c.id}
-            className={'chip' + (catSel.has(c.id) ? ' on' : '')}
-            onClick={() => toggleCat(c.id)}
-          >
-            <span className="cat-swatch" style={{ background: c.accent }} />
-            {c.name}
-          </button>
-        ))}
-      </div>
-      <div className="filter-row">
-        <span className="filter-label">Status:</span>
-        {['all', 'canon', 'draft', 'proposed'].map((s) => (
-          <button key={s} className={'chip' + (stat === s ? ' on' : '')} onClick={() => setStat(s)}>
-            {s}
-          </button>
-        ))}
-        <span className="filter-sep" />
-        <label className="toggle-row">
-          <input type="checkbox" checked={aliveOnly} onChange={() => setAliveOnly((v) => !v)} />
-          <span>Alive at view-year</span>
-        </label>
-      </div>
-      <div className="filter-row">
-        <span className="filter-label">Sort:</span>
-        {[
-          { v: 'name', l: 'A–Z' },
-          { v: 'year', l: 'First appearance' },
-        ].map((o) => (
-          <button
-            key={o.v}
-            className={'chip' + (sort === o.v ? ' on' : '')}
-            onClick={() => setSort(o.v)}
-          >
-            {o.l}
-          </button>
-        ))}
-      </div>
-
-      <div className="entries-list">
-        {items.map((e) => {
-          const cat = CATEGORIES.find((c) => c.id === e.categoryId);
-          const s = stateAt(e, viewYear);
-          const exists = existsAt(e, viewYear);
-          const alive = isAliveAt(e, viewYear);
-          return (
-            <div
-              key={e.id}
-              className={
-                'entry-card' + (!exists ? ' future' : '') + (exists && !alive ? ' dead' : '')
-              }
-            >
-              <span className="cat-swatch lg" style={{ background: cat.accent }} />
-              <Icon name={cat.icon} size={14} />
-              <div className="entry-body">
-                <div className="entry-name">
-                  {e.name}
-                  {e.pinned && (
-                    <span className="pin-glyph">
-                      <Icon name="pin" size={10} />
-                    </span>
-                  )}
-                  {!exists && <span className="time-chip future-chip">soon</span>}
-                  {exists && !alive && <span className="time-chip dead-chip">gone</span>}
-                </div>
-                <div className="entry-state">
-                  {exists ? (
-                    <span>
-                      <strong>
-                        {PROJECT.calendar.yearPrefix} {viewYear}:
-                      </strong>{' '}
-                      {s.role || s.state || '—'}
-                      {s.location ? ` · ${s.location}` : ''}
-                    </span>
-                  ) : (
-                    <span>Not yet in the world (born {e.born})</span>
-                  )}
-                </div>
-              </div>
-              <span className={'status-pill pill-' + (e.status === 'outline' ? 'wip' : e.status)}>
-                {e.status === 'proposed' ? 'Prop' : e.status[0].toUpperCase() + e.status.slice(1)}
-              </span>
-            </div>
-          );
-        })}
       </div>
     </div>
   );
@@ -5356,121 +4558,6 @@ export function TimelineMode({
 }
 
 // ============================================================
-// 4) CONTINUITY MODE — audit dashboard
-// ============================================================
-const AUDIT = [];
-
-/**
- * Renders or coordinates Continuity Mode for the Story Writer UI UI flow.
- */
-function ContinuityMode() {
-  const [sev, setSev] = useState('all');
-  const items = AUDIT.filter((a) => sev === 'all' || a.sev === sev);
-  const counts = {
-    high: AUDIT.filter((a) => a.sev === 'high').length,
-    med: AUDIT.filter((a) => a.sev === 'med').length,
-    low: AUDIT.filter((a) => a.sev === 'low').length,
-    info: AUDIT.filter((a) => a.sev === 'info').length,
-  };
-
-  return (
-    <div className="mode-panel">
-      <div className="mode-head">
-        <h3>Continuity audit</h3>
-        <span className="mode-sub">No audit run yet</span>
-      </div>
-
-      <div className="audit-summary">
-        <div className="aud-stat sev-high">
-          <span className="aud-num">{counts.high}</span>
-          <span className="aud-lbl">Contradictions</span>
-        </div>
-        <div className="aud-stat sev-med">
-          <span className="aud-num">{counts.med}</span>
-          <span className="aud-lbl">Anachronisms</span>
-        </div>
-        <div className="aud-stat sev-low">
-          <span className="aud-num">{counts.low}</span>
-          <span className="aud-lbl">Drafts in use</span>
-        </div>
-        <div className="aud-stat sev-info">
-          <span className="aud-num">{counts.info}</span>
-          <span className="aud-lbl">Notices</span>
-        </div>
-      </div>
-
-      <div className="filter-row">
-        {[
-          ['all', 'All'],
-          ['high', 'High'],
-          ['med', 'Medium'],
-          ['low', 'Low'],
-          ['info', 'Info'],
-        ].map(([v, l]) => (
-          <button key={v} className={'chip' + (sev === v ? ' on' : '')} onClick={() => setSev(v)}>
-            {l}
-          </button>
-        ))}
-        <span className="filter-sep" />
-        <button className="chip ghost">
-          <Icon name="sparkles" size={10} /> Re-run audit
-        </button>
-      </div>
-
-      <div className="audit-list">
-        {items.length === 0 && (
-          <div className="tree-empty-card compact">
-            <strong>No continuity results</strong>
-            <span>Open a project document and run an audit to populate this panel.</span>
-          </div>
-        )}
-        {items.map((a, i) => (
-          <div key={i} className={'audit-card sev-' + a.sev}>
-            <div className="aud-card-head">
-              <span className={'aud-pill sev-' + a.sev}>
-                {a.sev === 'med' ? 'MEDIUM' : a.sev.toUpperCase()}
-              </span>
-              <span className="aud-title">{a.title}</span>
-              <span className="aud-where">{a.where}</span>
-            </div>
-            <div className="aud-body">
-              <div className="aud-line">
-                <span className="aud-tag">Canon</span>
-                <span>{a.canon}</span>
-              </div>
-              <div className="aud-line">
-                <span className="aud-tag found">Found</span>
-                <span>{a.found}</span>
-              </div>
-            </div>
-            <div className="aud-actions">
-              {a.actions.map((act) => (
-                <button
-                  key={act}
-                  className={
-                    'btn-aud' +
-                    (act.startsWith('Update manuscript') ||
-                    act.startsWith('Promote') ||
-                    act.startsWith('Pin')
-                      ? ' primary'
-                      : '')
-                  }
-                >
-                  {act}
-                </button>
-              ))}
-              <button className="btn-aud ghost" title="Jump to line">
-                <Icon name="chevron" size={9} style={{ transform: 'rotate(-90deg)' }} /> Jump
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-// ============================================================
 // 5) AI ASSISTANT MODE — convos / prompts / context preview
 // ============================================================
 const CONVERSATIONS = [];
@@ -5900,7 +4987,9 @@ export function StoryWriterWorkspace({
   const [projectBackupOpen, setProjectBackupOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsGroup, setSettingsGroup] = useState(null);
-  const openSettings = (group) => {
+  const [settingsProfile, setSettingsProfile] = useState(null);
+  const openSettings = (group, profileId = null) => {
+    setSettingsProfile(profileId);
     setSettingsGroup(group || null);
     setSettingsOpen(true);
   };
@@ -5935,7 +5024,9 @@ export function StoryWriterWorkspace({
   });
   const entityPeekRequestRef = useRef(0);
   const [editorExternalValueRevision, setEditorExternalValueRevision] = useState(0);
-  const [assistantDraftQuestion, setAssistantDraftQuestion] = useState({ text: '', revision: 0 });
+  // Keep only the author's question while the conversation view is unmounted.
+  const assistantDraftSession = useDraftSession();
+  const [assistantDraftQuestion, setAssistantDraftQuestion] = useState({ owner: null, text: '', revision: 0 });
   const [writingTarget, setWritingTarget] = useState(null);
   const [guideChoice, setGuideChoice] = useState(null);
   const [craftQuestion, setCraftQuestion] = useState(null);
@@ -6051,7 +5142,7 @@ export function StoryWriterWorkspace({
     setCursorPosition({ line: 1, column: 1 });
     setEditorSelection(null);
     setEditorExternalValueRevision(0);
-    setAssistantDraftQuestion({ text: '', revision: 0 });
+    setAssistantDraftQuestion({ owner: null, text: '', revision: 0 });
     setWritingTarget(null);
     setGuideChoice(null);
     setAssistantAskSelection(null);
@@ -6235,13 +5326,35 @@ export function StoryWriterWorkspace({
   const renderedActiveTabId = isRealProject
     ? activeProjectDocumentKey || projectTabs[0]?.id || null
     : activeTabId;
-  const aiConfigured = hasUsableModelProfile(modelProfiles, activeModelProfileId);
+  const activeAssistantConversationKey = assistantConversationKey(
+    project?.path || workspace?.root_path || '',
+    activeDocument,
+  );
+  const assistantSessionForActiveDocument = activeAssistantConversationKey
+    ? assistantSessionsByDocument[activeAssistantConversationKey] || EMPTY_ASSISTANT_SESSION
+    : EMPTY_ASSISTANT_SESSION;
+
+  // The displayed status, menu eligibility, preview and eventual request must use
+  // the same destination, including when the selected profile has disappeared.
+  const readiness = modelReadiness(
+    modelProfiles, assistantSessionForActiveDocument.modelProfileId, activeModelProfileId,
+  );
+  const aiConfigured = readiness.structured.allowed;
+  const modelReason = aiConfigured ? undefined : readiness.label + ' · ' + readiness.structured.reason;
+  const checkModel = () => {
+    if (!readiness.profile && modelProfiles.length) {
+      revealAssistantPanel();
+    } else {
+      openSettings('ai', readiness.profileId);
+    }
+  };
   const commandContext = useMemo(
     () => ({
       projectOpen: isRealProject,
       activeDocument: !!activeDocument,
       activeManuscript: activeDocumentIsManuscript,
       aiConfigured,
+      modelReason,
       unsavedChanges: dirtyDocumentCount > 0 || !!documentDirty,
       recentProjectCount: recentProjects.filter((project) => !project.missing).length,
       alternateDocumentCount: openDocumentTabs.length || workspace?.documents?.length || 0,
@@ -6258,6 +5371,7 @@ export function StoryWriterWorkspace({
       activeOutlineModel.items.length,
       activeWorldEntry,
       aiConfigured,
+      modelReason,
       dirtyDocumentCount,
       documentDirty,
       isRealProject,
@@ -6267,12 +5381,6 @@ export function StoryWriterWorkspace({
       workspace,
     ],
   );
-  const defaultAssistantModelProfileId = useMemo(() => {
-    const active = modelProfiles.find(profile => profile.id === activeModelProfileId);
-    if (active && modelProfileIsUsable(active)) return active.id;
-    const usableProfile = modelProfiles.find(modelProfileIsUsable);
-    return usableProfile?.id || modelProfiles[0]?.id || null;
-  }, [modelProfiles, activeModelProfileId]);
   const commandPaletteItems = useMemo(
     () => buildCommandPaletteItems(commandContext),
     [commandContext],
@@ -6302,10 +5410,6 @@ export function StoryWriterWorkspace({
   }, [activeDocument, activeDocumentTitle, documentContent, openDocumentTabs]);
   const latestSearchDocuments = useRef(loadedSearchDocuments);
   latestSearchDocuments.current = loadedSearchDocuments;
-  const activeAssistantConversationKey = assistantConversationKey(
-    project?.path || workspace?.root_path || '',
-    activeDocument,
-  );
   // Scope and pending approvals belong to the project window. Bind the model before
   // App adds open drafts so preparation and execution see the same snapshots.
   const aiSession = useMemo(() => new AiOperationSession(), [editorHistoryScopeKey]);
@@ -6446,10 +5550,6 @@ export function StoryWriterWorkspace({
     () => revisionTargetFromDocument(activeDocument, activeDocumentTitle),
     [activeDocument, activeDocumentTitle],
   );
-  const assistantSessionForActiveDocument = activeAssistantConversationKey
-    ? assistantSessionsByDocument[activeAssistantConversationKey] || EMPTY_ASSISTANT_SESSION
-    : EMPTY_ASSISTANT_SESSION;
-
   // A reused title or identical passage in another document cannot authorize an edit.
   const reviewTargetId = activeProjectDocumentKey
     ? JSON.stringify([aiSession.id, activeProjectDocumentKey, undoScope(undoProject, activeOpenDocumentTab)])
@@ -6512,19 +5612,10 @@ export function StoryWriterWorkspace({
   );
   const aiApproval = (profileId = null) => aiSession.bind(
     activeAssistantConversationKey,
-    profileId || assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId,
+    profileId || readiness.profileId,
     sceneSuggestion,
   );
-  const selectedAssistantContextLimit = useMemo(() => {
-    const selectedProfileId =
-      assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId;
-    const selectedProfile = modelProfiles.find((profile) => profile.id === selectedProfileId);
-    return selectedProfile?.context_limit || 32768;
-  }, [
-    assistantSessionForActiveDocument.modelProfileId,
-    defaultAssistantModelProfileId,
-    modelProfiles,
-  ]);
+  const selectedAssistantContextLimit = readiness.profile?.context_limit || 32768;
   const assistantContextBudget = useMemo(
     () =>
       buildContextBudgetAwareness(
@@ -6726,8 +5817,7 @@ export function StoryWriterWorkspace({
         storyId: activeDocument.story_id,
         documentId: activeDocument.document_id,
         question,
-        modelProfileId:
-          assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId,
+        modelProfileId: readiness.profileId,
         samplingMode,
         conversationTurns: assistantConversationTurnsForRequest(priorMessages),
         loadedDocument: {
@@ -6755,9 +5845,8 @@ export function StoryWriterWorkspace({
     [
       activeDocument,
       activeDocumentTitle,
-      assistantSessionForActiveDocument.modelProfileId,
       activeAssistantAskSelection,
-      defaultAssistantModelProfileId,
+      readiness.profileId,
       documentContent,
       pinnedDocumentContextDocuments,
     ],
@@ -7593,7 +6682,9 @@ export function StoryWriterWorkspace({
       return;
     }
     setGuideChoice(null);
-    setAssistantDraftQuestion((prior) => ({ text: question, revision: prior.revision + 1 }));
+    setAssistantDraftQuestion((prior) => ({
+      owner: activeAssistantConversationKey, text: question, revision: prior.revision + 1,
+    }));
   }, [craftQuestion, focusAnchor]);
 
   const runSelectionEdit = async (workflow, target = null, directions = null) => {
@@ -7619,6 +6710,13 @@ export function StoryWriterWorkspace({
       return;
     }
 
+    // The inline toolbar and step dialog bypass the menu. Check the same chosen
+    // profile before preparing any structured request, including a retry.
+    if (!aiConfigured) {
+      toast(modelReason, 'info');
+      checkModel();
+      return;
+    }
     const sessionKey = activeAssistantConversationKey;
     revealAssistantPanel();
     setSelectionAiState({ action: workflow, error: null, startedAtMs: Date.now() });
@@ -7940,7 +7038,8 @@ export function StoryWriterWorkspace({
       return;
     }
     if (!aiConfigured) {
-      toast('Configure and validate a model profile before running continuity audit.', 'info');
+      toast(modelReason, 'info');
+      checkModel();
       return;
     }
     if (!onRunContinuityAudit) {
@@ -8608,13 +7707,8 @@ export function StoryWriterWorkspace({
           recentProjects={recentProjects}
           workspace={workspace}
           activeDocument={activeDocument}
-          activeWorldEntry={activeWorldEntry}
-          pinnedContextEntryCount={projectWorldEntries.filter((entry) => entry.pinned).length}
-          documentDirty={documentDirty}
+          menuContext={commandContext}
           openDocumentTabs={openDocumentTabs}
-          dirtyDocumentCount={dirtyDocumentCount}
-          projectOpen={isRealProject}
-          aiConfigured={aiConfigured}
         />
         <div className="title">
           <Icon name="feather" size={13} />
@@ -8776,6 +7870,9 @@ export function StoryWriterWorkspace({
           activity === 'continuity' &&
           (isRealProject ? (
             <ContinuityAuditView
+              modelLabel={readiness.label}
+              readinessMessage={aiConfigured ? undefined : readiness.structured.reason}
+              onCheckModel={checkModel}
               review={continuityAuditResult ? reviewImports : undefined}
               activeDocument={activeContinuityDocument}
               result={continuityAuditResult}
@@ -8966,16 +8063,20 @@ export function StoryWriterWorkspace({
                 operationProgress={activeOperation}
                 loading={!!assistantSessionForActiveDocument.loading}
                 error={assistantSessionForActiveDocument.error}
-                draftQuestion={assistantDraftQuestion.text}
-                draftQuestionRevision={assistantDraftQuestion.revision}
+                conversationKey={activeAssistantConversationKey}
+                draftSession={assistantDraftSession}
+                draftQuestion={assistantDraftQuestion.owner === activeAssistantConversationKey ? assistantDraftQuestion.text : ''}
+                draftQuestionRevision={assistantDraftQuestion.owner === activeAssistantConversationKey ? assistantDraftQuestion.revision : 0}
+                onDraftQuestionConsumed={(revision) => setAssistantDraftQuestion((prior) =>
+                  prior.revision === revision && prior.owner === activeAssistantConversationKey
+                    ? { ...prior, owner: null, text: '' } : prior)}
                 focusComposerRevision={assistantComposerFocusRevision}
                 stagedEditsByMessageKey={reviewProgress.messages(
                   assistantSessionForActiveDocument.stagedEditsByMessageKey || {}, reviewTargetId,
                 )}
                 modelProfiles={modelProfiles}
-                selectedModelProfileId={
-                  assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId
-                }
+                selectedModelProfileId={readiness.profileId}
+                onOpenModelProfiles={(profileId) => openSettings('ai', profileId)}
                 onSelectedModelProfileChange={setAssistantModelProfileForActiveDocument}
                 onMessagesChange={setAssistantMessagesForActiveDocument}
                 onContextDetailsChange={setAssistantContextDetailsForActiveDocument}
@@ -9139,8 +8240,7 @@ export function StoryWriterWorkspace({
           sceneCount={activeDocument?.scene_count || 0}
           line={cursorPosition.line}
           col={cursorPosition.column}
-          aiProfile={modelProfiles.find((profile) => profile.id ===
-            (assistantSessionForActiveDocument.modelProfileId || defaultAssistantModelProfileId))}
+          aiProfile={readiness.profile}
           aiWorking={nativeProgress.size > 0}
           dirty={documentDirty}
           saving={savingDocument}
@@ -9379,6 +8479,7 @@ export function StoryWriterWorkspace({
         initialGroup={settingsGroup}
         onValuesChange={applyWorkspaceSettings}
         modelProfilesConfig={{
+          focusProfileId: settingsProfile,
           profiles: modelProfiles,
           status: modelProfileStatus,
           error: modelProfileError,
@@ -9473,26 +8574,6 @@ function lookupFileMeta(id) {
     };
   }
   return { id, name: id + '.md', icon: 'doc' };
-}
-
-/**
- * Renders or coordinates Empty Project Mode for the Story Writer UI UI flow.
- */
-function EmptyProjectMode({ title, message, icon = 'info' }) {
-  return (
-    <aside className="sidebar mode-aside">
-      <div className="mode-panel">
-        <div className="mode-head">
-          <h3>{title}</h3>
-          <span className="mode-sub">project data</span>
-        </div>
-        <div className="empty-mode">
-          <Icon name={icon} size={18} />
-          <p>{message}</p>
-        </div>
-      </div>
-    </aside>
-  );
 }
 
 /**
@@ -9634,32 +8715,6 @@ function ProjectWorldContextPanel({
 }
 
 /**
- * Renders or coordinates Empty Context Panel for the Story Writer UI UI flow.
- */
-function EmptyContextPanel({ className = 'context' }) {
-  return (
-    <aside className={className}>
-      <div className="ctx-head">
-        <div>
-          <h3>Context</h3>
-          <div className="ctx-sub">No pinned world entries yet</div>
-        </div>
-      </div>
-      <div className="ctx-section">
-        <div className="ctx-section-head">
-          <span>Pinned for AI</span>
-          <span>0 items</span>
-        </div>
-        <div className="empty-mode compact">
-          <Icon name="pin" size={16} />
-          <p>Pin entries after adding worldbuilding content.</p>
-        </div>
-      </div>
-    </aside>
-  );
-}
-
-/**
  * Renders or coordinates Story Writer Home for the Story Writer UI UI flow.
  */
 export function StoryWriterHome({
@@ -9690,7 +8745,7 @@ export function StoryWriterHome({
   const [guidePage, setGuidePage] = useState(null);
   const [homeFeedback, setHomeFeedback] = useState(null);
   const [restoreProjectOpen, setRestoreProjectOpen] = useState(false);
-  const aiConfigured = hasUsableModelProfile(modelProfiles, activeModelProfileId);
+  const aiConfigured = modelReadiness(modelProfiles, null, activeModelProfileId).structured.allowed;
   const homeCommandContext = useMemo(
     () => ({
       projectOpen: false,
@@ -9779,7 +8834,7 @@ export function StoryWriterHome({
           onAction={handleHomeAction}
           recentProjects={recentProjects}
           recentProjectsError={recentProjectsError}
-          projectOpen={false}
+          menuContext={homeCommandContext}
         />
         <div className="title">
           <Icon name="feather" size={13} />

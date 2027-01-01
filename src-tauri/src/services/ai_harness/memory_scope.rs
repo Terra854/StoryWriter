@@ -196,7 +196,6 @@ pub(super) struct Snapshot {
     pub omitted: Vec<Value>,
     pub blockers: Vec<String>,
     pub evidence: Evidence,
-    pub required_bytes: usize,
 }
 
 /// All phases share the same small roster. Its limit bounds cumulative body requests
@@ -721,10 +720,7 @@ pub(super) fn freeze(
                 if selection.needs_choice {
                     result.blockers.push("The selection crosses a scene boundary or falls outside a scene. Choose how much surrounding text to include.".into());
                 }
-                result.required_bytes = result.required_bytes.saturating_add(selection.bytes());
                 result.evidence.selection = Some(selection);
-            } else {
-                result.required_bytes = result.required_bytes.saturating_add(text.len());
             }
             active = Some(snapshot);
         } else {
@@ -741,7 +737,6 @@ pub(super) fn freeze(
             }
             if doc.pinned {
                 required_pin_bytes = required_pin_bytes.saturating_add(text.len());
-                result.required_bytes = result.required_bytes.saturating_add(text.len());
                 if text.trim().is_empty() {
                     result.blockers.push(format!("Required pin is blank: {}", doc.title));
                 } else if text.len() <= window {
@@ -807,7 +802,6 @@ pub(super) fn freeze(
         }
         covered.insert(record.source.clone());
         required_pin_bytes = required_pin_bytes.saturating_add(record.text.len());
-        result.required_bytes = result.required_bytes.saturating_add(record.text.len());
         if required_pin_bytes < window {
             let anchor = make_anchor(
                 record.source.clone(),

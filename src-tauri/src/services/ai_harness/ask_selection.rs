@@ -121,7 +121,6 @@ pub(super) fn freeze(
         version: source_version(&draft.content),
         authority: None,
     });
-    result.required_bytes = preview.bytes();
     draft.content.clone_from(&preview.excerpt);
     draft.word_count = word_count(&draft.content);
     draft.scene_count = scene_count(&draft.content);

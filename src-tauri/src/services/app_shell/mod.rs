@@ -9,5 +9,3 @@ pub mod keyboard_shortcuts;
 pub mod project_title;
 /// Groups title bar backend code under the Mod module.
 pub mod title_bar;
-/// Groups working menu bar backend code under the Mod module.
-pub mod working_menu_bar;

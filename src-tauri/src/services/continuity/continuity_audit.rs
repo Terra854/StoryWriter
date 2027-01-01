@@ -1,6 +1,7 @@
 // Implements continuity-review behavior for Continuity audit. Findings and suggested edits
 // stay reviewable instead of mutating manuscript files directly.
 mod citation_repair;
+pub(crate) mod first_call;
 use super::finding_evidence;
 use super::record_disputes::review_record_disputes;
 use super::section_evidence::{direct_comparisons, Ledger, SceneMemory};
@@ -90,22 +91,6 @@ pub fn planned_audit_targets(
     Ok(audit_targets(&document, profile, &chapter_catalog(request), &catalog, &candidates)?.len())
 }
 
-/// Preview authorization must budget the same ranked excerpts used at dispatch.
-pub fn planned_audit_targets_with_candidates(
-    request: &ContinuityAuditRequest,
-    profile: &ModelProfile,
-    entries: &[WorldEntry],
-    candidates: &[ContextEntryCandidate],
-) -> Result<usize, String> {
-    let root = Path::new(&request.project_path);
-    let document = read_active_manuscript_document(root, request)?;
-    if document.content.trim().is_empty() {
-        return Ok(0);
-    }
-    let catalog = build_worldbuilding_catalog(entries, &[], false);
-    Ok(audit_targets(&document, profile, &chapter_catalog(request), &catalog, candidates)?.len())
-}
-
 /// Leave enough space for a bounded evidence ledger, neighbors, target labels and output.
 pub fn audit_section_allowance(window: usize, fixed_bytes: usize) -> usize {
     let base = plan_budget(window, 0, OutputClass::Analysis, None);
@@ -146,19 +131,22 @@ fn audit_targets(
     catalog: &[ContinuityWorldbuildingCatalogItem],
     candidates: &[ContextEntryCandidate],
 ) -> Result<Vec<DocumentSection>, String> {
+    let direct = first_call::direct(document, profile, chapters, catalog, candidates)?;
+    let budget = direct.context_plan.budget.ok_or("budget_unknown")?;
+    targets_for_budget(document, profile, chapters, catalog, candidates, &budget)
+}
+
+/// A disclosure may retain the direct cost even when bounded sections are the only legal route.
+fn targets_for_budget(
+    document: &ProjectDocumentContent,
+    profile: &ModelProfile,
+    chapters: &str,
+    catalog: &[ContinuityWorldbuildingCatalogItem],
+    candidates: &[ContextEntryCandidate],
+    budget: &crate::models::context::TokenBudget,
+) -> Result<Vec<DocumentSection>, String> {
     use crate::services::ai_harness::large_task_routing::profile_uses_large_task_decomposition;
     let window = profile.context_limit;
-    let (plan, selected) = build_context_plan(document, candidates, window);
-    let direct = build_prepared_request(
-        document,
-        catalog.to_vec(),
-        plan,
-        selected,
-        chapters,
-        Some(profile),
-        None,
-    )?;
-    let budget = direct.context_plan.budget.ok_or("budget_unknown")?;
     if !profile_uses_large_task_decomposition(profile) {
         budget.require_fit()?;
         return Ok(vec![]);
@@ -834,8 +822,6 @@ async fn audit_sections(
     started: Instant,
 ) -> Result<ContinuityAuditResponse, String> {
     let class = OutputClass::Analysis;
-    let ledger_bytes = (window / 12).min(2048);
-    let overlap = (window / 128).min(96);
     let mut coverage = AuditCoverage::default();
     let mut issues = Vec::new();
     let chapters = chapter_catalog(request);
@@ -863,8 +849,7 @@ async fn audit_sections(
                 json!({"section":index+1,"total":sections.len()}),
             );
         }
-        let (prior, next) = read_only_overlap(&sections, index, overlap);
-        let ledger = memory.relevant(target, ledger_bytes);
+        let (prior, next, ledger) = first_call::section_context(&sections, index, window, &memory);
         let local = ProjectDocumentContent { content: target.text.clone(), ..doc.clone() };
         let mut accepted = None;
         let mut working = request.context_documents.clone();
@@ -874,10 +859,8 @@ async fn audit_sections(
         loop {
             target_pass += 1;
             operations::checkpoint()?;
-            let repair = if attempt == 0 { "" } else { SECTION_REPAIR };
-            let instruction = format!(
-                "{SECTION_INSTRUCTION}\nCurrent target id: {}. Read-only overlap before: {prior}\nRead-only overlap after: {next}\nEarlier manuscript evidence, read only:\n{}\n{repair}",
-                target.id, ledger.render()
+            let instruction = first_call::section_instruction(
+                target, &prior, &next, &ledger, attempt != 0,
             );
             let (plan, selected) = build_context_plan(&local, &selected_candidates, window);
             let prepared = build_prepared_request(

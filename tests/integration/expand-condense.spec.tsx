@@ -194,6 +194,11 @@ it('runs expand and condense from the inline selection toolbar with loaded edito
       activeDocument={activeDocument}
       documentTitle="Chapter 1"
       documentContent="She waited."
+      modelProfiles={[{
+        id: 'local', name: 'Local draft', model_name: 'synthetic', compatibility_status: 'passed',
+        model_service_address: 'http://offline.test/v1', context_limit: 32768,
+      }]}
+      activeModelProfileId="local"
       onRunSelectionEdit={onRunSelectionEdit}
     />,
   );

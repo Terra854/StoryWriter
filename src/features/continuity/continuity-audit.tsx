@@ -38,6 +38,10 @@ interface ContinuityAuditViewProps {
   result?: ContinuityAuditResponse | null;
   loading?: boolean;
   error?: string | null;
+  /** The shell derives readiness from the same selected profile used by the Assistant. */
+  modelLabel?: string;
+  readinessMessage?: string;
+  onCheckModel?: () => void;
   onRun: () => void;
   onStageIssueEdit?: (issue: ContinuityIssue) => void;
   onStageAllIssueEdits?: (issues: ContinuityIssue[]) => void;
@@ -58,6 +62,9 @@ export function ContinuityAuditView({
   result = null,
   loading = false,
   error = null,
+  modelLabel,
+  readinessMessage,
+  onCheckModel,
   onRun,
   onStageIssueEdit,
   onStageAllIssueEdits,
@@ -89,7 +96,7 @@ export function ContinuityAuditView({
       permitted(issue) &&
       actionable(issue, staleIssueIds.includes(issue.id)),
   );
-  const canRun = continuityAuditCanRun(activeDocument) && !loading;
+  const canRun = continuityAuditCanRun(activeDocument) && !loading && !readinessMessage;
   const requestedSourceCount = requestedContinuityDocumentCount(result);
   const summaryText = result ? auditSummaryText(result) : null;
 
@@ -103,6 +110,21 @@ export function ContinuityAuditView({
       </div>
       <div className="ctx-body">
         <div className="ctx-section continuity-audit-actions">
+          {modelLabel && (
+            <p className="audit-empty" style={{ overflowWrap: 'anywhere' }}>
+              Model · {modelLabel}
+            </p>
+          )}
+          {readinessMessage && (
+            <div className="audit-note">
+              <span role="status">{readinessMessage}</span>
+              {onCheckModel && (
+                <button type="button" className="chip" onClick={onCheckModel}>
+                  Check model profile
+                </button>
+              )}
+            </div>
+          )}
           <button
             type="button"
             className={loading ? 'btn-primary audit-progress-button' : 'btn-primary'}
@@ -180,11 +202,17 @@ export function ContinuityAuditView({
               </details>
             )}
             {!unavailable && (
-              <div className="audit-summary" aria-label="Continuity audit summary">
-                <AuditStat className="sev-high" value={counts.high} label="High" />
-                <AuditStat className="sev-warning" value={counts.warning} label="Warnings" />
-                <AuditStat className="sev-info" value={counts.info} label="Info" />
-              </div>
+              <>
+                <p className="audit-note">
+                  Audit ratings reflect the model’s interpretation. You decide whether the passages
+                  conflict and what to revise.
+                </p>
+                <div className="audit-summary" aria-label="Continuity audit summary">
+                  <AuditStat className="sev-high" value={counts.high} label="High" />
+                  <AuditStat className="sev-warning" value={counts.warning} label="Warnings" />
+                  <AuditStat className="sev-info" value={counts.info} label="Info" />
+                </div>
+              </>
             )}
             <AuditRouteTrace result={result} />
             <AuditRetrievalTrace steps={result.retrieval_steps} />
@@ -198,14 +226,15 @@ export function ContinuityAuditView({
               <details className="audit-note">
                 <summary>Planned revisions in this audit · {plans.length}</summary>
                 <p>
-                  Earlier plans are also available in the editorial review queue. Saving a task
-                  leaves the original decision unchanged.
+                  A plan saves the model’s interpretation for review. You can also find earlier
+                  plans in the review queue.
                 </p>
                 {plans.map((issue) => {
                   const candidate = continuityCandidate(issue);
                   return (
                     <div key={issue.id}>
-                      <strong>{issue.message}</strong>
+                      <strong>Model interpretation</strong>
+                      <p>{issue.message}</p>
                       {!loading && candidate && !staleIssueIds.includes(issue.id) ? (
                         <QueueImport review={review} candidate={candidate} />
                       ) : (
@@ -220,13 +249,16 @@ export function ContinuityAuditView({
               <div className="audit-section-head audit-findings-head">
                 <span>Findings</span>
                 <span>
-                  {issues.length} issue{issues.length === 1 ? '' : 's'}
+                  {issues.length} to review
                 </span>
               </div>
             )}
             <div className="audit-list" aria-label="Continuity issues">
+              {/* A provider's summary can repeat a claim the source checks downgraded.
+                  Do not bring it back when the author plans or dismisses the last result. */}
               {issues.length === 0
-                ? !partial &&
+                ? allIssues.length === 0 &&
+                  !partial &&
                   !unavailable && (
                     <AuditEmptyResult
                       summary={summaryText}
@@ -279,6 +311,7 @@ function AuditEmptyResult({
     return (
       <div className="audit-note">
         <strong>{requestedSourceCount > 0 ? 'Audit completed' : 'Audit response'}</strong>
+        <span>Model summary</span>
         <span>{summary}</span>
       </div>
     );
@@ -365,12 +398,12 @@ function ContinuityIssueCard({
     <article className={`audit-card ${severityClass}${selected ? ' selected' : ''}`}>
       <div className="aud-card-head">
         <span className={`aud-pill ${severityClass}`}>{severityLabel}</span>
-        <span className="aud-title">Continuity issue</span>
+        <span className="aud-title">Continuity check</span>
         {where && <span className="aud-where">{where}</span>}
       </div>
       <div className="aud-body">
         <div className="aud-line">
-          <strong>Issue</strong>
+          <strong>Model interpretation</strong>
           <span>{issue.message}</span>
         </div>
         {stale ? (
@@ -383,13 +416,18 @@ function ContinuityIssueCard({
           <p>
             {locations.length
               ? 'Passage located. The evidence does not support a correction.'
-              : 'Unverified finding. Review only.'}
+              : 'Passages could not be verified. Review only.'}
           </p>
+        ) : !blocked ? (
+          <p>Quotations match the sources. Check whether the accounts can both be true.</p>
         ) : null}
         {!stale && (!blocked || issue.verification === 'disputed') && (
           <SourceEvidence
-            heading="Supporting evidence"
-            evidence={issue.evidence?.map((anchor) => ({ anchor, reason: 'Verified passage' }))}
+            heading="Quoted passages"
+            evidence={issue.evidence?.map((anchor) => ({
+              anchor,
+              reason: blocked ? 'Disputed source' : 'Verified passage',
+            }))}
             onOpenCitation={onOpenCitation}
           />
         )}
@@ -414,7 +452,7 @@ function ContinuityIssueCard({
                 ? citations
                     .map((entry) => entry.section_id + ' (' + entry.start + '–' + entry.end + ')')
                     .join(', ')
-                : 'Unverified finding'}
+                : 'No verified passages'}
             </span>
           </div>
         )}
@@ -422,8 +460,7 @@ function ContinuityIssueCard({
           <div className="aud-line">
             <strong>Check the sequence of events</strong>
             <span>
-              Quotations match the text. A flashback, a change over time or a different owner can
-              explain both accounts.
+              Check the time, object and owner in each passage. They may describe different events.
             </span>
             {issue.evidence?.map((a, index) => (
               <details key={index}>
@@ -470,7 +507,7 @@ function ContinuityIssueCard({
         )}
         {issue.suggested_action && (issue.claim_kind !== 'internal_contradiction' || permitted) && (
           <div className="aud-line audit-suggestion">
-            <strong>{blocked ? 'Unverified suggestion' : 'Suggestion'}</strong>
+            <strong>{blocked ? 'Unverified suggestion' : 'Model suggestion'}</strong>
             <span>{issue.suggested_action}</span>
           </div>
         )}
@@ -509,6 +546,9 @@ function ContinuityIssueCard({
                 </button>
               ))}
         {candidate && review && <QueueImport review={review} candidate={candidate} />}
+        {onUpdateIssueState && (
+          <small>Plan revision saves this question for later without approving a change.</small>
+        )}
         {onUpdateIssueState && (
           <div className="audit-state-actions" aria-label="Continuity issue state actions">
             <button

@@ -27,6 +27,30 @@ at the end. The control checks the exact serialized text. The shell checks the e
 final private draft and Ctrl+S payload, including line endings, against the original
 plus all 305 characters. The simulated bridge cannot measure IPC or disk latency.
 
+## Recovery write overlap
+
+Run `npm run bench:editor` with `STORYWRITER_EDITOR_SCHEDULING` unset. The
+`checkpoint` case holds the first simulated private recovery write open in a
+dense 200,000-word CRLF chapter. Every measured key must finish while the write
+is pending. The case verifies the original write, releases it and waits for
+the next checkpoint to contain the entire edited manuscript with the original
+line endings. This checks snapshot ordering under backpressure. The bridge
+does not model disk or WebView latency.
+
+Use `samplesDuringPendingWrite` for the number of overlapping keys. The separate
+`samplesDuringCheckpointStart` counter measures only keystrokes spanning the
+instant a write begins, so it can be zero even when many keystrokes overlap a
+pending write. Compare p95 timings across repeat runs on the same machine.
+
+In a Windows production-build check on 1 January 2027, all 90 measured keys
+across three runs overlapped the held write. The run p95 values were 25.4,
+27.6 and 26.4 ms, with a maximum of 32.7 ms. Each subsequent checkpoint
+preserved the edits and CRLF endings. In the standard case with the same
+chapter and 500 entries, one key took 500.7 ms to reach the second animation
+callback. The first callback arrived after 18.8 ms. Three extra standard runs
+peaked at 34.5 ms. A write began during the long interval, but these
+observations cannot establish the cause of the pause.
+
 ## What the numbers show
 
 Windows, Core i9-14900HX, Chrome 159, Node 22.14. Three unprofiled runs per mode against

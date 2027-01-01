@@ -2,7 +2,7 @@
  * Renders the Model connection profiles interface for the ai feature. Components here
  * translate props and store state into author-facing controls.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { buildDestructiveActionConfirmation } from '../workspace/confirm-destructive-actions.store';
 import { composingKey, useDialogFocus } from '../workspace/shortcut-boundary';
@@ -33,6 +33,8 @@ import type {
  */
 interface ModelConnectionProfilesViewProps {
   profiles: ModelProfile[];
+  /** A readiness link can focus this profile's Test button without initiating a request. */
+  focusProfileId?: string | null;
   status?: string | null;
   error?: string | null;
   testResult?: ModelProfileTestResult | null;
@@ -71,6 +73,7 @@ function credentialStatus(profile: ModelProfile): string {
  */
 export function ModelConnectionProfilesView({
   profiles,
+  focusProfileId,
   status = null,
   error = null,
   testResult = null,
@@ -89,6 +92,12 @@ export function ModelConnectionProfilesView({
   const formOpen = formMode !== null;
   const nameRef = useDialogFocus<globalThis.HTMLInputElement>(formOpen);
   const cancelRef = useDialogFocus<HTMLButtonElement>(!!pendingDeleteProfile);
+  const requestedTest = useRef<HTMLButtonElement>(null);
+  const focusAvailable = profiles.some((profile) => profile.id === focusProfileId);
+  useEffect(() => {
+    // Refreshes can replace the profile array. Only focus on entry or when the target appears.
+    if (focusAvailable) requestedTest.current?.focus();
+  }, [focusAvailable, focusProfileId]);
   const edited = profiles.find((profile) => profile.id === draft.id);
   const pendingMigration = edited?.credential_storage === 'migration_pending';
   const changedTarget =
@@ -263,6 +272,7 @@ export function ModelConnectionProfilesView({
                   <button
                     type="button"
                     className="btn-ghost"
+                    ref={profile.id === focusProfileId ? requestedTest : undefined}
                     onClick={() => void onTest(profile.id)}
                     aria-label={`Test ${profile.name}`}
                   >

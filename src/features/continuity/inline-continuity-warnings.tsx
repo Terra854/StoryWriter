@@ -28,19 +28,19 @@ export function InlineContinuityWarningSummary({
   return (
     <section className="inline-continuity-summary" aria-label="Selected continuity warning">
       <div className="ctx-section-head">
-        <span>Selected Warning</span>
-        <span>{warning.severity}</span>
+        <span>Continuity check</span>
+        <span>Audit rating · {warning.severity}</span>
       </div>
       <div className={`audit-card ${severityClass(warning.severity)} selected`}>
         <div className="aud-body">
           <div className="aud-line">
-            <strong>Issue</strong>
+            <strong>Model interpretation</strong>
             <span>{warning.message}</span>
           </div>
           {/* The projection strips unsupported advice. Never recover it from the raw finding. */}
           {warning.suggestedAction && (
             <div className="aud-line audit-suggestion">
-              <strong>Suggestion</strong>
+              <strong>Model suggestion</strong>
               <span>{warning.suggestedAction}</span>
             </div>
           )}

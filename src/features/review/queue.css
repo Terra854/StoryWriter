@@ -52,7 +52,7 @@
   min-width: 0;
 }
 .review-queue select,
-.queue-import :is(input, textarea) {
+.queue-import :is(input, textarea, select) {
   width: 100%;
   box-sizing: border-box;
   min-width: 0;

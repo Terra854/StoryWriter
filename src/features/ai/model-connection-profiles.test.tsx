@@ -76,7 +76,7 @@ it('treats passed and warning profiles as usable for AI commands', () => {
       [{ ...profile, id: 'profile-warning', compatibility_status: 'warning' }],
       'missing-profile',
     ),
-  ).toBe(true);
+  ).toBe(false);
 });
 
 /**

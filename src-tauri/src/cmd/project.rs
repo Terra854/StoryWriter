@@ -12,7 +12,6 @@ use crate::services::project_store::recent_projects::{
     default_app_data_dir, list_recent_projects as list_recent_projects_from_store,
     remember_project_from_root, remove_recent_project as remove_recent_project_from_store,
 };
-use std::fs;
 use std::path::Path;
 
 /// Handles the create project Tauri command by validating inputs and delegating to backend
@@ -35,26 +34,6 @@ pub fn create_project_from_home(
 ) -> Result<CreateProjectResponse, String> {
     let project = create_project(request.name, request.parent_path)?;
     Ok(CreateProjectResponse { project })
-}
-
-/// Handles the load all lore Tauri command by validating inputs and delegating to backend
-/// services.
-#[tauri::command]
-pub fn load_all_lore(path: String) -> Result<Vec<String>, String> {
-    let world_dir = Path::new(&path).join("world");
-    if !world_dir.exists() {
-        return Ok(vec![]);
-    }
-
-    let mut lore_contents = Vec::new();
-    for entry in fs::read_dir(world_dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.path().extension().and_then(|s| s.to_str()) == Some("md") {
-            let content = fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
-            lore_contents.push(content);
-        }
-    }
-    Ok(lore_contents)
 }
 
 /// Opening can include journal recovery or a slow external drive. Keep desktop input responsive.

@@ -12,33 +12,6 @@ import type {
 } from './working-menu-bar.types';
 
 /**
- * Stores the unsupported Reasons value used by the Working menu bar workflow.
- */
-const unsupportedReasons = new Map<string, string>([
-  ['clearRecent', 'Bulk recent-project clearing is not implemented yet.'],
-  ['revert', 'Document snapshots are not implemented yet.'],
-  ['replace', 'Replace is not implemented until editor search lands.'],
-  ['splitEditor', 'Split editor is not implemented yet.'],
-  ['toggleLineNumbers', 'Editor display preferences are not persisted yet.'],
-  ['toggleSceneMarkers', 'Scene marker preferences are not persisted yet.'],
-  ['toggleInvisibles', 'Invisible-character rendering is not implemented yet.'],
-  ['typewriter', 'Typewriter scrolling is not implemented yet.'],
-  ['selectSentence', 'Sentence-aware selection is not implemented yet.'],
-  ['selectParagraph', 'Paragraph-aware selection is not implemented yet.'],
-  ['selectScene', 'Scene-aware selection is not implemented yet.'],
-  ['expandSelection', 'Selection expansion is not implemented yet.'],
-  ['shrinkSelection', 'Selection shrinking is not implemented yet.'],
-  ['moveLineUp', 'Line movement is not implemented yet.'],
-  ['moveLineDown', 'Line movement is not implemented yet.'],
-  ['extractEntities', 'Entity extraction requires the AI workflow.'],
-  ['sceneSummary', 'Scene summaries require the AI workflow.'],
-  ['minimize', 'Native window commands are not wired in this phase.'],
-  ['zoom', 'Native window commands are not wired in this phase.'],
-  ['bringToFront', 'Native window commands are not wired in this phase.'],
-  ['cloneGit', 'Cloning is unavailable until Git remotes are configured.'],
-]);
-
-/**
  * Performs the get Working Menu Command Status operation used by the Working menu bar
  * workflow.
  */
@@ -49,8 +22,6 @@ export function getWorkingMenuCommandStatus(
   if (!action) return { enabled: true };
 
   const [key] = action.split(':');
-  const exactReason = unsupportedReasons.get(key);
-  if (exactReason) return { enabled: false, disabledReason: exactReason };
 
   if (
     (key === 'save' ||
@@ -139,7 +110,11 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if (key === 'find' && context.projectOpen && !(context.activeManuscript ?? context.activeDocument)) {
+  if (
+    key === 'find' &&
+    context.projectOpen &&
+    !(context.activeManuscript ?? context.activeDocument)
+  ) {
     return { enabled: false, disabledReason: 'Open a manuscript chapter to find text.' };
   }
 
@@ -167,7 +142,7 @@ export function getWorkingMenuCommandStatus(
     };
   }
 
-  if (key === 'runAudit' && !context.activeDocument) {
+  if (key === 'runAudit' && (!context.activeDocument || context.activeManuscript === false)) {
     return {
       enabled: false,
       disabledReason: 'Open a manuscript document before running continuity audit.',
@@ -177,7 +152,9 @@ export function getWorkingMenuCommandStatus(
   if (key === 'runAudit' && !context.aiConfigured) {
     return {
       enabled: false,
-      disabledReason: 'Configure and validate a model profile before running continuity audit.',
+      disabledReason:
+        context.modelReason ??
+        'Configure and validate a model profile before running continuity audit.',
     };
   }
 
@@ -338,7 +315,8 @@ export function getWorkingMenuCommandStatus(
   if (key.startsWith('ai') && key !== 'aiAsk' && !context.aiConfigured) {
     return {
       enabled: false,
-      disabledReason: 'Configure and validate a model profile before running AI commands.',
+      disabledReason:
+        context.modelReason ?? 'Configure and validate a model profile before running AI commands.',
     };
   }
 

@@ -2,15 +2,22 @@
  * Renders the Icons interface for the application shell feature. Components here translate
  * props and store state into author-facing controls.
  */
-/* eslint-disable */
-// @ts-nocheck
-// ----- icons.jsx -----
+import type { CSSProperties, ComponentProps } from 'react';
+
+/** The menu and toolbar can resize and orient a glyph without changing its path. */
+interface IconProps {
+  name: string;
+  size?: number;
+  stroke?: number;
+  style?: CSSProperties;
+}
 /**
  * Chooses an inline SVG glyph for the requested application icon name so controls share one
  * icon source.
  */
-export const Icon = ({ name, size = 16, stroke = 1.5 }) => {
-  const props = {
+export const Icon = ({ name, size = 16, stroke = 1.5, style }: IconProps) => {
+  const props: ComponentProps<'svg'> = {
+    style,
     width: size,
     height: size,
     viewBox: '0 0 24 24',

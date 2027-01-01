@@ -147,8 +147,9 @@ pub fn update_continuity_issue_state(
 pub fn create_planned_revision_from_continuity_issue(
     request: PlannedRevisionFromContinuityIssueRequest,
 ) -> Result<ContinuityIssueStateResponse, String> {
+    // Planning a review does not endorse the model's suggested correction.
     let note = request.note.or_else(|| {
-        request.issue.suggested_action.clone().or_else(|| Some(request.issue.message.clone()))
+        Some(format!("Model interpretation for review — {}", request.issue.message))
     });
     update_continuity_issue_state(UpdateContinuityIssueStateRequest {
         project_path: request.project_path,

@@ -108,6 +108,20 @@ that particular request only. Model-reported capacity cannot change the saved
 context limit or establish long-form reliability. Changing the destination or
 model invalidates the previous evidence. Test the new configuration separately.
 
+### Readiness for the chosen model
+
+Check the profile shown in the Assistant or Continuity panel for the current
+chapter. Switching profiles changes the destination used by the next preview.
+An untested connection allows reviewed chat. Test the profile before asking
+for structured editing or an audit. A warning leaves the profile available
+for review. A failed connection or unavailable API key blocks requests.
+A missing selection needs a new choice in the Assistant.
+
+A connection failure replaces earlier passing evidence only if the saved
+profile still matches the one tested. A check blocked by local privacy
+settings does not count as a failed connection. Selecting **Check model
+profile** opens the relevant controls. It never starts a test on its own.
+
 ## Scope and approval
 
 1. Start a chat, edit or audit. Inspect the local preview before sending.
@@ -119,8 +133,13 @@ model invalidates the previous evidence. Test the new configuration separately.
    A preview is single-use and expires after five minutes. Use **Refresh
    preview** after expiry and review the current inputs again.
 
-The first direct chat estimate includes the rendered instructions and request.
-The conservative fallback can count one token per UTF-8 byte plus overhead.
+For chat, continuation, selection edits and continuity, the preview counts the
+first rendered request for the selected processing route. It includes system
+instructions, included evidence, message framing and the allowance for a reply.
+The input estimate uses a conservative one-token-per-UTF-8-byte bound plus framing.
+Changing between a direct audit and an audit by section can change this estimate.
+The section count covers planned targets. Follow-ups and repairs add calls, so a
+first-request estimate cannot predict the total usage or elapsed time.
 A short visible question may therefore exceed a small window. A blocked
 preview does not contact the provider. Verify the server window before
 increasing the profile limit. Additional evidence, repairs and later passes

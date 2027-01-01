@@ -22,8 +22,7 @@ test('home menu exposes real workflows and disables unavailable commands with re
   await expect(emptyRecentMenuItem).toBeVisible();
   await expect(emptyRecentMenuItem).toHaveAttribute('title', 'No recent projects are available.');
 
-  await expect(page.locator('.mbar-item', { hasText: 'Clone from Git…' })).toHaveAttribute(
-    'title',
-    'Cloning is unavailable until Git remotes are configured.',
-  );
+  // The menu keeps genuinely conditional entries and omits unsupported actions.
+  await expect(page.locator('.mbar-item', { hasText: 'Clone from Git…' })).toHaveCount(0);
+  await expect(page.locator('.mbar-item', { hasText: 'Restore project backup…' })).toBeVisible();
 });

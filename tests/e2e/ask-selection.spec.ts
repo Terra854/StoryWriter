@@ -82,6 +82,11 @@ test('an edited passage must be selected again before Ask can preview any prose'
     page.evaluate(() => (window as unknown as { askPreviews: unknown[] }).askPreviews);
   expect(await previews()).toHaveLength(0);
   await attach(page, 4, 6);
+  // The previous question survived. A new passage cannot inherit permission to use it.
+  await expect(question).toHaveValue('What can the reader hear?');
+  await expect(submit).toBeDisabled();
+  expect(await previews()).toHaveLength(0);
+  await page.getByRole('button', { name: 'Use my question', exact: true }).click();
   await submit.click();
   const dialog = page.getByRole('dialog', { name: 'Review AI request' });
   await expect(dialog.getByLabel('Passage context')).toHaveValue('selection');
@@ -105,6 +110,7 @@ test('an edited passage must be selected again before Ask can preview any prose'
   await dialog.getByLabel('Passage context').selectOption('chapter');
   await expect(dialog).toContainText('The violin played softly.');
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(question).toHaveValue('What can the reader hear?');
   const commands = await page.evaluate(
     () => (window as unknown as { reviewCommands: string[] }).reviewCommands,
   );

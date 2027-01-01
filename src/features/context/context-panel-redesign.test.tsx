@@ -159,7 +159,8 @@ it('builds a manuscript context panel from live content, findings, and AI contex
   expect(
     model.sections.find((section) => section.id === 'continuity-findings')?.items[0],
   ).toMatchObject({
-    title: 'Lyra leaves despite canon context.',
+    title: 'Model interpretation for review — Lyra leaves despite canon context.',
+    detail: 'Check the passages in Continuity.',
     selected: true,
   });
   expect(

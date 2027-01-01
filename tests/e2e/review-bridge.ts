@@ -4,7 +4,7 @@ import type { Page } from '@playwright/test';
 /** Keep service calls and project writes entirely in the browser for this smoke test. */
 export async function installReviewBridge(
   page: Page,
-  scenario: 'single' | 'partial' | 'repeat' | 'blank' | 'echo' | 'startup' = 'single',
+  scenario: 'single' | 'partial' | 'repeat' | 'blank' | 'echo' | 'startup' | 'mixed' = 'single',
   appearance?: {scale: number; theme: string; projectName: string},
 ) {
   await page.addInitScript(({scenario, appearance}) => {
@@ -146,6 +146,12 @@ export async function installReviewBridge(
             case 'read_project_document':
               return draft;
             case 'list_model_profiles':
+              // An unrelated tested profile must never stand in for the chosen destination.
+              if (scenario === 'mixed') return {
+                profiles: [profile, { ...profile, id: 'new', name: 'Draft model',
+                  model_name: 'Unverified model', compatibility_status: 'untested' }],
+                active_profile_id: 'new',
+              };
               return { profiles: [profile], active_profile_id: 'local' };
             case 'manage_ai_capture':
               return { enabled: false, location: 'Temporary diagnostics', expires_at: null };

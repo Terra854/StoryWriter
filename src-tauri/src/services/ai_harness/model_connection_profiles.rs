@@ -473,9 +473,34 @@ pub fn update_model_profile_in(
     id: &str,
     update: impl FnOnce(&mut ModelProfile),
 ) -> Result<ModelProfilesResult, String> {
+    update_profile(root.as_ref(), id, None, update)
+}
+
+/// A completed capability check belongs to one exact configuration, including its private
+/// credential and previous test evidence. Compare under the same lock as the disk update.
+pub(super) fn update_tested_profile(
+    root: &Path,
+    tested: &ModelProfile,
+    update: impl FnOnce(&mut ModelProfile),
+) -> Result<ModelProfilesResult, String> {
+    update_profile(root, &tested.id, Some(tested), update)
+}
+
+/// Never copy a resolved credential into the persisted metadata while updating evidence.
+fn update_profile(
+    root: &Path,
+    id: &str,
+    tested: Option<&ModelProfile>,
+    update: impl FnOnce(&mut ModelProfile),
+) -> Result<ModelProfilesResult, String> {
     let _guard = profile_lock()?;
-    let storage = ProfileStore::desktop(root.as_ref());
+    let storage = ProfileStore::desktop(root);
     let mut store = storage.load()?;
+    if let Some(snapshot) = tested {
+        if &storage.resolve_from(&store, id)? != snapshot {
+            return Err("Profile changed during the check. Run a new check.".into());
+        }
+    }
     let profile =
         store.profiles.iter_mut().find(|p| p.id == id).ok_or("Model profile was not found.")?;
     update(profile);

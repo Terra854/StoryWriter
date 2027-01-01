@@ -18,6 +18,9 @@ use storytelling_ai_canvas_lib::services::ai_harness::{
 };
 use storytelling_ai_canvas_lib::services::project_store::project_lifecycle;
 
+#[path = "continuity_interpretation.rs"]
+mod interpretation;
+
 /// Record selected targets before consuming their replies. A missing fixture never opens a socket.
 struct AuditProvider {
     replies: Vec<Option<Value>>,
@@ -417,6 +420,10 @@ fn decomposed_continuity_audit_reports_route_trace_and_persists_issue_state() {
         })
         .expect("planned");
     assert_eq!(planned.state.status, "planned_revision");
+    assert_eq!(
+        planned.state.note,
+        Some(format!("Model interpretation for review — {}", issue.message))
+    );
 }
 
 /// Keep these scenarios on the production provider path so assertions can inspect actual sends.
@@ -845,7 +852,7 @@ fn both_routes_preserve_later_targets_and_repair_only_missing_citations() {
         "# First\n\n🌊 The lamp was blue. The lamp was red.\n\n# Second\n\nThe tide fell.";
     project_lifecycle::save_document(&root, "story-main", "chapter-1", manuscript).unwrap();
     let incomplete = json!({"action_type":"create_continuity_issue","message":"Conflicting lamp colors.",
-        "claim_kind":"internal_contradiction","current_fact":"red",
+        "claim_kind":"internal_contradiction","current_fact":"red","severity":"High",
         "evidence":[{"quote":"The lamp was red."}],
         "suggested_edit":{"original_text":"red","replacement_text":"blue"}});
     let mut complete = incomplete.clone();
@@ -878,7 +885,9 @@ fn both_routes_preserve_later_targets_and_repair_only_missing_citations() {
                 issue.suggested_edit.as_ref().map(|e| e.replacement_text.as_str()),
                 repaired.then_some("blue")
             );
+            assert_eq!(issue.severity, if repaired { "High" } else { "Info" });
             if !repaired {
+                assert!(issue.message.contains('?') && issue.suggested_action.is_none());
                 assert!(update_continuity_issue_state(ignore(&root, issue)).is_err());
             }
         }

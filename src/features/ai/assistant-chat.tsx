@@ -4,6 +4,8 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
+import { useAssistantComposerDraft } from './assistant-composer-draft';
+import type { DraftSession } from '../workspace/private-drafts';
 import {
   CreativeControls,
   CreativeAnswer,
@@ -40,7 +42,8 @@ import { reviewOutcome } from './inline-suggestion-review.progress';
 import type { ContextAssemblyPlan } from './context-assembly-from-worldbuilding.types';
 import type { ContextBudgetAwarenessResult } from '../context/context-budget-awareness.types';
 import type { ModelProfile } from './model-connection-profiles.types';
-import { modelProfileIsUsable } from './model-connection-profiles.store';
+import { AssistantModelPicker } from './assistant-model-picker';
+import { modelReadiness } from './model-readiness';
 
 /**
  * Describes the Assistant Chat View Props shape used by the Assistant chat workflow.
@@ -62,13 +65,17 @@ interface AssistantChatViewProps {
   operationProgress?: AiProgress;
   loading?: boolean;
   error?: string | null;
+  conversationKey?: string | null;
+  draftSession?: DraftSession;
   draftQuestion?: string;
   draftQuestionRevision?: number;
+  onDraftQuestionConsumed?: (revision: number) => void;
   focusComposerRevision?: number;
   stagedEditsByMessageKey?: Record<string, AssistantChatStagedEdit>;
   modelProfiles?: ModelProfile[] | null;
   selectedModelProfileId?: string | null;
   onSelectedModelProfileChange?: (profileId: string | null) => void;
+  onOpenModelProfiles?: (profileId: string | null) => void;
   onAsk: (
     question: string,
     priorMessages: AssistantChatMessage[],
@@ -136,13 +143,17 @@ export function AssistantChatView({
   operationProgress,
   loading = false,
   error = null,
+  conversationKey = null,
+  draftSession,
   draftQuestion = '',
   draftQuestionRevision = 0,
+  onDraftQuestionConsumed,
   focusComposerRevision = 0,
   stagedEditsByMessageKey: controlledStagedEditsByMessageKey,
   modelProfiles = null,
   selectedModelProfileId = null,
   onSelectedModelProfileChange,
+  onOpenModelProfiles,
   onAsk,
   onMessagesChange,
   onContextDetailsChange,
@@ -156,7 +167,13 @@ export function AssistantChatView({
   const [action, setAction] = useState<ComposerAction>('general');
   const [focus, setFocus] = useState<AssistantCreativeRequest['focus']>('general');
   const [reuseSource, setReuseSource] = useState<ReuseSource>();
-  const [question, setQuestion] = useState('');
+  const composerDraft = useAssistantComposerDraft(
+    draftSession,
+    conversationKey,
+    activeDocument,
+    selectionAttached ? focusComposerRevision : null,
+  );
+  const { question, suggest } = composerDraft;
   const [uncontrolledMessages, setUncontrolledMessages] =
     useState<AssistantChatMessage[]>(messages);
   const [uncontrolledContextPlan, setUncontrolledContextPlan] =
@@ -168,7 +185,6 @@ export function AssistantChatView({
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [progressItems, setProgressItems] = useState<AssistantProgressListItem[]>([]);
   const [progressNowMs, setProgressNowMs] = useState(0);
   const [uncontrolledStagedEditsByMessageKey, setUncontrolledStagedEditsByMessageKey] = useState<
@@ -225,18 +241,16 @@ export function AssistantChatView({
   const showProgress = isProcessing || hasExternalRunningProgress;
   const assistantModelProfiles = modelProfiles ?? [];
   const modelProfileSelectionRequired = modelProfiles !== null;
-  const resolvedSelectedModelProfileId = selectedAssistantModelProfileId(
-    assistantModelProfiles,
-    selectedModelProfileId,
-  );
-  const selectedModelProfile =
-    assistantModelProfiles.find((profile) => profile.id === resolvedSelectedModelProfileId) ?? null;
+  const readiness = modelReadiness(assistantModelProfiles, selectedModelProfileId);
+  const resolvedSelectedModelProfileId = readiness.profileId;
+  const chatAllowed = !modelProfileSelectionRequired || readiness.chat.allowed;
   const activeDocumentStoryId = activeDocument?.story_id ?? null;
   const activeDocumentDocumentId = activeDocument?.document_id ?? null;
   const canAsk =
     assistantChatCanAsk(activeDocument, question) &&
+    !composerDraft.needsReview &&
     !isProcessing &&
-    (!modelProfileSelectionRequired || !!resolvedSelectedModelProfileId);
+    chatAllowed;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -283,17 +297,6 @@ export function AssistantChatView({
   }, [hasExternalRunningProgress, isProcessing]);
 
   useEffect(() => {
-    if (!modelProfileSelectionRequired) return;
-    if (resolvedSelectedModelProfileId === selectedModelProfileId) return;
-    onSelectedModelProfileChange?.(resolvedSelectedModelProfileId);
-  }, [
-    modelProfileSelectionRequired,
-    onSelectedModelProfileChange,
-    resolvedSelectedModelProfileId,
-    selectedModelProfileId,
-  ]);
-
-  useEffect(() => {
     const previousMessageCount = previousMessageCountRef.current;
     previousMessageCountRef.current = visibleMessages.length;
     if (visibleMessages.length <= previousMessageCount) return;
@@ -315,7 +318,8 @@ export function AssistantChatView({
       return;
     }
     lastDraftQuestionRevisionRef.current = draftQuestionRevision;
-    setQuestion(draftQuestion);
+    suggest(draftQuestion);
+    onDraftQuestionConsumed?.(draftQuestionRevision);
     const composer = composerRef.current;
     if (!composer) return;
     composer.focus();
@@ -323,7 +327,7 @@ export function AssistantChatView({
       const end = composer.value.length;
       composer.setSelectionRange(end, end);
     }, 0);
-  }, [draftQuestion, draftQuestionRevision]);
+  }, [draftQuestion, draftQuestionRevision, onDraftQuestionConsumed, suggest]);
 
   useEffect(() => {
     if (!focusComposerRevision || lastFocusComposerRevisionRef.current === focusComposerRevision) {
@@ -388,7 +392,7 @@ export function AssistantChatView({
     applyDecomposedRewrite(null);
     applyProgressEvents([]);
     applyStagedEdits({});
-    setQuestion('');
+    composerDraft.edit('');
     if (mountedRef.current) {
       setLocalError(null);
       setClearConfirmOpen(false);
@@ -432,9 +436,12 @@ export function AssistantChatView({
     fromComposer = false,
   ) => {
     if (!activeDocument || isProcessing) return;
-    if (modelProfileSelectionRequired && !resolvedSelectedModelProfileId) return;
+    if (!chatAllowed) return;
     const nextQuestion = rawQuestion.trim();
     if (!nextQuestion) return;
+    // Retries have no claim over the composer's current text or a pending restoration.
+    const submission = fromComposer ? composerDraft.take() : null;
+    if (fromComposer && !submission) return;
     const requestId = requestSequenceRef.current + 1;
     requestSequenceRef.current = requestId;
     activeRequestIdRef.current = requestId;
@@ -453,8 +460,6 @@ export function AssistantChatView({
       applyProgressEvents([]);
       setProgressNowMs(assistantNowMs());
     }
-    // Retrying an earlier turn must leave an unrelated draft in the composer.
-    if (fromComposer) setQuestion('');
     applyLocalMessages(messagesWithUser);
     try {
       const response = creative
@@ -501,14 +506,11 @@ export function AssistantChatView({
       if (err instanceof AiPreviewCancelled) {
         // The unsent question stays editable and cannot become conversation history.
         applyLocalMessages(visibleMessages);
-        if (mountedRef.current) {
-          setQuestion((current) => current || nextQuestion);
-          composerRef.current?.focus();
-        }
+        if (submission?.restore() && mountedRef.current) composerRef.current?.focus();
         return;
       }
       // A retry cannot silently replace a removed attachment with the whole chapter.
-      if (requiresAttachment && mountedRef.current) setQuestion((current) => current || nextQuestion);
+      if (requiresAttachment) submission?.restore();
       const failedMessages = assistantMessagesWithError(
         messagesWithUser,
         err,
@@ -524,6 +526,7 @@ export function AssistantChatView({
       applyLocalMessages(failedMessages);
       if (mountedRef.current) setLocalError(null);
     } finally {
+      submission?.finish();
       if (activeRequestIdRef.current === requestId) {
         activeRequestIdRef.current = null;
         stoppedRequestIdsRef.current.delete(requestId);
@@ -544,7 +547,7 @@ export function AssistantChatView({
 
   const retryAssistantMessage = (message: AssistantChatMessage) => {
     const retry = message.retry;
-    if (!retry || isProcessing) return;
+    if (!retry || isProcessing || !chatAllowed) return;
     if (retry.kind === 'chat' && retry.question) {
       const excludedIds = new Set([...(retry.excludeMessageIds ?? []), message.id]);
       void submitQuestion(
@@ -682,7 +685,7 @@ export function AssistantChatView({
                     <button
                       type="button"
                       className="assistant-error-retry"
-                      disabled={isProcessing}
+                      disabled={isProcessing || !chatAllowed}
                       onClick={() => retryAssistantMessage(message)}
                     >
                       Retry
@@ -698,7 +701,7 @@ export function AssistantChatView({
                       <button
                         type="button"
                         className="assistant-error-retry"
-                        disabled={isProcessing}
+                        disabled={isProcessing || !chatAllowed}
                         onClick={() =>
                           void submitQuestion(
                             original.text,
@@ -760,15 +763,10 @@ export function AssistantChatView({
           {modelProfileSelectionRequired && (
             <AssistantModelPicker
               profiles={assistantModelProfiles}
-              selectedProfile={selectedModelProfile}
-              open={modelMenuOpen}
+              readiness={readiness}
               disabled={isProcessing}
-              onToggle={() => setModelMenuOpen((current) => !current)}
-              onClose={() => setModelMenuOpen(false)}
-              onSelect={(profileId) => {
-                onSelectedModelProfileChange?.(profileId);
-                setModelMenuOpen(false);
-              }}
+              onSelect={onSelectedModelProfileChange}
+              onOpenModelProfiles={onOpenModelProfiles}
             />
           )}
           <CreativeControls
@@ -785,13 +783,35 @@ export function AssistantChatView({
             onRemove={() => setReuseSource(undefined)}
           />
           {creativeTools}
+          {composerDraft.needsReview && (
+            <div className="ctx-sub">
+              <p role="status">
+                Your unsent question was kept. Edit it or confirm which question to use.
+              </p>
+              <button type="button" className="btn-ghost" onClick={composerDraft.confirmDraft}>
+                Use my question
+              </button>
+              {composerDraft.suggestion && (
+                <>
+                  <p>{composerDraft.suggestion}</p>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={composerDraft.replaceWithSuggestion}
+                  >
+                    Replace draft with suggestion
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           <textarea
             aria-label="Ask assistant"
             ref={(element) => {
               composerRef.current = element;
             }}
             value={question}
-            onChange={(event) => setQuestion(event.target.value)}
+            onChange={(event) => composerDraft.edit(event.target.value)}
             rows={4}
           />
           <button
@@ -825,8 +845,8 @@ export function AssistantChatView({
             </div>
             <div className="modal-body">
               <p className="delete-confirm-message">
-                This clears the visible assistant conversation and context details for this
-                document.
+                This clears the visible assistant conversation, context details and unsent
+                question for this document.
               </p>
             </div>
             <div className="modal-foot">
@@ -845,94 +865,6 @@ export function AssistantChatView({
         </div>
       )}
     </aside>
-  );
-}
-
-/**
- * Renders or coordinates Assistant Model Picker for the Assistant chat UI flow.
- */
-function AssistantModelPicker({
-  profiles,
-  selectedProfile,
-  open,
-  disabled,
-  onToggle,
-  onClose,
-  onSelect,
-}: {
-  profiles: ModelProfile[];
-  selectedProfile: ModelProfile | null;
-  open: boolean;
-  disabled: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-  onSelect: (profileId: string) => void;
-}) {
-  const rootRef = useRef<HTMLDivElement | null>(null);
-  const empty = profiles.length === 0;
-  const label = selectedProfile
-    ? `${selectedProfile.name} · ${selectedProfile.model_name}`
-    : 'No model profile';
-
-  useEffect(() => {
-    if (!open) return;
-
-    const closeOnOutsidePointer = (event: globalThis.Event) => {
-      const target = event.target as globalThis.Node | null;
-      if (target && rootRef.current?.contains(target)) return;
-      onClose();
-    };
-    const closeOnEscape = (event: globalThis.Event) => {
-      if ((event as { key?: string }).key === 'Escape') onClose();
-    };
-
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutsidePointer);
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [onClose, open]);
-
-  return (
-    <div ref={rootRef} className="assistant-chat-model-picker">
-      <button
-        type="button"
-        className="assistant-chat-model-button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-label="Assistant model profile"
-        disabled={disabled || empty}
-        onClick={onToggle}
-      >
-        <span>{label}</span>
-        <i aria-hidden="true" />
-      </button>
-      {open && !empty && (
-        <div
-          className="assistant-chat-model-menu"
-          role="listbox"
-          aria-label="Assistant model profiles"
-        >
-          {profiles.map((profile) => {
-            const selected = selectedProfile?.id === profile.id;
-            return (
-              <button
-                key={profile.id}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                className={selected ? 'selected' : ''}
-                onClick={() => onSelect(profile.id)}
-              >
-                <strong>{profile.name}</strong>
-                <span>{profile.model_name}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -978,19 +910,6 @@ function AssistantStagedEditSummary({
  */
 function assistantMessageStagedEditKey(message: AssistantChatMessage, index: number): string {
   return `${message.id}-${message.created_at}-${index}`;
-}
-
-/**
- * Renders or coordinates selected Assistant Model Profile Id for the Assistant chat UI flow.
- */
-function selectedAssistantModelProfileId(
-  profiles: ModelProfile[],
-  selectedProfileId: string | null | undefined,
-): string | null {
-  if (selectedProfileId && profiles.some((profile) => profile.id === selectedProfileId)) {
-    return selectedProfileId;
-  }
-  return profiles.find(modelProfileIsUsable)?.id ?? profiles[0]?.id ?? null;
 }
 
 /**

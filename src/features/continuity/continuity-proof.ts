@@ -1,6 +1,23 @@
 /** Distinguish exact manuscript locations from the independent evidence needed to act. */
 import type { ContinuityIssue } from './continuity-audit.types';
 
+/** A plan records a question for review. Never copy a proposed fix as the author's intent. */
+export function continuityReviewNote(issue: Pick<ContinuityIssue, 'message'>) {
+  return 'Model interpretation for review — ' + issue.message;
+}
+
+/** Older imports conflated an exact quote with a confirmed conflict and copied its
+ * severity. Explain that history without rewriting a saved note or the author's priority. */
+export function reviewProvenance(item: { origin: string; provenance: string }) {
+  if (
+    item.origin === 'continuity' &&
+    /^Verified continuity finding · (High|Warning|Info)$/.test(item.provenance)
+  ) {
+    return 'Earlier model interpretation · Check the passages and task priority before revising.';
+  }
+  return item.provenance;
+}
+
 /** Only the affected manuscript can supply inline locations. Record offsets belong to other files. */
 export function manuscriptLocations(issue: ContinuityIssue) {
   return (issue.evidence ?? []).filter(
@@ -16,8 +33,8 @@ export function manuscriptLocations(issue: ContinuityIssue) {
   );
 }
 
-/** Recheck the proof shape before preview, acceptance and decisions. Current versions
- * are validated separately at the native boundary, including every open overlay. */
+/** Check passage identity and citation structure, never whether a contradiction is real.
+ * Native checks also validate current versions, including every open overlay. */
 export function hasContinuityProof(issue: ContinuityIssue) {
   if (issue.verification !== 'verified' || !issue.evidence?.length) return false;
   const target = manuscriptLocations(issue).find(

@@ -142,7 +142,12 @@ export function inlineWarningFromIssue(
     message: issue.message,
     relatedEntryIds: issue.related_entry_ids ?? [],
     relatedFactIds: issue.related_fact_ids ?? [],
-    suggestedAction: issue.suggested_action ?? null,
+    // Choosing between two accounts belongs to the audit. The inline summary
+    // cannot confirm that choice and must not repeat an unsupported correction.
+    suggestedAction:
+      issue.claim_kind === 'record_conflict' && hasContinuityProof(issue)
+        ? (issue.suggested_action ?? null)
+        : null,
   };
 }
 

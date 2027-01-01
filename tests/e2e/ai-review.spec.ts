@@ -215,3 +215,68 @@ test('keyboard preview, Stop, review, reject and recover an unsaved edit', async
     .toBe(2);
   await expect(editor).toContainText('The bell tolled once.');
 });
+
+/** A session owns private text even when the compact layout has to unmount the composer. */
+test('unsent questions survive panels and tabs but stay out of another chapter and project session', async ({ page }) => {
+  await twoChapters(page, 'partial');
+  const field = page.getByLabel('Ask assistant');
+  const openAssistant = async () => {
+    if (!(await field.isVisible())) await activate(page, 'Open Assistant');
+    await expect(field).toBeVisible();
+  };
+  const original = 'Check the bell without sending this draft.';
+  await field.fill(original);
+  await activate(page, 'Toggle context panel');
+  await expect(field).toBeHidden();
+  await openAssistant();
+  await expect(field).toHaveValue(original);
+
+  const second = page.getByRole('button', { name: 'Open Second', exact: true }).first();
+  if (!(await second.isVisible())) await activate(page, 'Stories');
+  await second.press('Enter');
+  await openAssistant();
+  await expect(field).toHaveValue('');
+  await activate(page, 'Opening');
+  await expect(field).toHaveValue(original);
+
+  const closeProject = async () => {
+    await page.locator('.mbar').getByText('File', { exact: true }).click();
+    await page.getByText('Close project', { exact: true }).click();
+    await expect(page.getByRole('dialog')).not.toContainText(original);
+  };
+  await closeProject();
+  await activate(page, 'Keep editing');
+  await expect(field).toHaveValue(original);
+  await closeProject();
+  await activate(page, 'Discard drafts');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await openAssistant();
+  await expect(field).toHaveValue('');
+  const commands = await page.evaluate(() => (window as typeof window & { reviewCommands: string[] }).reviewCommands);
+  expect(commands).not.toContain('ask_assistant_chat_with_progress');
+});
+
+/** Check the same selected destination through Settings, chat and the separate audit action. */
+test('a tested neighbor cannot silently replace the chosen continuity profile', async ({ page }) => {
+  await installReviewBridge(page, 'mixed');
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Continue writing/ }).press('Enter');
+  await activate(page, 'Continuity');
+  const run = page.getByRole('button', { name: 'Run audit', exact: true });
+  const panel = page.locator('.continuity-audit-panel');
+  await expect(panel).toContainText('Draft model');
+  await expect(run).toBeDisabled();
+  await activate(page, 'Check model profile');
+  await expect(page.getByRole('button', { name: 'Test Draft model', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await activate(page, 'Open Assistant');
+  await expect(page.getByRole('button', { name: 'Assistant model profile' })).toContainText('Draft model');
+  await activate(page, 'Assistant model profile');
+  await page.getByRole('option', { name: /Offline profile/ }).click();
+  if (!(await run.isVisible())) await activate(page, 'Continuity');
+  await expect(panel).toContainText('Offline profile');
+  await expect(run).toBeEnabled();
+  const commands = await page.evaluate(() => (window as typeof window & { reviewCommands: string[] }).reviewCommands);
+  expect(commands).not.toContain('detect_model_capabilities');
+  expect(commands).not.toContain('prepare_ai_operation');
+});

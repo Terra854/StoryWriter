@@ -412,7 +412,9 @@ it('displays the selected first request cost and refuses an unfunded direct repl
   const send = screen.getByRole('button', { name: 'Approve and send' });
   expect(send).toBeDisabled();
   await session.approve(session.snapshot()!.id, 'direct');
-  expect(bridge.mock.calls.some(([name]) => name === 'ask_assistant_chat_with_progress')).toBe(false);
+  expect(bridge.mock.calls.some(([name]) => name === 'ask_assistant_chat_with_progress')).toBe(
+    false,
+  );
   fireEvent.change(route, { target: { value: 'automatic' } });
   await act(async () => {
     fireEvent.click(send);
@@ -658,8 +660,17 @@ it('starts with excerpts and requires a fresh opt-in when changing the follow-up
     return {
       ...(preview as object),
       catalog: scope.allow_followups
-        ? [{ story_id: 'book', document_id: 'archive', document_type: 'manuscript',
-            title: 'Archive ledger', kind: 'chapter', status: 'draft', pinned: false }]
+        ? [
+            {
+              story_id: 'book',
+              document_id: 'archive',
+              document_type: 'manuscript',
+              title: 'Archive ledger',
+              kind: 'chapter',
+              status: 'draft',
+              pinned: false,
+            },
+          ]
         : [],
       catalog_omitted: 3,
     };
@@ -669,7 +680,9 @@ it('starts with excerpts and requires a fresh opt-in when changing the follow-up
   let pending!: Promise<unknown>;
   await act(async () => {
     pending = askAssistantChat('project', {
-      ...doc, question: 'What happened?', aiOperation: session.bind('tab', 'local'),
+      ...doc,
+      question: 'What happened?',
+      aiOperation: session.bind('tab', 'local'),
     }).catch((error) => error);
   });
   const label = 'Allow full-document follow-ups';
@@ -1272,4 +1285,59 @@ it('coalesces ordered deltas and revokes a queued frame on Stop', async () => {
     vi.unstubAllGlobals();
     vi.doUnmock('@tauri-apps/api/event');
   }
+});
+
+/** Switching routes must replace the first call estimate and the target count together. */
+it('shows the continuity route and instruction cost before releasing the request', async () => {
+  installBridge();
+  const handler = bridge.getMockImplementation()!;
+  bridge.mockImplementation(async (command, args) => {
+    const result = await handler(command, args);
+    if (command !== 'prepare_ai_operation') return result;
+    const prepared = result as { execution: Record<string, unknown> };
+    const common = {
+      estimated: true,
+      margin: 205,
+      shortfall: 0,
+      output_tokens: 1024,
+      preferred_output: 1024,
+      minimum_output: 512,
+      instruction_tokens: 1100,
+    };
+    return {
+      ...prepared,
+      execution: { ...prepared.execution, route: 'automatic' },
+      routes: ['automatic', 'direct'],
+      blockers: [],
+      budget: { ...common, phase: 'continuity_section', section_count: 2, input_tokens: 1412 },
+      direct_budget: { ...common, phase: 'continuity', input_tokens: 2781 },
+    };
+  });
+  const session = new AiOperationSession();
+  render(<AiOperationReview session={session} />);
+  let pending!: Promise<unknown>;
+  await act(async () => {
+    pending = runContinuityAudit('project', {
+      storyId: 'story',
+      documentId: 'chapter',
+      loadedDocument: doc,
+      aiOperation: session.bind('tab', 'local'),
+    });
+  });
+  expect(screen.getByText('First request · Continuity section')).toBeVisible();
+  expect(screen.getByText(/Section 1 of 2 planned/)).toBeVisible();
+  expect(screen.getByText(/Estimated input 1412/)).toBeVisible();
+  expect(screen.getByText(/system instructions \(1100 tokens\)/)).toBeVisible();
+  fireEvent.change(screen.getByLabelText('Processing route'), { target: { value: 'direct' } });
+  expect(screen.getByText('First request · Continuity audit')).toBeVisible();
+  expect(screen.queryByText(/Section 1 of/)).toBeNull();
+  expect(screen.getByText(/Estimated input 2781/)).toBeVisible();
+  expect(bridge.mock.calls.some(([command]) => command === 'run_continuity_audit')).toBe(false);
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Approve and send' }));
+    await pending;
+  });
+  expect(
+    bridge.mock.calls.find(([name]) => name === 'run_continuity_audit')?.[1]?.execution,
+  ).toMatchObject({ route: 'direct' });
 });

@@ -8,11 +8,7 @@ import type {
   TemperatureDefaults,
 } from './model-connection-profiles.types';
 
-/**
- * Stores the USABLE MODEL PROFILE STATUSES value used by the Model connection profiles
- * workflow.
- */
-const USABLE_MODEL_PROFILE_STATUSES = new Set(['passed', 'warning']);
+import { modelReadiness } from './model-readiness';
 
 /**
  * Performs the create Default Model Profile Draft operation used by the Model connection
@@ -110,26 +106,17 @@ export function activeModelProfile(
   return profiles.find((profile) => profile.id === activeProfileId) ?? null;
 }
 
-/**
- * Performs the model Profile Is Usable operation used by the Model connection profiles
- * workflow.
- */
+/** Structured operations need a tested profile with a resolvable credential. */
 export function modelProfileIsUsable(profile: ModelProfile | null | undefined): boolean {
-  return USABLE_MODEL_PROFILE_STATUSES.has(
-    String(profile?.compatibility_status ?? '').toLowerCase(),
-  );
+  return !!profile && modelReadiness([profile], profile.id).structured.allowed;
 }
 
-/**
- * Performs the has Usable Model Profile operation used by the Model connection profiles
- * workflow.
- */
+/** A different profile's passing test cannot authorize the requested destination. */
 export function hasUsableModelProfile(
   profiles: ModelProfile[],
   activeProfileId: string | null | undefined,
 ): boolean {
-  void activeProfileId;
-  return profiles.some(modelProfileIsUsable);
+  return modelReadiness(profiles, null, activeProfileId).structured.allowed;
 }
 
 /**

@@ -112,6 +112,44 @@ const modelProfiles = [
   },
 ];
 
+/** The real workspace hides and remounts the composer as panels and chapter owners change. */
+it('parks private unsent questions through panel toggles and same-title chapter switches', () => {
+  const onAskAssistant = vi.fn();
+  const owner = {
+    ...workspace,
+    documents: [
+      ...workspace.documents,
+      { ...workspace.documents[0], id: 'chapter-2', display_order: 1 },
+    ],
+  };
+  const chapter = (id: string) => (
+    <StoryWriterWorkspace
+      project={{ id: 'project-1', name: 'Assistant Project', path: '/tmp/assistant-project' }}
+      workspace={owner}
+      activeDocument={{ ...activeDocument, document_id: id }}
+      documentTitle="Opening"
+      documentContent="The gate opened."
+      modelProfiles={modelProfiles}
+      activeModelProfileId="profile-local"
+      onAskAssistant={onAskAssistant}
+    />
+  );
+  const { rerender } = renderApp(chapter('chapter-1'));
+  const toggle = () => fireEvent.click(screen.getByRole('button', { name: 'Open Assistant' }));
+  toggle();
+  fireEvent.change(screen.getByLabelText('Ask assistant'), { target: { value: 'Private idea' } });
+  toggle();
+  expect(screen.queryByLabelText('Ask assistant')).toBeNull();
+  toggle();
+  expect(screen.getByLabelText('Ask assistant')).toHaveValue('Private idea');
+  rerender(chapter('chapter-2'));
+  expect(screen.getByLabelText('Ask assistant')).toHaveValue('');
+  fireEvent.change(screen.getByLabelText('Ask assistant'), { target: { value: 'Other idea' } });
+  rerender(chapter('chapter-1'));
+  expect(screen.getByLabelText('Ask assistant')).toHaveValue('Private idea');
+  expect(onAskAssistant).not.toHaveBeenCalled();
+});
+
 /**
  * Covers the behavior where the app opens assistant chat in the right panel and sends active document context.
  */

@@ -2,6 +2,16 @@
 import { expect, test, type Page } from '@playwright/test';
 import { measureEditorScheduling } from './editor-scheduling';
 
+/** Hold one simulated acknowledgement without sleeping or copying manuscript text to the runner. */
+type CheckpointProbe = {
+  expectedKeys: number;
+  started: number | null;
+  release?: () => void;
+  firstIntact: boolean;
+  overtaken: boolean;
+  latestIntact: boolean;
+};
+
 /** Only mock the desktop boundary. Use the actual tab manager, editor and asynchronous components. */
 async function memoryWorkspace(
   page: Page,
@@ -11,7 +21,7 @@ async function memoryWorkspace(
     entries: number;
     crlf?: boolean;
     dense?: boolean;
-    variant?: 'verified' | 'multiline' | 'choices' | 'single-line' | 'editorial';
+    variant?: 'verified' | 'multiline' | 'choices' | 'single-line' | 'editorial' | 'checkpoint';
     session?: boolean;
   },
 ) {
@@ -213,6 +223,7 @@ async function memoryWorkspace(
           command: string,
           args: {
             action?: string;
+            draft?: { content: string };
             guard?: { expected_project_id: string; expected_root: string };
             storyId?: string;
             documentId?: string;
@@ -414,9 +425,26 @@ async function memoryWorkspace(
             case 'recover_editor_draft':
               // Count private write starts only. A simulated bridge cannot time disk latency.
               if (sample && args.action === 'write') {
-                (window as Window & { checkpointStarts?: number[] }).checkpointStarts?.push(
-                  window.performance.now(),
-                );
+                const host = window as Window & {
+                  checkpointStarts?: number[];
+                  delayed?: CheckpointProbe;
+                };
+                const start = window.performance.now();
+                host.checkpointStarts?.push(start);
+                const probe = host.delayed;
+                if (probe && probe.started === null) {
+                  probe.started = start;
+                  await new Promise<void>((resolve) => {
+                    probe.release = resolve;
+                  });
+                  // The delayed payload must still be the first edit when it is acknowledged.
+                  probe.firstIntact = args.draft?.content === drafts[0].content + 'a';
+                  delete probe.release;
+                } else if (probe) {
+                  if (probe.release) probe.overtaken = true;
+                  probe.latestIntact =
+                    args.draft?.content === drafts[0].content + 'a'.repeat(probe.expectedKeys);
+                }
               }
               return null;
             case 'save_batch':
@@ -806,6 +834,8 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
   [2000, '’', 500, 'end', 'CRLF', true, 'multiline'],
   [2000, '’', 500, 'end', 'CRLF', false, 'choices'],
   [2000, '’', 500, 'end', 'LF', false, 'single-line'],
+  // Pair with the dense CRLF case, holding an actual idle checkpoint through every measured key.
+  [2000, '’', 500, 'end', 'CRLF', true, 'checkpoint'],
 ] as const) {
   test(
     'editor benchmark ' +
@@ -860,9 +890,10 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
       // Measure the response and the second frame separately. Delayed frames alone cannot
       // distinguish expensive input handlers from a stalled compositor or a throttled browser.
       type Timing = { start: number; first: number; total: number };
-      type Probe = Window & {
+      type Probe = typeof window & {
         interval: Promise<Timing>;
         checkpointStarts: number[];
+        delayed?: CheckpointProbe;
         stalls: Array<{ start: number; duration: number }>;
       };
       await page.evaluate(() => {
@@ -874,6 +905,17 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
             host.stalls.push({ start: entry.startTime, duration: entry.duration });
         }).observe({ entryTypes: ['longtask'] });
       });
+      if (variant === 'checkpoint') {
+        await page.evaluate((expectedKeys) => {
+          (window as Probe).delayed = {
+            expectedKeys,
+            started: null,
+            firstIntact: false,
+            overtaken: false,
+            latestIntact: false,
+          };
+        }, count + 5);
+      }
       const timings: Timing[] = [];
       for (let i = 0; i < count + 5; i++) {
         await page.evaluate(() => {
@@ -896,7 +938,25 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
         });
         await page.keyboard.press('a');
         const timing = await page.evaluate(() => (window as Probe).interval);
+        if (variant === 'checkpoint' && i === 0) {
+          // Wait outside the measured samples. The production idle timer initiates this write.
+          await page.waitForFunction(() => !!(window as Probe).delayed?.release);
+        }
         if (i >= 5) timings.push(timing);
+      }
+      let samplesDuringPendingWrite: number | undefined;
+      if (variant === 'checkpoint') {
+        const held = await page.evaluate(() => {
+          const probe = (window as Probe).delayed;
+          if (!probe?.release || probe.started === null) throw Error('Checkpoint was not held');
+          const end = window.performance.now();
+          probe.release();
+          return { start: probe.started, end };
+        });
+        samplesDuringPendingWrite = timings.filter(
+          (t) => t.start >= held.start && t.start + t.total <= held.end,
+        ).length;
+        expect(samplesDuringPendingWrite).toBe(count);
       }
       // A long wait between frames can dominate a sample even when input work was short.
       // Measure the two distributions separately while keeping the worst pair together.
@@ -920,6 +980,12 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
         );
       else if (position === 'end')
         await expect(editor.locator('.cm-line').last()).toHaveText('a'.repeat(count + 5));
+      if (variant === 'checkpoint') {
+        // The next idle write must protect all keys in the original raw CRLF document.
+        await expect
+          .poll(() => page.evaluate(() => (window as Probe).delayed))
+          .toMatchObject({ firstIntact: true, latestIntact: true, overtaken: false });
+      }
       samples.sort((a, b) => a - b);
       console.log(
         'EDITOR',
@@ -940,6 +1006,7 @@ for (const [blocks, mark, entries, position, endings, dense, variant] of [
           frameGapP95: frameGaps[Math.ceil(samples.length * 0.95) - 1],
           checkpointStarts: checkpoints.length,
           samplesDuringCheckpointStart: withCheckpoint.length,
+          samplesDuringPendingWrite,
           maxDuringCheckpointStart: Math.max(0, ...withCheckpoint.map((t) => t.total)),
           worstIncludesCheckpointStart: withCheckpoint.includes(worst),
           inputDelaysOver100ms: timings.filter((t) => t.first > 100).length,

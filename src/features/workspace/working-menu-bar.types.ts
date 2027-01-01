@@ -7,6 +7,8 @@ export interface WorkingMenuContext {
   activeDocument: boolean;
   activeManuscript?: boolean;
   aiConfigured: boolean;
+  /** Use the selected profile's specific missing prerequisite when available. */
+  modelReason?: string;
   unsavedChanges: boolean;
   recentProjectCount?: number;
   alternateDocumentCount?: number;

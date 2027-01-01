@@ -1,7 +1,7 @@
 /** A local preview separates a source observation from the author's decision to keep a task. */
 import { useLayoutEffect, useRef, useState } from 'react';
 import { usePrivateDraft } from '../workspace/private-drafts';
-import { newReviewItem } from './library';
+import { newReviewItem, type ReviewItem } from './library';
 import { existingTask, queueTarget } from './queue-source';
 import type { QueueCandidate, ReviewImports } from './queue-types';
 import './queue.css';
@@ -64,7 +64,11 @@ function TaskPreview({ review, candidate, identity }: {
   identity: string;
 }) {
   const { library } = review;
-  const [draft, setDraft, clearSubmitted] = usePrivateDraft<{ title: string; body: string }>(
+  const [draft, setDraft, clearSubmitted] = usePrivateDraft<{
+    title: string;
+    body: string;
+    priority: ReviewItem['priority'];
+  }>(
     'queue:' + identity, 'Review queue task',
   );
   const [checking, setChecking] = useState(false);
@@ -90,6 +94,7 @@ function TaskPreview({ review, candidate, identity }: {
           onClick={() => setDraft({
             title: Array.from(candidate.title).slice(0, 200).join(''),
             body: candidate.body,
+            priority: candidate.priority,
           })}
         >
           Add to review queue
@@ -136,7 +141,7 @@ function TaskPreview({ review, candidate, identity }: {
           title: title.trim(),
           body,
           category: candidate.category,
-          priority: candidate.priority,
+          priority: draft.priority,
           origin: candidate.origin,
           origin_key: candidate.originKey,
           provenance: candidate.provenance,
@@ -158,6 +163,9 @@ function TaskPreview({ review, candidate, identity }: {
   return (
     <div className="queue-import" role="group" aria-label="Review task preview">
       <strong>{candidate.provenance}</strong>
+      {candidate.origin === 'continuity' && (
+        <p>You decide whether these passages conflict. Creating a task keeps the question open.</p>
+      )}
       <p>
         The notebook keeps these quotes and a little surrounding text to locate them. The manuscript
         and the original decision stay unchanged.
@@ -176,7 +184,7 @@ function TaskPreview({ review, candidate, identity }: {
           maxLength={200}
           value={title}
           disabled={busy}
-          onChange={(e) => setDraft({ title: e.target.value, body })}
+          onChange={(e) => setDraft({ ...draft, title: e.target.value })}
         />
       </label>
       <label>
@@ -186,9 +194,25 @@ function TaskPreview({ review, candidate, identity }: {
           maxLength={16000}
           value={body}
           disabled={busy}
-          onChange={(e) => setDraft({ title, body: e.target.value })}
+          onChange={(e) => setDraft({ ...draft, body: e.target.value })}
         />
       </label>
+      {candidate.origin === 'continuity' && (
+        <label>
+          Task priority
+          <select
+            value={draft.priority}
+            disabled={busy}
+            onChange={(event) =>
+              setDraft({ ...draft, priority: event.target.value as ReviewItem['priority'] })
+            }
+          >
+            <option value="low">Low</option>
+            <option value="normal">Normal</option>
+            <option value="high">High</option>
+          </select>
+        </label>
+      )}
       {overLimit && (
         <p role="alert">
           This finding has more evidence than one task can store. Review it at the source.

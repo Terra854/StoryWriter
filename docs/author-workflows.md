@@ -53,6 +53,8 @@ Application preferences apply across projects. Wait for the save acknowledgement
 
 ## Manuscript Editing
 
+Choose **File → Revision history…** to review previous versions before restoring a passage. The menu and command palette use the same prerequisites. A disabled command explains what you need to open or select first.
+
 The editor defaults to formatted Markdown mode. Markdown syntax remains the storage format, but the editor should behave like a writing surface instead of exposing raw syntax during normal editing.
 
 Use the formatting toolbar for headings, emphasis, lists, links, code, quotes, scene breaks, and Markdown/source mode when needed.
@@ -143,6 +145,10 @@ For an edit, inspect **Selection and surrounding text** before sending. Strict s
 
 The Assistant panel can answer questions, request additional documents, and stage edits for review.
 
+Unsent questions stay in memory for the current chapter while this project is open. You can switch tabs or hide the Assistant and come back to the same question. A newly attached passage needs your confirmation or a fresh edit before you reuse that text. If you cancel a request preview, the original question returns unless you have already edited or cleared the field. Closing the project with unsent text asks whether to keep editing or discard the drafts. A crash or restart clears these questions.
+
+Open the model selector to check which profile this chapter will use. You can try chat with an untested profile after reviewing the request. Continuity and structured editing require a successful connection check or a check with warnings. Choose **Check model profile** in Continuity to review the selected profile. Testing is a separate action. A failed or missing selection stays blocked until you address it or explicitly choose a different profile.
+
 - Selected/focused edits use app-owned ranges.
 - Broad drafting edits may stage a full-document Markdown replacement.
 - The model selector chooses the profile for the current request.
@@ -190,9 +196,9 @@ Open a passage to judge whether a repetition is deliberate. Mark an intentional 
 
 The previous findings stay visible while a new audit is waiting. Cancelling or failing a rerun preserves those findings. Check draft and evidence freshness, and inspect missing sections in a partial result.
 
-Continuity audits inspect the active manuscript against requested worldbuilding context. Findings should be actionable and grouped by severity.
+Continuity audits compare the active manuscript with the sources you approve. A verified passage means the quotation was located in the source. The model can misinterpret its meaning, even at a High rating. Check the object, speaker and order of events before changing prose. When adding a task to the review queue, choose its priority yourself. It starts at Normal. Existing task priorities stay as saved.
 
-A timeline question marked **Info** can appear when the model mistakes an earlier event for a violation of a later restriction. Inspect both passages. StoryWriter can recognize some English phrases such as “never played again” with explicit years. It withholds the suggested rewrite when the dates appear compatible or the order is uncertain.
+A timeline question marked **Info** can appear when the model mistakes an earlier event for a violation of a later restriction. Inspect both passages. StoryWriter can recognize some English phrases such as “never played again” with explicit years. It also checks some explicit clock times, changes of possession and changes in viewpoint. These checks are limited to English patterns. For example, a gate opening at nine can coexist with a different door staying sealed until noon. StoryWriter withholds suggested changes for claims it downgrades to questions.
 
 An exact match can highlight a passage even when the proposed correction lacks support. A record conflict needs a separate quotation from an approved record field. An internal contradiction needs two distinct, non-overlapping passages. Incomplete evidence leaves the finding available for inspection. Check the meaning of both quotations and the surrounding text before accepting an edit. A proposed replacement needs its changed wording in a separate quotation. This can exclude valid paraphrases and cannot establish which version is true. For an internal conflict, answer **Which account should stand?** before previewing a correction alone or in a group. If the passages describe different times or perspectives, keep both and leave the text unchanged.
 

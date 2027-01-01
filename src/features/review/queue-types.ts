@@ -28,7 +28,8 @@ export interface QueueCandidate {
   body: string;
   category: string;
   provenance: string;
-  priority: 'high' | 'normal';
+  /** Source ratings are independent of author-assigned task priority. */
+  priority: 'normal';
   anchor: EvidenceAnchor;
   evidence: EvidenceAnchor[];
   dependencies: SourceDependency[];

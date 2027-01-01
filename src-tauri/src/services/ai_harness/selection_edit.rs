@@ -56,6 +56,40 @@ pub async fn condense_selection(
     run_selection_edit(request, "condense").await
 }
 
+/// Missing or whitespace-only instructions use the workflow's full default in both renderers.
+fn initial_instruction(request: &SelectionEditRequest) -> &str {
+    request.instruction.as_deref().map(str::trim).filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default_instruction_for_workflow(&request.workflow))
+}
+
+/// Pack only frozen evidence. The caller supplies the approved excerpt and guide through
+/// the local rendering scope, so no model, unrelated documents or mutable files are read.
+pub(super) fn preview_first_request(
+    request: &SelectionEditRequest,
+    workspace: crate::models::project_workspace::ProjectWorkspace,
+    catalog: &[crate::models::ai_harness_assistant_chat::AssistantAvailableDocument],
+    candidates: &[ContextEntryCandidate],
+    profile: &ModelProfile,
+) -> Result<AssistantPreparedRequest, String> {
+    let instruction = initial_instruction(request);
+    let chat = assistant_request_from_selection(request, instruction);
+    let document = super::context_assembly::loaded_document_content(&chat, &request.loaded_document)?;
+    let assembly = super::context_assembly::assemble_frozen(
+        workspace, &chat, document, candidates, profile.context_limit, &request.workflow,
+    );
+    build_prepared_request(
+        &request.workflow,
+        assembly.active_document,
+        catalog.to_vec(),
+        assembly.context_plan,
+        assembly.context_candidates,
+        &request.selection,
+        instruction,
+        profile.context_limit,
+        Some(profile),
+    )
+}
+
 /// Runs the shared selection-edit workflow for rewrite, expand, and condense actions.
 pub async fn run_selection_edit(
     request: SelectionEditRequest,
@@ -77,13 +111,7 @@ pub async fn run_selection_edit(
     validate_selection(&request.selection, &request.loaded_document.content)?;
     let project_path = request.project_path.clone();
     let root = Path::new(&project_path);
-    let instruction = request
-        .instruction
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| default_instruction_for_workflow(workflow))
-        .to_string();
+    let instruction = initial_instruction(&request).to_owned();
     operations::checkpoint()?;
     let model_profile = match model_client::pinned_profile() {
         Some(profile) => Some(profile),

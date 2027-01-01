@@ -1,6 +1,7 @@
 /** Private author annotations, revision passes and tasks. No manuscript or AI commands are issued. */
 import { useEffect, useMemo, useState } from 'react';
 import { validateStoryEvidence } from '../search/project-search.api';
+import { reviewProvenance } from '../continuity/continuity-proof';
 import { PlanningSourceButton } from '../planning/source-button';
 import type { SearchLoadedDocument } from '../search/project-search.types';
 import type { EvidenceAnchor, EvidenceValidation } from '../search/story-memory.types';
@@ -967,7 +968,7 @@ function Notebook(props: WorkbenchProps & { story: string; name: string; initial
                     <PlanningSourceButton workspace={props.workspace} item={item} onOpenPlan={props.onOpenPlan} />
                     {(item.reviewer || item.provenance || item.source_date) && (
                       <small>
-                        {[item.reviewer, item.source_date, item.provenance]
+                        {[item.reviewer, item.source_date, reviewProvenance(item)]
                           .filter(Boolean)
                           .join(' · ')}
                       </small>

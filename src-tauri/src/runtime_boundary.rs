@@ -115,9 +115,14 @@ mod tests {
             ])
         );
         let shell = include_str!("lib.rs");
-        for retired in
-            ["cmd::stress", "cmd::ai::test_llama_connection_cmd", "cmd::file::save_chapter"]
-        {
+        // The live shell builds its own command state and reads versioned world entries.
+        for retired in [
+            "cmd::stress",
+            "cmd::ai::test_llama_connection_cmd",
+            "cmd::file::save_chapter",
+            "cmd::project::load_all_lore",
+            "cmd::app_shell_working_menu_bar",
+        ] {
             assert!(!shell.contains(retired), "Unexpected desktop registration {retired}");
         }
         assert!(shell.contains("runtime_boundary::navigation_guard()"));

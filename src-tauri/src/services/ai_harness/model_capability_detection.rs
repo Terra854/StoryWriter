@@ -13,7 +13,7 @@ use crate::models::ai_harness_model_capability_detection::{
 use crate::models::model_profile::ModelProfile;
 use crate::services::ai_harness::model_connection_profiles::{
     fetch_openai_models_with_timeout, model_profile_by_id_in, parse_openai_model_count,
-    send_chat_completion_with_options_and_timeout, update_model_profile_in, ChatCompletionOptions,
+    send_chat_completion_with_options_and_timeout, update_tested_profile, ChatCompletionOptions,
 };
 use crate::services::project_store::project_lifecycle::now_rfc3339;
 use crate::services::project_store::recent_projects::default_app_data_dir;
@@ -46,16 +46,27 @@ pub async fn detect_model_capabilities_in(
 ) -> Result<ModelCapabilityDetectionResult, String> {
     let root = app_data_dir.as_ref().to_path_buf();
     let lookup = root.clone();
-    let profile = tauri::async_runtime::spawn_blocking(move || {
-        model_profile_by_id_in(lookup, &request.profile_id)
-    })
-    .await
-    .map_err(|_| "Profile lookup failed.")??;
+    let profile_id = request.profile_id.clone();
+    let profile =
+        tauri::async_runtime::spawn_blocking(move || model_profile_by_id_in(lookup, &profile_id))
+            .await
+            .map_err(|_| "Profile lookup failed.")??;
+    let result = probe_profile(&profile, request).await;
+    tauri::async_runtime::spawn_blocking(move || finish_probe(&root, &profile, result))
+        .await
+        .map_err(|_| "Profile evidence update failed.")?
+}
+
+/// Exercise the model list and one structured trial before recording a completed check.
+async fn probe_profile(
+    profile: &ModelProfile,
+    request: DetectModelCapabilitiesRequest,
+) -> Result<ModelCapabilityReport, String> {
     let models_text = if let Some(mock_response) = request.mock_models_response {
         mock_response
     } else {
         fetch_openai_models_with_timeout(
-            &profile,
+            profile,
             CAPABILITY_MODELS_TIMEOUT,
             CAPABILITY_TIMEOUT_MESSAGE,
         )
@@ -65,37 +76,63 @@ pub async fn detect_model_capabilities_in(
     let chat_text = if let Some(mock_response) = request.mock_chat_response {
         mock_response
     } else {
-        run_structured_output_probe(&profile).await?
+        run_structured_output_probe(profile).await?
     };
     let now = now_rfc3339();
     let probe = parse_probe(&chat_text, profile.context_limit);
-    let report = capability_report(&profile, model_count, probe, now);
-    let evidence = report.clone();
-    let profiles_result = tauri::async_runtime::spawn_blocking(move || {
-        let report = evidence;
-        let mut changed = false;
-        let profiles = update_model_profile_in(root, &profile.id, |stored| {
-            if stored.model_service_address != profile.model_service_address
-                || stored.model_name != profile.model_name
-                || stored.context_limit != profile.context_limit
-            {
-                changed = true;
-                return;
-            }
-            stored.structured_output_reliability = report.structured_output_reliability.clone();
-            stored.long_form_suitability = report.long_form_suitability.clone();
-            stored.capability_notes = report.capability_notes.clone();
-            stored.capability_warnings = report.warnings.clone();
-            stored.compatibility_status = report.status.clone();
-            stored.last_tested_at = Some(report.tested_at.clone());
-        })?;
-        if changed {
-            return Err("Profile changed during the check. Run a new check.".to_string());
-        }
-        Ok(profiles)
-    })
-    .await
-    .map_err(|_| "Profile evidence update failed.")??;
+    Ok(capability_report(profile, model_count, probe, now))
+}
+
+/// The transport exposes string errors. Only its own connection, HTTP and timeout diagnostics
+/// count as a failed test. Cancellation, privacy policy and local lookup errors are not evidence.
+fn connection_failure(error: &str) -> bool {
+    matches!(
+        error,
+        CAPABILITY_TIMEOUT_MESSAGE
+            | "Model profile test failed. Check the selected destination and connection."
+            | "Model request failed. Check the selected destination and connection."
+    ) || error.starts_with("Model profile test failed with status ")
+        || error.starts_with("Model request failed with status ")
+}
+
+/// Return the refreshed profile list even on a failed connection. Never persist transport
+/// details, model output or a synthetic structured trial for a check that did not complete.
+fn finish_probe(
+    root: &Path,
+    profile: &ModelProfile,
+    result: Result<ModelCapabilityReport, String>,
+) -> Result<ModelCapabilityDetectionResult, String> {
+    let report = match result {
+        Ok(report) => report,
+        Err(error) if connection_failure(&error) => ModelCapabilityReport {
+            model_profile_id: profile.id.clone(),
+            status: "failed".into(),
+            configured_context_limit: profile.context_limit,
+            context_limit_claimed: None,
+            context_limit_observed: None,
+            structured_output: StructuredOutputProbeResult {
+                readable_trials: 0,
+                declared_support: None,
+                valid_trials: 0,
+                total_trials: 0,
+                recovery_required: 0,
+            },
+            structured_output_reliability: "unknown".into(),
+            long_form_suitability: "unknown".into(),
+            capability_notes: vec![],
+            warnings: vec!["Connection test failed. Check the service, model name and API key, then test again.".into()],
+            tested_at: now_rfc3339(),
+        },
+        Err(error) => return Err(error),
+    };
+    let profiles_result = update_tested_profile(root, profile, |stored| {
+        stored.structured_output_reliability = report.structured_output_reliability.clone();
+        stored.long_form_suitability = report.long_form_suitability.clone();
+        stored.capability_notes = report.capability_notes.clone();
+        stored.capability_warnings = report.warnings.clone();
+        stored.compatibility_status = report.status.clone();
+        stored.last_tested_at = Some(report.tested_at.clone());
+    })?;
 
     Ok(ModelCapabilityDetectionResult {
         profiles: profiles_result.profiles,
@@ -104,6 +141,9 @@ pub async fn detect_model_capabilities_in(
         capability_result: report,
     })
 }
+
+#[cfg(test)]
+mod readiness_tests;
 
 /// Implements the parse capability probe operation for Model capability detection.
 pub fn parse_capability_probe(raw: &str, fallback_context_limit: usize) -> ModelCapabilityReport {

@@ -136,6 +136,19 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
+/** Older notebooks may contain automatic High priorities. Keep the stored decision
+ * intact and clarify that matching the source did not confirm the model's claim. */
+it('explains legacy continuity labels without changing the saved priority', () => {
+  const previous = { ...task, origin: 'continuity', provenance: 'Verified continuity finding · High' };
+  const { save } = setup([previous]);
+  click('Tasks');
+  expect(screen.getByText(/Earlier model interpretation/)).toBeVisible();
+  expect(screen.queryByText(/Verified continuity finding/)).toBeNull();
+  expect(screen.getByText(/high priority/)).toBeVisible();
+  expect(previous.provenance).toBe('Verified continuity finding · High');
+  expect(save).not.toHaveBeenCalled();
+});
+
 /** Sidebar visibility, activity changes and story switches all unmount the notebook. */
 it.each([
   ['Tasks', 'New task', 'Title', 'Save task'],

@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { isReviewClosed, type ReviewItem } from './library';
 import { PlanningSourceButton } from '../planning/source-button';
 import { currentQueueEvidence, existingTask, resolvePlans } from './queue-source';
+import { reviewProvenance } from '../continuity/continuity-proof';
 import type { QueueProps } from './queue-types';
 import './queue.css';
 
@@ -78,6 +79,7 @@ function PriorPlan({
       <strong>
         {story.name} · {chapter.title}
       </strong>
+      <small>Earlier review note · Check the passages before revising.</small>
       <p>{body}</p>
       <small>
         {plan.updated_at} · {plan.source ? 'Saved plan' : 'Earlier plan with one matching chapter'}
@@ -90,8 +92,9 @@ function PriorPlan({
         <div className="queue-import">
           <strong>{title}</strong>
           <p>
-            Import this note as an open task. No source quote was saved with the plan. Run a fresh
-            audit to verify the finding. Its original decision stays unchanged.
+            Import this note as an open task at normal priority. No source quote was saved with
+            the plan. Check the passages in a fresh audit and decide whether they conflict.
+            The original decision stays unchanged.
           </p>
           <div className="queue-buttons">
             <button
@@ -160,7 +163,7 @@ function QueueEntry({ item, props }: { item: ReviewItem; props: QueueProps }) {
         · {item.status.replace(/_/g, ' ')}
       </small>
       <strong>{item.title}</strong>
-      {item.provenance && <p>{item.provenance}</p>}
+      {item.provenance && <p>{reviewProvenance(item)}</p>}
       <details>
         <summary>Details and sources</summary>
         {item.body && <p>{item.body}</p>}

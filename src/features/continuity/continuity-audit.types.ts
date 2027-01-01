@@ -80,6 +80,7 @@ export interface ContinuityIssue {
   interpretation?: string | null;
   evidence?: EvidenceAnchor[];
   dependencies?: SourceDependency[];
+  /** The source check covers quotations. The author decides whether the passages conflict. */
   verification?: 'verified' | 'unverified' | 'disputed';
   claim_kind?: 'record_conflict' | 'internal_contradiction' | 'observation' | 'unknown';
   id: string;

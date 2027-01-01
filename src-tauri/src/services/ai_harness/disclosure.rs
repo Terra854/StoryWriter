@@ -1,6 +1,7 @@
 //! Build a single permitted view before rendering prompts. Preview state lives in memory only.
 pub use super::scene_scope::SelectionMode;
 mod chat_budget;
+mod first_call;
 use super::{
     execution::{Clock, MonotonicClock},
     request_identity::fingerprint,
@@ -249,7 +250,7 @@ tokio::task_local! {static CURRENT: Approved;}
 tokio::task_local! {static PLANNING_SCENE: ScenePolicy;}
 // Only formatting context is available before authorization. A renderer must not
 // gain permission to read other documents just because an estimate was requested.
-tokio::task_local! {static PLANNING_CHAT: chat_budget::RenderContext;}
+tokio::task_local! {static PLANNING_RENDER: first_call::RenderContext;}
 /// Pending submissions are isolated from the context of already-running operations.
 pub static PREVIEWS: LazyLock<PreviewBook<MonotonicClock>> =
     LazyLock::new(|| PreviewBook::new(MonotonicClock::default()));
@@ -291,7 +292,7 @@ pub fn approved_candidates() -> Option<Vec<ContextEntryCandidate>> {
 pub(super) fn writing_guidance() -> Option<String> {
     CURRENT
         .try_with(|a| a.writing_guidance.clone())
-        .or_else(|_| PLANNING_CHAT.try_with(|plan| plan.guidance.clone()))
+        .or_else(|_| PLANNING_RENDER.try_with(|plan| plan.guidance.clone()))
         .ok()
         .flatten()
 }
@@ -309,7 +310,7 @@ pub fn approved_scene() -> ScenePolicy {
 pub(super) fn confirmed_only() -> bool {
     CURRENT
         .try_with(|approval| approval.confirmed_only)
-        .or_else(|_| PLANNING_CHAT.try_with(|plan| plan.confirmed_only))
+        .or_else(|_| PLANNING_RENDER.try_with(|plan| plan.confirmed_only))
         .unwrap_or(false)
 }
 
@@ -317,7 +318,7 @@ pub(super) fn confirmed_only() -> bool {
 pub(super) fn selection_context() -> Option<(usize, String)> {
     CURRENT
         .try_with(|a| a.evidence.selection.as_ref().map(|s| (s.bytes(), s.excerpt.clone())))
-        .or_else(|_| PLANNING_CHAT.try_with(|plan| plan.selection.clone()))
+        .or_else(|_| PLANNING_RENDER.try_with(|plan| plan.selection.clone()))
         .ok()
         .flatten()
 }
@@ -503,7 +504,7 @@ fn normalize(workflow: &str, input: Value) -> Result<Value, String> {
 
 /// Only permitted, frozen document snapshots are used for follow-up retrieval.
 struct Projection {
-    chat_sections: usize,
+    section_targets: usize,
     writing_guidance: Option<String>,
     digest: String,
     project_id: String,
@@ -543,7 +544,6 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     let mut input = original.clone();
     // Reusing one excerpt is never permission to send the rest of the thread.
     let reuse = &original["creative"]["reuse"];
-    let mut reuse_bytes = 0;
     if !reuse.is_null() {
         let text = reuse["text"].as_str().ok_or("invalid_reuse")?;
         let label = reuse["label"].as_str().ok_or("invalid_reuse")?;
@@ -555,7 +555,6 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         {
             return Err("invalid_reuse".into());
         }
-        reuse_bytes = text.len() + label.len();
         input["conversation_turns"] = json!([]);
     }
     let root = Path::new(original["project_path"].as_str().ok_or("invalid_project")?);
@@ -581,7 +580,6 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         omitted,
         mut blockers,
         evidence,
-        required_bytes: mut total,
     } = super::memory_scope::freeze(
         root,
         &workspace,
@@ -648,38 +646,6 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         &evidence,
         &writing_guidance,
     ))?;
-    total = total
-        .saturating_add(reuse_bytes)
-        .saturating_add(writing_guidance.as_ref().map_or(0, String::len))
-        .saturating_add(input["question"].as_str().map_or(0, str::len))
-        .saturating_add(input["instruction"].as_str().map_or(0, str::len));
-    use crate::models::context::OutputClass;
-    let class = match request.workflow.as_str() {
-        "chat" => OutputClass::Chat,
-        "continuity" => OutputClass::Analysis,
-        _ => OutputClass::Selection,
-    };
-    let required = super::budget::plan_budget(profile.context_limit, total, class, None);
-    // Partitioning can shrink the active target, never a required document. Check
-    // pins on their own before offering an automatic route for an oversized target.
-    let pins = evidence
-        .candidates
-        .iter()
-        .filter(|c| super::budget::required(c))
-        .cloned()
-        .collect::<Vec<_>>();
-    if request.workflow != "chat" && !pins.is_empty()
-        && super::budget::plan_budget(
-            profile.context_limit,
-            super::budget::evidence_block(&pins).len(),
-            class,
-            None,
-        )
-        .shortfall
-            > 0
-    {
-        blockers.push("Required pins leave no room for a response. Remove a pin or choose a larger context window.".into());
-    }
     // Use the renderer's same bounded, normalized turns, after source restrictions
     // and explicit reuse have removed any unauthorized history. The final prompt
     // can still drop oldest turns for budget, never append older ones.
@@ -690,52 +656,18 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
     } else {
         Vec::new()
     };
-    for turn in &history {
-        total = total
-            .saturating_add(8)
-            .saturating_add(turn.role.len())
-            .saturating_add(turn.content.len());
-    }
-    total = total.saturating_add(
-        evidence
-            .candidates
-            .iter()
-            .filter(|c| !super::budget::required(c))
-            .map(|c| c.content.len() + c.title.len() + c.reason.len())
-            .sum::<usize>(),
-    );
-    let plan = super::budget::plan_budget(profile.context_limit, total, class, None);
-    let split = request.workflow == "continuity"
-        && super::large_task_routing::profile_uses_large_task_decomposition(&profile);
-    let mut route = if split { "automatic" } else { "direct" }.to_owned();
-    let mut routes = match (split, required.shortfall) {
-        (true, 0) => vec!["automatic", "direct"],
-        (true, _) => vec!["automatic"],
-        _ => vec!["direct"],
-    };
     let project_id = workspace.project_id.clone();
-    let mut chat_sections = 0;
-    let mut direct_budget = None;
-    let budget = if request.workflow == "chat" {
-        let chat = chat_budget::plan(
-            &input, workspace, &profile, &request.scope, &catalog, &evidence,
-            writing_guidance.as_deref(), &mut blockers,
-        )?;
-        route = chat.default_route.into();
-        routes = chat.routes;
-        chat_sections = chat.sections;
-        if let Some(automatic) = chat.automatic {
-            direct_budget = Some(chat.direct);
-            automatic
-        } else {
-            chat.direct
-        }
-    } else {
-        if let Err(reason) = super::large_task_routing::route_by_budget(&required, split) {
-            blockers.push(reason);
-        }
-        json!({"estimated":true,"input_tokens":total,"output_tokens":plan.minimum,
-            "margin":plan.margin,"shortfall":plan.shortfall})
+    // Each route renders the actual first prompt, including instructions, wrappers and
+    // packing omissions. No prompt or permission is persisted with the approval ticket.
+    let plan = first_call::plan(
+        &request.workflow, &input, workspace, &profile, &request.scope, &catalog, &world,
+        &evidence, writing_guidance.as_deref(), &mut blockers,
+    )?;
+    let route = plan.default_route.to_owned();
+    let routes = plan.routes;
+    let (budget, direct_budget) = match plan.automatic {
+        Some(automatic) => (automatic, Some(plan.direct)),
+        None => (plan.direct, None),
     };
     let summary = json!({
         "catalog":catalog,"catalog_omitted":catalog_omitted,
@@ -765,7 +697,7 @@ fn project(request: PrepareRequest) -> Result<Projection, String> {
         "expires_in_ms":PREVIEW_MS
     });
     Ok(Projection {
-        chat_sections,
+        section_targets: plan.sections,
         writing_guidance,
         digest,
         project_id,
@@ -839,21 +771,11 @@ pub fn authorize<T: Serialize + serde::de::DeserializeOwned>(
     }
     // Narrow the pinned settings only after validating the original saved profile.
     let section_targets = if token.route == "direct" {
-        chat_budget::select_direct(&mut view.profile);
+        first_call::select_direct(&mut view.profile);
         0
-    } else if workflow == "continuity" {
-        let audit = serde_json::from_value(view.input.clone()).map_err(|_| "invalid_ai_request")?;
-        PLANNING_SCENE.sync_scope(scene.clone(), || {
-            crate::services::continuity::continuity_audit::planned_audit_targets_with_candidates(
-                &audit,
-                &view.profile,
-                &view.world,
-                &view.evidence.candidates,
-            )
-        })?
     } else {
         // project() just re-rendered the selected split plan against the current snapshot.
-        view.chat_sections
+        view.section_targets
     };
     let approved = Approved {
         writing_guidance: view.writing_guidance,

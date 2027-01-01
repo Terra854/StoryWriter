@@ -124,14 +124,13 @@ fn repeats_next(insertion: &str, following: &str) -> bool {
 
 /// Render only the frozen excerpt, explicit brief, guidance and approved evidence.
 /// The complete loaded document stays local for identity and line-ending checks.
-fn prepare(
+pub(super) fn prepare(
     request: &ContinueRequest,
     profile: &ModelProfile,
-    options: ChatCompletionOptions,
+    approved: &[crate::models::context_pin_context_entries::ContextEntryCandidate],
 ) -> Result<AssistantPreparedRequest, String> {
     let pack = instruction_pack_for_workflow("continue")?;
     let (cost, excerpt) = disclosure::selection_context().ok_or("preview_required")?;
-    let approved = disclosure::approved_candidates().ok_or("preview_required")?;
     let brief = request.edit.instruction.as_deref().unwrap_or_default();
     let guidance = disclosure::writing_guidance().unwrap_or_default();
     let doc = &request.edit.loaded_document;
@@ -139,7 +138,7 @@ fn prepare(
         &doc.document_id,
         "continue",
         cost.saturating_add(brief.len()).saturating_add(guidance.len()),
-        &approved,
+        approved,
         profile.context_limit,
         OutputClass::Selection,
     );
@@ -150,13 +149,12 @@ fn prepare(
         &mut messages,
         &mut context_candidates,
         OutputClass::Selection,
-        options.max_tokens,
+        ChatCompletionOptions::selection_edit(profile).max_tokens,
         |evidence| {
             format!(
             "Author brief:\n{brief}\n\nApproved writing guidance:\n{guidance}\n\nRead-only evidence:\n{evidence}\n\nRead-only manuscript excerpt. Insert only at [cursor]:\n{excerpt}\n\nMaximum {} words.",request.max_words)
         },
     );
-    context_plan.budget.as_ref().ok_or("budget_exceeded")?.require_fit()?;
     Ok(AssistantPreparedRequest {
         workflow: "continue".into(),
         instruction_template_id: pack.template.id,
@@ -202,7 +200,10 @@ pub async fn continue_from_cursor(
         temperature: profile.temperature_defaults.drafting,
         ..ChatCompletionOptions::selection_edit(&profile)
     };
-    let mut prepared_request = prepare(&request, &profile, options)?;
+    let approved = disclosure::approved_candidates().ok_or("preview_required")?;
+    let mut prepared_request = prepare(&request, &profile, &approved)?;
+    // The approval dialog can explain a shortfall. Execution must stop before the first call.
+    prepared_request.context_plan.budget.as_ref().ok_or("budget_exceeded")?.require_fit()?;
     let after = &doc.content[byte..];
     let shared_after = after.get(..disclosure::following_bytes()).unwrap_or_default();
     let mut repeated = None;

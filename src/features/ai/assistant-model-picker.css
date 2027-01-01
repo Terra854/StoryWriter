@@ -1,0 +1,35 @@
+/* Keep the model check and Settings link reachable in a narrow writing sidebar. */
+.assistant-model-choice {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.assistant-model-choice .assistant-chat-model-menu {
+  width: min(272px, 68vw);
+  max-height: min(220px, 30vh);
+}
+.assistant-model-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-md);
+}
+.assistant-model-evidence summary,
+.assistant-model-evidence button {
+  cursor: pointer;
+}
+.assistant-model-evidence p {
+  margin: 4px 0;
+}
+.assistant-model-evidence button {
+  color: var(--accent);
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  text-decoration: underline;
+}

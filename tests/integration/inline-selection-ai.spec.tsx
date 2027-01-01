@@ -204,6 +204,8 @@ it('sends selected unsaved editor text to the selection rewrite workflow', async
       activeDocument={activeDocument}
       documentTitle="Chapter 1"
       documentContent="The bell rang quickly, then stopped."
+      modelProfiles={modelProfiles}
+      activeModelProfileId="profile-local"
       onRunSelectionEdit={onRunSelectionEdit}
     />,
   );
@@ -250,6 +252,8 @@ it('opens the Assistant and shows a Rewrite task while selected text is processi
       activeDocument={activeDocument}
       documentTitle="Chapter 1"
       documentContent="The bell rang quickly, then stopped."
+      modelProfiles={modelProfiles}
+      activeModelProfileId="profile-local"
       onRunSelectionEdit={onRunSelectionEdit}
     />,
   );

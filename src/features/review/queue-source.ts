@@ -1,6 +1,10 @@
 /** Convert private reading observations into explicit tasks. Never carry approval or correction data. */
 import type { ContinuityIssue, ContinuityIssueState } from '../continuity/continuity-audit.types';
-import { hasContinuityProof, manuscriptLocations } from '../continuity/continuity-proof';
+import {
+  continuityReviewNote,
+  hasContinuityProof,
+  manuscriptLocations,
+} from '../continuity/continuity-proof';
 import type { Finding } from '../editorial/craft-index';
 import { validateStoryEvidence } from '../search/project-search.api';
 import type { SearchLoadedDocument } from '../search/project-search.types';
@@ -57,10 +61,11 @@ export function continuityCandidate(issue: ContinuityIssue): QueueCandidate | nu
     origin: 'continuity',
     originKey: issue.id,
     title: 'Check continuity in ' + anchor.title,
-    body: issue.message,
+    body: continuityReviewNote(issue),
     category: 'Continuity',
-    priority: issue.severity === 'High' ? 'high' : 'normal',
-    provenance: 'Verified continuity finding · ' + issue.severity,
+    // The model may rank a compatible pair High. Only the author can promote a task.
+    priority: 'normal',
+    provenance: 'Continuity review · Quotations matched · Model interpretation',
     anchor,
     evidence: issue.evidence!.filter((a) => a !== anchor),
     dependencies: issue.dependencies ?? [],
